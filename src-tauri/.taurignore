@@ -1,0 +1,36 @@
+# Tauri dev file watcher ignore list (gitignore syntax).
+# We want Rust + tauri.conf.json + Cargo.toml + capabilities/ to trigger
+# rebuilds, but media / docs / archives that the user drags into src-tauri/
+# during testing should NOT.
+
+# Bundle assets we don't change at dev time
+icons/
+
+# Build artifacts
+target/
+
+# Files commonly dragged in during testing
+**/*.txt
+**/*.md
+**/*.png
+**/*.jpe?g
+**/*.gif
+**/*.bmp
+**/*.svg
+**/*.webp
+**/*.avif
+**/*.mp4
+**/*.mov
+**/*.mkv
+**/*.webm
+**/*.m4v
+**/*.ogv
+**/*.pdf
+**/*.docx?
+**/*.xlsx?
+**/*.zip
+**/*.tar
+**/*.tar.gz
+**/*.gz
+**/*.7z
+**/*.csv

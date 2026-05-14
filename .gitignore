@@ -1,0 +1,38 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# OS junk
+Thumbs.db
+desktop.ini
+
+# Legacy / per-user runtime data — attachments and any other workspace-scoped
+# Glyph state must NEVER be checked in. The live app uses app_local_data_dir.
+.glyph/
+src-tauri/.glyph/
