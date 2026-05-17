@@ -661,28 +661,37 @@ async fn save_sessions(
     let app = webview.app_handle();
     let path = state_file_path_for(app, &label)?;
 
-    // Phase 0.5 PR3 backstop: the frontend's Session shape doesn't yet
-    // carry `accountId` (that's PR4 work). Without this defensive
-    // stamping, every save_sessions call wipes the `accountId` field my
-    // startup stamping pass + ensure_first_account / glyph_add_account
-    // wrote — and removing the default account would silently orphan
-    // every session, the exact bug the PR3 step 16 smoke test caught.
+    // Phase 0.5 PR3 backstop, refined in PR4 chunk 3.5:
+    // Stamping rules for sessions in this window:
+    //   1. Effective account = perWindowAccount[label]    (PR4: window
+    //      default wins so new tabs in this window inherit THIS window's
+    //      chosen account, not the global default)
+    //                         ?? defaultAccountId         (fallback)
+    //   2. Sessions with no accountId   -> stamp with effective.
+    //   3. Sessions with an accountId that no longer exists in
+    //      accounts.json (stale ref, e.g. account was removed)
+    //      -> re-stamp with effective (self-healing).
+    //   4. Sessions with a VALID accountId -> leave alone (per-tab
+    //      account routing is the source of truth; PR4 chunk 4's
+    //      lock-at-SEND prevents users from changing this mid-tab).
     //
-    // Cheap server-side fix: before persisting, walk both `sessions`
-    // and `archivedSessions` arrays and inject `accountId =
-    // defaultAccountId` on any session lacking one. Idempotent (already-
-    // stamped sessions keep their value, even if it differs from the
-    // current default — that's PR4's per-window-account binding job).
-    //
-    // If accounts.json isn't loadable or has no default, we skip
-    // stamping silently — preserves v0.3-style behavior for the
-    // pre-first-account-add window.
-    let default_account_id = match load_accounts(app) {
-        Ok(f) => f.default_account_id,
-        Err(_) => None,
+    // If accounts.json is unloadable or has zero accounts, skip stamping
+    // entirely — preserves v0.3-style "no accounts yet" behavior.
+    let (effective_account_id, valid_account_ids) = match load_accounts(app) {
+        Ok(f) => {
+            let valid: std::collections::HashSet<String> =
+                f.accounts.iter().map(|a| a.id.clone()).collect();
+            let effective = f
+                .per_window_account
+                .get(&label)
+                .cloned()
+                .or(f.default_account_id);
+            (effective, valid)
+        }
+        Err(_) => (None, std::collections::HashSet::new()),
     };
-    if let Some(default_id) = default_account_id.as_deref() {
-        inject_account_id_into_sessions_value(&mut sessions, default_id);
+    if let Some(effective) = effective_account_id.as_deref() {
+        inject_or_heal_account_id(&mut sessions, effective, &valid_account_ids);
     }
 
     let serialized =
@@ -696,19 +705,35 @@ async fn save_sessions(
 
 // Shared helper used by save_sessions to ensure every Session object in
 // the payload (in either the `sessions` or `archivedSessions` arrays)
-// has an `accountId`. Only sets it when missing — preserves any
-// explicit value the (future PR4) frontend may already have written.
+// has a VALID `accountId`. Sets it when missing AND replaces it when
+// the existing value points at an account that no longer exists in
+// accounts.json (self-healing for the "account removed, sessions still
+// reference it" case). Leaves valid accountIds untouched — per-tab
+// account routing is the source of truth there.
 //
 // Tolerates the bare-array root shape that older Glyph versions wrote,
 // matching the same shape branches as stamp_account_id_on_legacy_state.
-fn inject_account_id_into_sessions_value(value: &mut Value, account_id: &str) {
-    let stamp_arr = |arr: &mut Vec<Value>, account_id: &str| {
+fn inject_or_heal_account_id(
+    value: &mut Value,
+    effective_account_id: &str,
+    valid_ids: &std::collections::HashSet<String>,
+) {
+    let stamp_arr = |arr: &mut Vec<Value>| {
         for session in arr.iter_mut() {
             if let Some(obj) = session.as_object_mut() {
-                if !obj.contains_key("accountId") {
+                let current = obj
+                    .get("accountId")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let needs_stamp = match current.as_deref() {
+                    None => true,
+                    Some(s) if s.is_empty() => true,
+                    Some(s) => !valid_ids.contains(s),
+                };
+                if needs_stamp {
                     obj.insert(
                         "accountId".to_string(),
-                        Value::String(account_id.to_string()),
+                        Value::String(effective_account_id.to_string()),
                     );
                 }
             }
@@ -717,11 +742,11 @@ fn inject_account_id_into_sessions_value(value: &mut Value, account_id: &str) {
     if let Some(obj) = value.as_object_mut() {
         for key in ["sessions", "archivedSessions"] {
             if let Some(arr) = obj.get_mut(key).and_then(|x| x.as_array_mut()) {
-                stamp_arr(arr, account_id);
+                stamp_arr(arr);
             }
         }
     } else if let Some(arr) = value.as_array_mut() {
-        stamp_arr(arr, account_id);
+        stamp_arr(arr);
     }
 }
 

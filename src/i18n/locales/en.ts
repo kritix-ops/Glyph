@@ -319,6 +319,7 @@ const en: HeResources = {
       moreSessions: 'more conversations…',
       closeOne: 'Close this conversation',
       closeAll: 'Close all',
+      renameTitle: 'Click to rename',
       archivedNote_one:
         '1 archived conversation on this account will become read-only (history is preserved, but you cannot resume it).',
       archivedNote_other:

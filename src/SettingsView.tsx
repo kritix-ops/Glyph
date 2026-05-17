@@ -1611,6 +1611,30 @@ function AccountsSection() {
   const [add, setAdd] = useState<AddModalState>({ kind: 'closed' })
   const [login, setLogin] = useState<LoginInFlight | null>(null)
   const [remove, setRemove] = useState<RemoveConfirm | null>(null)
+  // Inline-rename state: the account being edited + the in-flight label.
+  // Null when no row is being renamed. Esc cancels, Enter commits.
+  const [renaming, setRenaming] = useState<{ id: string; label: string } | null>(null)
+
+  const commitRename = async () => {
+    if (!renaming) return
+    const trimmed = renaming.label.trim()
+    if (!trimmed) {
+      setRenaming(null)
+      return
+    }
+    try {
+      await invoke('glyph_set_account_label', {
+        accountId: renaming.id,
+        label: trimmed,
+      })
+      console.info('[glyph account] rename ok', { id: renaming.id, label: trimmed })
+      setRenaming(null)
+      await reload()
+    } catch (e) {
+      console.error('[glyph account] rename failed', e)
+      // Keep the editor open so the user can fix and retry.
+    }
+  }
 
   // Refs hold the current in-flight login + accounts file so event
   // listeners (mounted once) always see fresh values without re-binding.
@@ -2017,9 +2041,40 @@ function AccountsSection() {
                  *  LTR even in Hebrew context — wrapped with dir="ltr". */}
                 <div className="px-3 pt-2.5 pb-1.5 flex flex-col gap-1">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-sm font-semibold text-gray-900" dir="auto">
-                      {acct.label}
-                    </span>
+                    {renaming?.id === acct.id ? (
+                      <input
+                        type="text"
+                        value={renaming.label}
+                        onChange={(e) =>
+                          setRenaming({ id: acct.id, label: e.target.value })
+                        }
+                        onBlur={() => void commitRename()}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault()
+                            void commitRename()
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault()
+                            setRenaming(null)
+                          }
+                        }}
+                        dir="auto"
+                        autoFocus
+                        className="text-sm font-semibold text-gray-900 bg-white border border-gray-400 rounded px-1.5 py-0.5 focus:outline-none focus:border-gray-700"
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRenaming({ id: acct.id, label: acct.label })
+                        }
+                        className="text-sm font-semibold text-gray-900 hover:bg-gray-100 rounded px-1.5 py-0.5 -mx-1.5 -my-0.5"
+                        title={t('accounts.renameTitle')}
+                        dir="auto"
+                      >
+                        {acct.label}
+                      </button>
+                    )}
                     {isDefault && (
                       <span className="text-[10px] uppercase tracking-wider rounded bg-gray-900 text-white px-1.5 py-0.5">
                         {t('accounts.defaultBadge')}
