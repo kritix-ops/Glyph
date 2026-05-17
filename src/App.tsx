@@ -8114,6 +8114,19 @@ interface ToolbarProps {
   onEffortChange: (value: Effort | null) => void
   onClearAgent: () => void
   onTogglePinAgent: () => void
+  // Phase 0.5 PR4 chunk 3: window-chrome account switcher. Renders
+  // before the model picker when there's at least one account. Click
+  // opens the shared context menu with switchable accounts + a
+  // "Manage accounts" link that deep-links into Settings.
+  accounts: Array<{ id: string; label: string; color: string }>
+  windowAccountId: string | null
+  onSetWindowAccount: (accountId: string) => void
+  onOpenAccountsSettings: () => void
+  onOpenContextMenu: (
+    e: React.MouseEvent,
+    items: ContextMenuItem[],
+    source: string,
+  ) => void
 }
 
 function Toolbar({
@@ -8123,9 +8136,18 @@ function Toolbar({
   onEffortChange,
   onClearAgent,
   onTogglePinAgent,
+  accounts,
+  windowAccountId,
+  onSetWindowAccount,
+  onOpenAccountsSettings,
+  onOpenContextMenu,
 }: ToolbarProps) {
   const { t: tr } = useTranslation(['chat', 'common'])
   const isBypass = session.permissionMode === 'bypassPermissions'
+  const currentAccount =
+    windowAccountId != null
+      ? accounts.find((a) => a.id === windowAccountId) ?? null
+      : null
   return (
     // Direction inherits from <html dir>; chrome flips with UI language.
     <div className="border-t border-gray-200 bg-gray-50 px-4 py-2 text-sm">
@@ -8150,6 +8172,53 @@ function Toolbar({
        *  flex-wrap preserves the narrow-window behavior (labels wrap
        *  to a second line rather than clip). */}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-2 w-full">
+      {accounts.length > 0 && (
+        <button
+          type="button"
+          onClick={(e) => {
+            // PR4 chunk 3: open the shared context menu with one row per
+            // account (switching the WINDOW default) plus a "Manage
+            // accounts" deep-link into Settings. Per-tab account
+            // overrides are PR4 chunk 4's empty-tab pill — this chip
+            // controls the window-level default, which is what new tabs
+            // in this window inherit on creation.
+            const items: ContextMenuItem[] = []
+            for (const a of accounts) {
+              const isActive = a.id === windowAccountId
+              items.push({
+                id: `acct-${a.id}`,
+                label: a.label,
+                action: isActive ? () => {} : () => onSetWindowAccount(a.id),
+                // Use checked marker if the data model supports it;
+                // ContextMenuItem may or may not. Title gets a small
+                // dot annotation via the label string for robustness.
+              })
+            }
+            items.push({
+              id: 'manage-accounts',
+              label: tr('chat:toolbar.manageAccounts'),
+              action: onOpenAccountsSettings,
+            })
+            onOpenContextMenu(e, items, 'toolbar-account')
+          }}
+          className="flex items-center gap-1.5 text-gray-600 hover:text-gray-900 px-2 py-1 rounded hover:bg-white border border-transparent hover:border-gray-300"
+          title={
+            currentAccount
+              ? tr('chat:toolbar.accountTitle', { label: currentAccount.label })
+              : tr('chat:toolbar.accountTitleEmpty')
+          }
+        >
+          <span
+            className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
+            style={{ backgroundColor: currentAccount?.color ?? '#9ca3af' }}
+            aria-hidden
+          />
+          <span className="text-[11px] whitespace-nowrap" dir="auto">
+            {currentAccount?.label ?? tr('chat:toolbar.accountNone')}
+          </span>
+          <span className="text-[10px] opacity-50">▾</span>
+        </button>
+      )}
       <label className="flex items-center gap-1.5 text-gray-600">
         <span className="text-[11px] shrink-0 whitespace-nowrap">{tr('chat:toolbar.model')}</span>
         <select
@@ -11072,36 +11141,62 @@ function App() {
   }, [])
 
   const [sessions, setSessions] = useState<Session[]>(() => [newSession(1)])
-  // Phase 0.5 PR4: accountId -> color map for the per-tab stripe + dot
-  // indicator. Loaded once on mount via glyph_list_accounts and refreshed
-  // when the Settings > Accounts pane emits glyph:accounts-changed (after
-  // add/remove/recolor). Indexed by id for O(1) lookup in the TabStrip
-  // render hot path. Empty until accounts.json is loaded; tabs render
-  // with no account indicator in that window.
-  const [accountColorById, setAccountColorById] = useState<Record<string, string>>({})
+  // Phase 0.5 PR4: full accounts.json shape held at App level so the
+  // per-tab indicator (chunk 2), window-chrome switcher (chunk 3), and
+  // per-empty-tab pill (chunk 4) all consume the same source of truth.
+  // Loaded once on mount via glyph_list_accounts and refreshed when the
+  // Settings > Accounts pane emits glyph:accounts-changed (after
+  // add/remove/recolor/set-default/set-window-account).
+  const [accountsFile, setAccountsFile] = useState<{
+    accounts: Array<{
+      id: string
+      label: string
+      color: string
+      lastKnown?: { email?: string | null; subscription?: string | null }
+    }>
+    defaultAccountId: string | null
+    perWindowAccount: Record<string, string>
+  } | null>(null)
+  const accountColorById = useMemo(() => {
+    const m: Record<string, string> = {}
+    if (accountsFile) for (const a of accountsFile.accounts) m[a.id] = a.color
+    return m
+  }, [accountsFile])
+  const accountLabelById = useMemo(() => {
+    const m: Record<string, string> = {}
+    if (accountsFile) for (const a of accountsFile.accounts) m[a.id] = a.label
+    return m
+  }, [accountsFile])
+  // Which account this window has bound as its default (for new-tab
+  // inheritance + the window-chrome switcher chip). Derived in render
+  // from accountsFile + the current window's label; the actual mutator
+  // is glyph_set_window_account, called from the switcher.
+  const currentWindowLabel = useMemo(() => getCurrentWebviewWindow().label, [])
+  const currentWindowAccountId = useMemo(() => {
+    if (!accountsFile) return null
+    return (
+      accountsFile.perWindowAccount[currentWindowLabel] ??
+      accountsFile.defaultAccountId ??
+      null
+    )
+  }, [accountsFile, currentWindowLabel])
   useEffect(() => {
     let cancelled = false
     const load = async () => {
       try {
-        const f = await invoke<{
-          accounts: Array<{ id: string; color: string }>
-        }>('glyph_list_accounts')
-        if (cancelled) return
-        const map: Record<string, string> = {}
-        for (const a of f.accounts) map[a.id] = a.color
-        setAccountColorById(map)
-        console.info('[glyph account] tab indicator color map loaded', {
+        const f = await invoke<typeof accountsFile>('glyph_list_accounts')
+        if (cancelled || !f) return
+        setAccountsFile(f)
+        console.info('[glyph account] accounts loaded', {
           count: f.accounts.length,
+          windowDefault:
+            f.perWindowAccount[currentWindowLabel] ?? f.defaultAccountId,
         })
       } catch (e) {
-        console.warn('[glyph account] color map load failed', e)
+        console.warn('[glyph account] accounts load failed', e)
       }
     }
     void load()
-    // Refresh on the cross-pane event the Settings AccountsSection will
-    // emit after add/remove/recolor. For now we just listen for the same
-    // event glyph:accounts-changed; AccountsSection can be wired to emit
-    // it in a follow-up (today it just re-renders Settings locally).
     let un: UnlistenFn | null = null
     void listen<unknown>('glyph:accounts-changed', () => {
       void load()
@@ -11113,7 +11208,7 @@ function App() {
       cancelled = true
       un?.()
     }
-  }, [])
+  }, [currentWindowLabel])
   // Composer history per workspace. Loaded once on mount from history.json
   // (handled by the effect below), then mutated locally on every submit and
   // saved back debounced. Read by Composer's Up/Down nav and by
@@ -17180,6 +17275,43 @@ function App() {
               onEffortChange={handleEffortChange}
               onClearAgent={handleClearAgent}
               onTogglePinAgent={handleTogglePinAgent}
+              accounts={accountsFile?.accounts ?? []}
+              windowAccountId={currentWindowAccountId}
+              onSetWindowAccount={async (accountId) => {
+                console.info('[glyph account] set-window-account dispatch', {
+                  window: currentWindowLabel,
+                  accountId,
+                })
+                try {
+                  await invoke('glyph_set_window_account', {
+                    windowLabel: currentWindowLabel,
+                    accountId,
+                  })
+                  // Refresh local state + every other window's listener
+                  // by emitting glyph:accounts-changed (the App-level
+                  // load() picks it up). Optimistic update keeps the
+                  // chip from flashing the old value mid-roundtrip.
+                  setAccountsFile((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          perWindowAccount: {
+                            ...prev.perWindowAccount,
+                            [currentWindowLabel]: accountId,
+                          },
+                        }
+                      : prev,
+                  )
+                  void emit('glyph:accounts-changed', {})
+                } catch (e) {
+                  console.error('[glyph account] set-window-account failed', e)
+                }
+              }}
+              onOpenAccountsSettings={() => {
+                setSettingsInitialCategory('accounts')
+                setShowSettings(true)
+              }}
+              onOpenContextMenu={openContextMenu}
             />
           )}
           <StreamingStatus

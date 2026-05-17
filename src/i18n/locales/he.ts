@@ -213,6 +213,10 @@ const he = {
       model: 'מודל (Model)',
       mode: 'מצב (Mode)',
       effort: 'מאמץ (Effort)',
+      accountNone: 'ללא חשבון',
+      accountTitle: 'חשבון: {{label}} — לחץ להחלפה',
+      accountTitleEmpty: 'בחר חשבון לחלון זה',
+      manageAccounts: 'ניהול חשבונות…',
       effortTitle: 'כמה Claude יחשוב לפני שיענה',
       // Choice labels include the English term in parentheses because
       // these are technical terms (Model / Effort / Permission modes)
