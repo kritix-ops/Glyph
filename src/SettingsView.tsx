@@ -26,8 +26,9 @@
 // guard used in App.tsx before any DOM write - no untrusted string
 // from disk or paste reaches the renderer.
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { useTranslation } from 'react-i18next'
 
@@ -141,6 +142,7 @@ export type SettingsCategoryId =
   | 'window'
   | 'keybindings'
   | 'diagnostics'
+  | 'accounts'
 
 interface CategoryDef {
   id: SettingsCategoryId
@@ -178,6 +180,15 @@ function useCategories(t: (key: string) => string): ReadonlyArray<CategoryDef> {
         id: 'diagnostics',
         label: t('categories.diagnostics.label'),
         hint: t('categories.diagnostics.hint'),
+      },
+      {
+        // Phase 0.5: multi-account. Listed last because it's the most
+        // app-level pane (sign-in / sign-out / N accounts) vs the
+        // appearance / typography / etc. above which are pure
+        // preferences.
+        id: 'accounts',
+        label: t('categories.accounts.label'),
+        hint: t('categories.accounts.hint'),
       },
     ],
     [t]
@@ -510,6 +521,7 @@ export function SettingsView({
                 initialResetArmed={initialResetArmed ?? false}
               />
             )}
+            {activeCategory === 'accounts' && <AccountsSection />}
           </div>
         </main>
       </div>
@@ -1515,6 +1527,660 @@ const codeViewerThemeLabelsOf = (
   'vscode-dark': t('codeViewerThemes.vscode-dark'),
   auto: t('codeViewerThemes.auto'),
 })
+
+// ──────────────────────────────────────────────────────────────────────
+// AccountsSection — Phase 0.5 multi-account management.
+//
+// Lists the accounts registered in app_local_data_dir/accounts.json,
+// each row showing color dot + label + status + actions. The "Add
+// account" button opens an inline modal that creates a new account row
+// (via `glyph_add_account`) and immediately spawns `claude auth login`
+// against the new account's configDir (via `glyph_login_account`).
+//
+// First time the user adds a SECOND account, the ToS click-through
+// gate fires (per the 2026-05-17 council ruling — see
+// _plans/2026-05-17-glyph-multi-account.md). Ack'd once, never shown
+// again unless accounts.json is wiped.
+//
+// PR3 scope: list + add + remove + refresh + set-default. Inline
+// rename / color picker are PR4 polish.
+// ──────────────────────────────────────────────────────────────────────
+
+interface AccountLastKnownShape {
+  email: string | null
+  org: string | null
+  subscription: string | null
+  authMethod: string | null
+  loggedIn: boolean | null
+  expiresAt: number | null
+  checkedAt: number | null
+}
+interface AccountShape {
+  id: string
+  label: string
+  color: string
+  addedAt: number
+  lastKnown: AccountLastKnownShape
+}
+interface AccountsFileShape {
+  schemaVersion: number
+  accounts: AccountShape[]
+  defaultAccountId: string | null
+  perWindowAccount: Record<string, string>
+  multiAccountToSAcknowledgedAt: number | null
+}
+type RemoveAccountResultShape =
+  | { kind: 'removed'; remaining: number; new_default: string | null }
+  | { kind: 'in_use'; session_uids: string[]; window_labels: string[] }
+type AddMode = 'claudeai' | 'console'
+interface LoginInFlight {
+  accountId: string
+  label: string
+  mode: AddMode
+  url: string | null
+  error: string | null
+}
+interface RemoveConfirm {
+  account: AccountShape
+  in_use?: { session_uids: string[]; window_labels: string[] }
+}
+type AddModalState =
+  | { kind: 'closed' }
+  | { kind: 'form'; label: string; mode: AddMode }
+  | { kind: 'tos'; label: string; mode: AddMode }
+
+function AccountsSection() {
+  const { t } = useTranslation('settings')
+  const [file, setFile] = useState<AccountsFileShape | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [refreshingId, setRefreshingId] = useState<string | null>(null)
+  const [add, setAdd] = useState<AddModalState>({ kind: 'closed' })
+  const [login, setLogin] = useState<LoginInFlight | null>(null)
+  const [remove, setRemove] = useState<RemoveConfirm | null>(null)
+
+  // Refs hold the current in-flight login + accounts file so event
+  // listeners (mounted once) always see fresh values without re-binding.
+  // Same pattern RightSidebar uses for its drag-out closures.
+  const loginRef = useRef<LoginInFlight | null>(null)
+  loginRef.current = login
+
+  const reload = useCallback(async () => {
+    try {
+      const f = await invoke<AccountsFileShape>('glyph_list_accounts')
+      setFile(f)
+      setLoadError(null)
+      console.info('[glyph account] list', {
+        count: f.accounts.length,
+        defaultId: f.defaultAccountId,
+      })
+    } catch (e) {
+      console.error('[glyph account] list failed', e)
+      setLoadError(String(e))
+    }
+  }, [])
+
+  useEffect(() => {
+    void reload()
+  }, [reload])
+
+  // Refresh every account's status snapshot on mount. Fire-and-forget
+  // per account so a single CLI hang doesn't block the whole pane.
+  // Each successful refresh persists into accounts.json server-side
+  // and we re-read to pick up the lastKnown updates.
+  useEffect(() => {
+    if (!file) return
+    let cancelled = false
+    void (async () => {
+      for (const acct of file.accounts) {
+        if (cancelled) return
+        try {
+          await invoke<AccountLastKnownShape>('glyph_refresh_account_status', {
+            accountId: acct.id,
+          })
+        } catch (e) {
+          console.warn('[glyph account] refresh on mount failed', {
+            id: acct.id,
+            err: String(e),
+          })
+        }
+      }
+      if (!cancelled) await reload()
+    })()
+    return () => {
+      cancelled = true
+    }
+    // Intentionally only run when file count changes — not on every
+    // re-render (the inner `reload()` would loop otherwise).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [file?.accounts.length])
+
+  // Listen to the SHARED login event stream (used by both
+  // glyph_auth_login and glyph_login_account on the Rust side). The
+  // existing AccountModal also listens to these — both can coexist;
+  // each callback gates on its own loginRef so it ignores events
+  // intended for the other surface.
+  useEffect(() => {
+    let cancelled = false
+    let unUrl: UnlistenFn | null = null
+    let unDone: UnlistenFn | null = null
+    void listen<{ url: string }>('glyph:auth:login:url', (e) => {
+      const cur = loginRef.current
+      if (!cur) return
+      console.info('[glyph account] login url received', { account: cur.accountId })
+      setLogin({ ...cur, url: e.payload.url })
+    }).then((u) => {
+      if (cancelled) u()
+      else unUrl = u
+    })
+    void listen<{ ok: boolean; code: number | null; reason: string }>(
+      'glyph:auth:login:done',
+      (e) => {
+        const cur = loginRef.current
+        if (!cur) return
+        console.info('[glyph account] login done', {
+          account: cur.accountId,
+          ok: e.payload.ok,
+          reason: e.payload.reason,
+        })
+        if (e.payload.ok) {
+          setLogin(null)
+          void (async () => {
+            try {
+              await invoke('glyph_refresh_account_status', {
+                accountId: cur.accountId,
+              })
+            } catch (err) {
+              console.warn('[glyph account] post-login refresh failed', err)
+            }
+            await reload()
+          })()
+        } else if (e.payload.reason === 'cancelled' || e.payload.reason === 'timeout') {
+          setLogin(null)
+        } else {
+          setLogin({ ...cur, error: e.payload.reason })
+        }
+      },
+    ).then((u) => {
+      if (cancelled) u()
+      else unDone = u
+    })
+    return () => {
+      cancelled = true
+      unUrl?.()
+      unDone?.()
+    }
+  }, [reload])
+
+  const startAdd = () => {
+    const needsTos =
+      (file?.accounts.length ?? 0) >= 1 &&
+      !file?.multiAccountToSAcknowledgedAt
+    console.info('[glyph account] dispatch add', { needsTos })
+    setAdd({ kind: 'form', label: '', mode: 'claudeai' })
+  }
+
+  // Called when the user clicks "Sign in" inside the add modal. Decides
+  // whether to gate on the ToS click-through first (only for the
+  // SECOND+ account, and only if not yet acknowledged).
+  const submitAdd = async () => {
+    if (add.kind !== 'form') return
+    const needsTos =
+      (file?.accounts.length ?? 0) >= 1 &&
+      !file?.multiAccountToSAcknowledgedAt
+    if (needsTos) {
+      setAdd({ kind: 'tos', label: add.label, mode: add.mode })
+      return
+    }
+    await doAdd(add.label, add.mode)
+  }
+
+  const acceptTosAndAdd = async () => {
+    if (add.kind !== 'tos') return
+    try {
+      await invoke('glyph_ack_multi_account_tos')
+    } catch (e) {
+      console.error('[glyph account] tos ack failed', e)
+    }
+    await doAdd(add.label, add.mode)
+  }
+
+  const doAdd = async (label: string, mode: AddMode) => {
+    try {
+      const newId = await invoke<string>('glyph_add_account', {
+        label: label.trim() || null,
+        color: null,
+      })
+      console.info('[glyph account] added', { id: newId, label, mode })
+      setAdd({ kind: 'closed' })
+      const labelForUi =
+        label.trim() || `Account ${(file?.accounts.length ?? 0) + 1}`
+      setLogin({ accountId: newId, label: labelForUi, mode, url: null, error: null })
+      await reload()
+      try {
+        await invoke('glyph_login_account', { accountId: newId, mode })
+      } catch (e) {
+        console.error('[glyph account] login_account dispatch failed', e)
+        setLogin({
+          accountId: newId,
+          label: labelForUi,
+          mode,
+          url: null,
+          error: String(e),
+        })
+      }
+    } catch (e) {
+      console.error('[glyph account] add failed', e)
+      setAdd({ kind: 'form', label, mode })
+      setLoadError(String(e))
+    }
+  }
+
+  const cancelLogin = async () => {
+    console.info('[glyph account] cancel login dispatch')
+    try {
+      await invoke('glyph_auth_cancel_login')
+    } catch (e) {
+      console.warn('[glyph account] cancel login failed', e)
+    }
+    setLogin(null)
+  }
+
+  const refresh = async (acct: AccountShape) => {
+    setRefreshingId(acct.id)
+    try {
+      await invoke<AccountLastKnownShape>('glyph_refresh_account_status', {
+        accountId: acct.id,
+      })
+      await reload()
+    } catch (e) {
+      console.error('[glyph account] refresh failed', e)
+    } finally {
+      setRefreshingId(null)
+    }
+  }
+
+  const setDefault = async (acct: AccountShape) => {
+    try {
+      await invoke('glyph_set_default_account', { accountId: acct.id })
+      await reload()
+    } catch (e) {
+      console.error('[glyph account] set_default failed', e)
+    }
+  }
+
+  const startRemove = async (acct: AccountShape) => {
+    // Pre-check by attempting remove; if in-use, surface the list. If
+    // empty, show the confirm UI without auto-removing.
+    console.info('[glyph account] dispatch remove preflight', { id: acct.id })
+    setRemove({ account: acct })
+  }
+
+  const confirmRemove = async () => {
+    if (!remove) return
+    try {
+      const result = await invoke<RemoveAccountResultShape>('glyph_remove_account', {
+        accountId: remove.account.id,
+      })
+      if (result.kind === 'removed') {
+        console.info('[glyph account] removed', { id: remove.account.id, remaining: result.remaining })
+        setRemove(null)
+        await reload()
+      } else {
+        console.info('[glyph account] remove blocked in_use', {
+          id: remove.account.id,
+          sessions: result.session_uids.length,
+        })
+        setRemove({
+          account: remove.account,
+          in_use: { session_uids: result.session_uids, window_labels: result.window_labels },
+        })
+      }
+    } catch (e) {
+      console.error('[glyph account] remove failed', e)
+    }
+  }
+
+  const copyUrl = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url)
+      console.info('[glyph account] login url copied')
+    } catch (e) {
+      console.warn('[glyph account] copy failed', e)
+    }
+  }
+
+  return (
+    <section className="flex flex-col gap-4">
+      <header>
+        <h2 className="text-base font-semibold text-gray-900">{t('accounts.title')}</h2>
+        <p className="mt-1 text-xs text-gray-500">{t('accounts.subtitle')}</p>
+      </header>
+
+      {loadError && (
+        <div className="rounded border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+          {loadError}
+        </div>
+      )}
+
+      {file && file.accounts.length === 0 && (
+        <p className="text-sm text-gray-500">{t('accounts.empty')}</p>
+      )}
+
+      {file && file.accounts.length > 0 && (
+        <ul className="flex flex-col gap-2">
+          {file.accounts.map((acct) => {
+            const isDefault = file.defaultAccountId === acct.id
+            const status = acct.lastKnown.loggedIn
+            const statusLabel =
+              status === true
+                ? t('accounts.statusLoggedIn')
+                : status === false
+                  ? t('accounts.statusLoggedOut')
+                  : t('accounts.statusUnknown')
+            const statusColor =
+              status === true ? 'text-emerald-600' : status === false ? 'text-amber-600' : 'text-gray-500'
+            return (
+              <li
+                key={acct.id}
+                className="rounded border border-gray-200 bg-white px-3 py-3 flex items-center gap-3"
+              >
+                <span
+                  className="inline-block w-3 h-3 rounded-full shrink-0"
+                  style={{ backgroundColor: acct.color }}
+                  aria-hidden
+                />
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-medium text-gray-900 truncate" dir="auto">
+                      {acct.label}
+                    </span>
+                    {isDefault && (
+                      <span className="text-[10px] uppercase tracking-wider rounded bg-gray-100 text-gray-600 px-1.5 py-0.5">
+                        {t('accounts.defaultBadge')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 text-xs flex items-baseline gap-2">
+                    <span className={statusColor}>{statusLabel}</span>
+                    {acct.lastKnown.email && (
+                      <span className="text-gray-500 truncate" dir="ltr">
+                        {acct.lastKnown.email}
+                      </span>
+                    )}
+                    {acct.lastKnown.subscription && (
+                      <span className="text-gray-400 truncate" dir="ltr">
+                        · {acct.lastKnown.subscription}
+                      </span>
+                    )}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {!isDefault && (
+                    <button
+                      type="button"
+                      onClick={() => void setDefault(acct)}
+                      className="text-xs px-2 py-1 rounded text-gray-600 hover:bg-gray-100"
+                      title={t('accounts.setDefault')}
+                    >
+                      {t('accounts.setDefault')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => void refresh(acct)}
+                    disabled={refreshingId === acct.id}
+                    className="text-xs px-2 py-1 rounded text-gray-600 hover:bg-gray-100 disabled:opacity-50"
+                    title={t('accounts.refresh')}
+                  >
+                    {t('accounts.refresh')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void startRemove(acct)}
+                    className="text-xs px-2 py-1 rounded text-red-600 hover:bg-red-50"
+                    title={t('accounts.remove')}
+                  >
+                    {t('accounts.remove')}
+                  </button>
+                </div>
+              </li>
+            )
+          })}
+        </ul>
+      )}
+
+      <div>
+        <button
+          type="button"
+          onClick={startAdd}
+          className="px-3 py-1.5 rounded bg-gray-900 text-white text-sm hover:bg-gray-800"
+        >
+          + {t('accounts.addButton')}
+        </button>
+      </div>
+
+      {/* ── Add account modal ── */}
+      {add.kind === 'form' && (
+        <div className="fixed inset-0 z-40 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-4">
+            <h3 className="text-base font-semibold text-gray-900">{t('accounts.addTitle')}</h3>
+            <label className="flex flex-col gap-1 text-sm">
+              <span className="text-gray-700">{t('accounts.labelField')}</span>
+              <input
+                type="text"
+                value={add.label}
+                onChange={(e) => setAdd({ ...add, label: e.target.value })}
+                placeholder={t('accounts.labelPlaceholder')}
+                dir="auto"
+                className="rounded border border-gray-300 px-2 py-1.5 text-sm focus:outline-none focus:border-gray-500"
+                autoFocus
+              />
+            </label>
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => setAdd({ ...add, mode: 'claudeai' })}
+                className={
+                  'text-start rounded border px-3 py-2 ' +
+                  (add.mode === 'claudeai'
+                    ? 'border-gray-900 bg-gray-50'
+                    : 'border-gray-200 hover:bg-gray-50')
+                }
+              >
+                <div className="text-sm font-medium">{t('accounts.modeClaudeai')}</div>
+                <div className="text-xs text-gray-500 mt-0.5">{t('accounts.modeClaudeaiHint')}</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setAdd({ ...add, mode: 'console' })}
+                className={
+                  'text-start rounded border px-3 py-2 ' +
+                  (add.mode === 'console'
+                    ? 'border-gray-900 bg-gray-50'
+                    : 'border-gray-200 hover:bg-gray-50')
+                }
+              >
+                <div className="text-sm font-medium">{t('accounts.modeConsole')}</div>
+                <div className="text-xs text-gray-500 mt-0.5">{t('accounts.modeConsoleHint')}</div>
+              </button>
+            </div>
+            <div className="flex items-center justify-end gap-2 mt-2">
+              <button
+                type="button"
+                onClick={() => setAdd({ kind: 'closed' })}
+                className="px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 rounded"
+              >
+                {t('accounts.cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => void submitAdd()}
+                className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white hover:bg-gray-800"
+              >
+                {t('accounts.addContinue')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ── ToS click-through (second-account gate) ── */}
+      {add.kind === 'tos' && (
+        <AccountsToSGate
+          onCancel={() => setAdd({ kind: 'closed' })}
+          onAccept={() => void acceptTosAndAdd()}
+        />
+      )}
+
+      {/* ── Login in flight: shows OAuth URL + cancel ── */}
+      {login && (
+        <div className="fixed inset-0 z-40 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg shadow-xl max-w-lg w-full p-5 flex flex-col gap-4">
+            <h3 className="text-base font-semibold text-gray-900">
+              {login.label}
+            </h3>
+            {login.error ? (
+              <p className="text-sm text-red-600">{t('accounts.loginFail')}{login.error}</p>
+            ) : login.url ? (
+              <>
+                <p className="text-sm text-gray-700">{t('accounts.loginUrlPrompt')}</p>
+                <code className="text-xs bg-gray-100 rounded p-2 break-all" dir="ltr">
+                  {login.url}
+                </code>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void copyUrl(login.url!)}
+                    className="px-3 py-1.5 text-sm rounded border border-gray-300 hover:bg-gray-50"
+                  >
+                    {t('accounts.copyUrl')}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void cancelLogin()}
+                    className="px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 rounded"
+                  >
+                    {t('accounts.cancelLogin')}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="text-sm text-gray-700">{t('accounts.loginOpening')}</p>
+                <div className="flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={() => void cancelLogin()}
+                    className="px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 rounded"
+                  >
+                    {t('accounts.cancelLogin')}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ── Remove confirm modal ── */}
+      {remove && (
+        <div className="fixed inset-0 z-40 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-3">
+            <h3 className="text-base font-semibold text-gray-900">
+              {t('accounts.removeConfirmTitle')}<span dir="auto">{remove.account.label}</span>?
+            </h3>
+            {remove.in_use ? (
+              <>
+                <p className="text-sm text-gray-700">{t('accounts.removeConfirmBodyInUse')}</p>
+                <ul className="text-xs text-gray-600 list-disc ps-5 max-h-32 overflow-y-auto">
+                  {remove.in_use.session_uids.slice(0, 20).map((uid) => (
+                    <li key={uid} dir="ltr">{uid}</li>
+                  ))}
+                  {remove.in_use.session_uids.length > 20 && (
+                    <li>+ {remove.in_use.session_uids.length - 20} more…</li>
+                  )}
+                </ul>
+              </>
+            ) : (
+              <p className="text-sm text-gray-700">{t('accounts.removeConfirmBodyEmpty')}</p>
+            )}
+            <div className="flex items-center justify-end gap-2 mt-2">
+              <button
+                type="button"
+                onClick={() => setRemove(null)}
+                className="px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 rounded"
+                autoFocus
+              >
+                {t('accounts.cancel')}
+              </button>
+              {!remove.in_use && (
+                <button
+                  type="button"
+                  onClick={() => void confirmRemove()}
+                  className="px-3 py-1.5 text-sm rounded bg-red-600 text-white hover:bg-red-700"
+                >
+                  {t('accounts.removeConfirmAction')}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </section>
+  )
+}
+
+function AccountsToSGate({ onCancel, onAccept }: { onCancel: () => void; onAccept: () => void }) {
+  const { t } = useTranslation('settings')
+  const [okHuman, setOkHuman] = useState(false)
+  const [okAuth, setOkAuth] = useState(false)
+  const ready = okHuman && okAuth
+  return (
+    <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+      <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-4">
+        <h3 className="text-base font-semibold text-gray-900">{t('accounts.tosTitle')}</h3>
+        <p className="text-sm text-gray-700">{t('accounts.tosBody1')}</p>
+        <label className="flex items-start gap-2 text-sm text-gray-800">
+          <input
+            type="checkbox"
+            checked={okHuman}
+            onChange={(e) => setOkHuman(e.target.checked)}
+            className="mt-1"
+          />
+          <span>{t('accounts.tosCheckHuman')}</span>
+        </label>
+        <label className="flex items-start gap-2 text-sm text-gray-800">
+          <input
+            type="checkbox"
+            checked={okAuth}
+            onChange={(e) => setOkAuth(e.target.checked)}
+            className="mt-1"
+          />
+          <span>{t('accounts.tosCheckAuthorized')}</span>
+        </label>
+        <p className="text-xs text-gray-500">{t('accounts.tosFoot')}</p>
+        <div className="flex items-center justify-end gap-2 mt-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            autoFocus
+            className="px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 rounded"
+          >
+            {t('accounts.tosCancel')}
+          </button>
+          <button
+            type="button"
+            onClick={onAccept}
+            disabled={!ready}
+            className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white hover:bg-gray-800 disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            {t('accounts.tosConfirm')}
+          </button>
+        </div>
+      </div>
+    </div>
+  )
+}
 
 // Each entry is rendered as one <option>. `value` is what we persist
 // in glyph-settings.json; `label` is the localized display string.

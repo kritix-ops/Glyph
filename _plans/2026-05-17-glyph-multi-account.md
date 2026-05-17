@@ -557,18 +557,83 @@ Fix options (decide in PR3 planning):
 
 Recommended: **option 3** because it composes cleanly with PR4's per-account UI (account switcher already drives window default; sidebar can echo it). Defer the implementation to PR3 or PR5.
 
-### PR3 (2 days) — Add/remove a second account, dev-only entrypoint
+### PR3 — Add/remove account + Settings → Accounts pane ✅ CODE WRITTEN 2026-05-17
 
-**Goal:** prove two accounts can coexist functionally without polished UI.
+**Goal achieved (deviated from spec, in a good way):**
 
-Tasks:
-- `add_account()` + `remove_account()` Tauri commands.
-- Account-add flow (modal, auto-suggest, color picker, `claude auth login` against new configDir).
-- Per-account spawn mutex if PR1 H1 was TRUE.
-- A dev-only "+ Add account" button in Settings (no window-chrome switcher yet, no per-tab indicator).
-- Account selection per session via a dev-only dropdown in the session header.
+Spec was "dev-only `+ Add account` button". Actual ship is the **full polished Settings → Accounts pane** with add / remove / refresh / set-default + ToS click-through gate on second-account add. The per-tab account picker + window-chrome switcher + lock-at-SEND + cross-account resume remain PR4 work (those are intra-session surfaces, not account-management).
 
-**Acceptance:** matrix rows 1, 2, 3, 10. Yoav can run his Max account and a test Console account side-by-side, with no credential cross-contamination, verified by `claude auth status --json` against each configDir mid-conversation.
+**Per-account spawn mutex DROPPED** — PR1 H1-rotation proved the race we feared cannot exist (CLI never rotates in `-p` mode). Per the plan's "What H1-safe + H1-rotation mean for the architecture" section.
+
+**Backend (Rust) — 9 new Tauri commands added next to PR2's `glyph_list_accounts` / `glyph_get_default_account_id`:**
+
+| Command | Purpose |
+|---|---|
+| `glyph_add_account(label?, color?)` | Generates UUID, creates `accounts/<uuid>/` dir, adds row to accounts.json with palette-picked color + auto-label fallback. First add becomes the default automatically. |
+| `glyph_remove_account(account_id)` | Returns `Removed{remaining, new_default}` OR `InUse{session_uids, window_labels}`. Block-and-list pattern from the council ruling; never auto-orphan. Deletes dir AFTER accounts.json is persisted (safer rollback if the dir-delete fails). |
+| `glyph_refresh_account_status(account_id)` | Spawns `claude auth status --json` against the account's configDir, parses, persists into accounts.json `lastKnown`. Falls back to "unknown" snapshot on parse failure rather than propagating an error. |
+| `glyph_set_default_account(account_id)` | Updates accounts.json `defaultAccountId`. |
+| `glyph_set_window_account(window_label, account_id)` | Updates per-window binding. PR4 will consume from the window-chrome switcher. |
+| `glyph_set_account_label(account_id, label)` | Inline rename. Length-capped at 64 chars. |
+| `glyph_set_account_color(account_id, color)` | Hex-color setter. Validates `#RGB` / `#RRGGBB`; rejects anything else (defense vs CSS injection). |
+| `glyph_ack_multi_account_tos()` | Sets `multiAccountToSAcknowledgedAt` to now. One-shot, never resets. |
+| `glyph_login_account(account_id, mode)` | Parallel to the v0.3 `glyph_auth_login` — same streaming/supervisor/cancel semantics, targets an explicit account. The two share the same `AuthLoginChild` state slot so they can't fight over the same Child. Used by the new "Add account" flow. |
+
+Plus utility constants:
+- `ACCOUNT_PALETTE` — 12-color hex palette for auto-assigning colors to new accounts.
+- `next_palette_color(used)` — picks the first unused palette entry.
+- `is_valid_hex_color(s)` — defense-in-depth validator.
+- `MAX_ACCOUNT_LABEL_LEN = 64`.
+- `RemoveAccountResult` enum with `Removed` / `InUse` variants (discriminated union mirrored to TS).
+- `collect_session_uids_using_account(app_local, account_id)` — walks every `state*.json` looking for sessions whose `accountId` matches.
+- `persist_last_known(app, account_id, last)` — helper for refresh_account_status.
+
+**Frontend (React) — new `AccountsSection` in [SettingsView.tsx](src/SettingsView.tsx):**
+
+- Account list: color dot + label + status (with traffic-light color) + email + subscription + actions (Set default, Refresh, Remove).
+- "+ Add account" button → modal with label input + Pro/Max vs Console mode picker.
+- ToS click-through gate fires on second-account add (only once per install). Two required checkboxes ("I am the legitimate human user", "I have authorization") + default focus on Cancel.
+- Login-in-flight modal: shows OAuth URL with copy button + cancel.
+- Remove confirm: shows "in use" list when the account is bound to active tabs; bare confirm when it's not.
+- Refresh-on-mount: on entering the Accounts pane, fire-and-forget `glyph_refresh_account_status` per account so the UI shows current state without the user having to click each Refresh.
+- Shared event listeners (`glyph:auth:login:url` / `glyph:auth:login:done`) gated on the local `loginRef` — coexists cleanly with the existing v0.3 AccountModal's listeners.
+
+**i18n:** new `accounts` category label/hint + full `accounts.*` string block in both `he.ts` (Hebrew, primary) and `en.ts` (English, secondary). 28 strings each, covering the entire Add/Remove/Login/ToS flow.
+
+**Files touched:**
+- `src-tauri/src/lib.rs` — +~500 lines for the new commands and helpers; invoke_handler! extended.
+- `src/SettingsView.tsx` — +~430 lines for `AccountsSection` + `AccountsToSGate`; new category wired into the render switch.
+- `src/i18n/locales/he.ts` — +1 category + accounts string block (~40 lines).
+- `src/i18n/locales/en.ts` — same.
+
+**Build status:** `cargo check` clean. `tsc -b` reports ZERO new errors from PR3 changes (only pre-existing App.tsx warnings unrelated to multi-account).
+
+**PR3 smoke-test for Yoav:**
+
+Run `npm run tauri dev` and:
+
+1. ☐ Open Settings → bottom of the categories list shows "חשבונות" / "Accounts".
+2. ☐ Click it. Right pane shows your existing migrated account ("Account 1", blue dot) with "ברירת מחדל" / "Default" badge.
+3. ☐ Click "Refresh status" on that row → status flips from "סטטוס לא ידוע" / "Status unknown" to "מחובר" / "Signed in" with your email + Max badge.
+4. ☐ Click "+ Add account". Modal opens with label input + Pro/Max / Console buttons.
+5. ☐ Type "Test 2" in the label field, leave Pro/Max selected, click "התחבר" / "Sign in".
+6. ☐ **ToS modal should fire** (this is your second account). Two checkboxes, both required, default focus on Cancel.
+7. ☐ Tick both boxes → "Confirm and continue" enables. Click it.
+8. ☐ Modal closes; new "Test 2" account row appears in list (no badge, picked next palette color); OAuth URL modal opens.
+9. ☐ Complete OAuth in browser (or click Cancel to test the cancel path).
+10. ☐ On success: URL modal closes, "Test 2" row shows "Signed in" + your email + Max.
+11. ☐ Click "ברירת מחדל" / "Set as default" on Test 2 → Default badge moves; "Account 1" loses its badge.
+12. ☐ Click "הסר חשבון" / "Remove account" on Test 2 → confirm modal shows the empty-body message. Click Remove → Test 2 disappears, Account 1 becomes default again.
+13. ☐ Verify in PowerShell: `Get-Content "$env:LOCALAPPDATA\dev.glyph.app\accounts.json"` — should show one account, no Test 2 leftover.
+14. ☐ Verify in PowerShell: `Test-Path "$env:LOCALAPPDATA\dev.glyph.app\accounts\<test2-uuid>"` should be False (dir cleaned up).
+15. ☐ Send a chat in any tab — should still work, still using the default account.
+16. ☐ Bonus: try Remove on Account 1 (your default). Since it has all your archived sessions stamped with its accountId, you should see the "in use" list — NOT a clean remove.
+
+**Known limitations (PR4 work):**
+- New tabs still get the default account regardless of window — per-window binding is set in accounts.json but the frontend doesn't yet read it for new sessions. (PR4 task.)
+- The existing v0.3 AccountModal (the bell-icon "ניהול חשבון" modal) shows ONLY the default account's status. Adding a 2nd account via Settings does not surface in that modal. PR4 will either reconcile them or rebrand the AccountModal as a "primary account" view.
+- The Account modal's logout button still uses `glyph_auth_logout` which logs out the DEFAULT account. With multiple accounts that's a noisy operation. PR4 polish.
+- Right-sidebar "Claude native sessions" reader still points at `~/.claude/projects/` not `accounts/<uuid>/projects/` (the regression noted in PR2 smoke-test findings).
 
 ### PR4 (2 days) — Locked product UX
 

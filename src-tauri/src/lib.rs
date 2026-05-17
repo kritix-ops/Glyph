@@ -3454,6 +3454,651 @@ fn glyph_get_default_account_id(app: AppHandle) -> Result<Option<String>, String
     Ok(file.default_account_id)
 }
 
+// ─── PR3 — account CRUD commands ──────────────────────────────────────────
+//
+// PR2 shipped the schema + migration + default-account spawn helper. PR3
+// adds the commands the Settings → Accounts pane (and the future PR4
+// window-chrome switcher) needs to ACTUALLY manage N accounts: create,
+// remove, refresh-status, rename, recolor, and the window/default
+// bindings. None of these touch credential files directly — they always
+// shell out to `claude auth` for credential ops, in line with the
+// "Glyph never implements OAuth" constraint from v0.3.
+
+// Default palette for new accounts. PR4 will let the user pick a custom
+// hex; PR3 cycles through this list based on how many accounts already
+// exist. Twelve entries keeps repetition unlikely in realistic use (most
+// users will have 2-4 accounts) without forcing a custom-color picker
+// in v0.5 PR3.
+const ACCOUNT_PALETTE: &[&str] = &[
+    "#3b82f6", // blue
+    "#10b981", // emerald
+    "#f59e0b", // amber
+    "#ef4444", // red
+    "#8b5cf6", // violet
+    "#ec4899", // pink
+    "#14b8a6", // teal
+    "#f97316", // orange
+    "#6366f1", // indigo
+    "#84cc16", // lime
+    "#06b6d4", // cyan
+    "#a855f7", // purple
+];
+
+fn next_palette_color(used: &[String]) -> String {
+    for c in ACCOUNT_PALETTE {
+        if !used.iter().any(|u| u.eq_ignore_ascii_case(c)) {
+            return (*c).to_string();
+        }
+    }
+    // All palette colors used — wrap around. v0.5 PR3 doesn't gate on
+    // this; PR4 settings will let the user pick a custom hex anyway.
+    ACCOUNT_PALETTE[used.len() % ACCOUNT_PALETTE.len()].to_string()
+}
+
+// Hex-color sanity check. Accepts `#RRGGBB` and `#RGB` shorthand only —
+// no rgba(), no named colors. Defense-in-depth so a frontend bug can't
+// inject arbitrary CSS into the per-tab indicator style attribute.
+fn is_valid_hex_color(s: &str) -> bool {
+    if !s.starts_with('#') {
+        return false;
+    }
+    let hex = &s[1..];
+    if hex.len() != 3 && hex.len() != 6 {
+        return false;
+    }
+    hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+// Sanity bounds on label length so a runaway frontend can't write a
+// gigabyte-string into accounts.json and break subsequent loads. Real
+// labels are ~8-24 chars ("Personal", "Work", "Client Acme").
+const MAX_ACCOUNT_LABEL_LEN: usize = 64;
+
+#[tauri::command]
+fn glyph_add_account(
+    app: AppHandle,
+    label: Option<String>,
+    color: Option<String>,
+) -> Result<String, String> {
+    let mut file = load_accounts(&app)?;
+
+    // Generate the new id + dir BEFORE we mutate the in-memory file so a
+    // failure to create the dir leaves accounts.json untouched.
+    let new_id = uuid::Uuid::new_v4().to_string();
+    let dir = account_dir_for(&app, &new_id)?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        format!("create accounts/{}: {}", new_id, e)
+    })?;
+
+    let resolved_label = match label.as_deref() {
+        Some(s) if !s.trim().is_empty() => {
+            let trimmed = s.trim();
+            if trimmed.len() > MAX_ACCOUNT_LABEL_LEN {
+                return Err(format!(
+                    "label too long ({} chars, max {})",
+                    trimmed.len(),
+                    MAX_ACCOUNT_LABEL_LEN
+                ));
+            }
+            trimmed.to_string()
+        }
+        _ => format!("Account {}", file.accounts.len() + 1),
+    };
+
+    let resolved_color = match color.as_deref() {
+        Some(c) if is_valid_hex_color(c) => c.to_string(),
+        Some(other) => {
+            log::warn!(
+                "[glyph account] add_account rejected invalid color {:?}; using palette",
+                other
+            );
+            let used: Vec<String> =
+                file.accounts.iter().map(|a| a.color.clone()).collect();
+            next_palette_color(&used)
+        }
+        None => {
+            let used: Vec<String> =
+                file.accounts.iter().map(|a| a.color.clone()).collect();
+            next_palette_color(&used)
+        }
+    };
+
+    file.accounts.push(Account {
+        id: new_id.clone(),
+        label: resolved_label.clone(),
+        color: resolved_color.clone(),
+        added_at: now_unix_ms(),
+        last_known: LastKnown::default(),
+    });
+
+    // First-account convenience: if this is the very first add, also
+    // set it as default + main-window default. Subsequent adds do NOT
+    // steal the default — the user can change it explicitly via
+    // `glyph_set_default_account` or the window-chrome switcher.
+    if file.default_account_id.is_none() {
+        file.default_account_id = Some(new_id.clone());
+        file.per_window_account
+            .insert("main".to_string(), new_id.clone());
+    }
+
+    save_accounts(&app, &file)?;
+    log::info!(
+        "[glyph account] add_account id={} label={:?} color={} total={}",
+        new_id,
+        resolved_label,
+        resolved_color,
+        file.accounts.len()
+    );
+    Ok(new_id)
+}
+
+// Result of remove_account: either Removed (clean) or InUse with the list
+// of session uids that block removal. Frontend distinguishes these to
+// either close the modal (Removed) or show the bulk-close list (InUse).
+#[derive(Serialize, Clone, Debug)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RemoveAccountResult {
+    Removed { remaining: usize, new_default: Option<String> },
+    InUse { session_uids: Vec<String>, window_labels: Vec<String> },
+}
+
+#[tauri::command]
+fn glyph_remove_account(
+    app: AppHandle,
+    account_id: String,
+) -> Result<RemoveAccountResult, String> {
+    let mut file = load_accounts(&app)?;
+    if !file.accounts.iter().any(|a| a.id == account_id) {
+        return Err(format!("account not found: {}", account_id));
+    }
+
+    // Scan all state*.json files for sessions that carry this accountId.
+    // Per the plan (Q-D resolution): block removal until the user closes
+    // those tabs explicitly — never auto-orphan a live conversation.
+    let app_local = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("app_local_data_dir: {}", e))?;
+    let in_use_session_uids = collect_session_uids_using_account(&app_local, &account_id);
+    let in_use_window_labels: Vec<String> = file
+        .per_window_account
+        .iter()
+        .filter_map(|(label, id)| if id == &account_id { Some(label.clone()) } else { None })
+        .collect();
+
+    if !in_use_session_uids.is_empty() {
+        log::info!(
+            "[glyph account] remove_account blocked id={} sessions={} windows={}",
+            account_id,
+            in_use_session_uids.len(),
+            in_use_window_labels.len()
+        );
+        return Ok(RemoveAccountResult::InUse {
+            session_uids: in_use_session_uids,
+            window_labels: in_use_window_labels,
+        });
+    }
+
+    // Safe to remove. Strip from accounts list + perWindowAccount + pick
+    // a new default if the deleted one was it.
+    file.accounts.retain(|a| a.id != account_id);
+    file.per_window_account
+        .retain(|_, id| id != &account_id);
+    let new_default = if file.default_account_id.as_deref() == Some(account_id.as_str()) {
+        file.default_account_id = file.accounts.first().map(|a| a.id.clone());
+        file.default_account_id.clone()
+    } else {
+        file.default_account_id.clone()
+    };
+
+    save_accounts(&app, &file)?;
+
+    // Delete the account dir AFTER persisting accounts.json — that way if
+    // the dir-delete fails (file locked, antivirus), accounts.json is
+    // already updated so the orphaned dir is harmless (a future remove
+    // retry or app restart can clean it up).
+    let dir = account_dir_for(&app, &account_id)?;
+    if dir.exists() {
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            log::warn!(
+                "[glyph account] remove_account dir cleanup failed id={} err={} (accounts.json already updated)",
+                account_id,
+                e
+            );
+        }
+    }
+
+    log::info!(
+        "[glyph account] remove_account ok id={} remaining={} new_default={:?}",
+        account_id,
+        file.accounts.len(),
+        new_default
+    );
+    Ok(RemoveAccountResult::Removed {
+        remaining: file.accounts.len(),
+        new_default,
+    })
+}
+
+// Walks every `state*.json` and collects session uids whose `accountId`
+// matches. Used by remove_account to decide if removal should be blocked.
+// Quiet on parse errors (a corrupt state file isn't this code path's
+// problem; load_sessions surfaces it elsewhere).
+fn collect_session_uids_using_account(
+    app_local: &std::path::Path,
+    account_id: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let entries = match std::fs::read_dir(app_local) {
+        Ok(e) => e,
+        Err(_) => return out,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !(name.starts_with("state") && name.ends_with(".json")) {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&path) else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(&content) else { continue };
+        let Some(arr) = v.as_array() else { continue };
+        for session in arr {
+            let Some(obj) = session.as_object() else { continue };
+            let matches = obj
+                .get("accountId")
+                .and_then(|v| v.as_str())
+                .map(|s| s == account_id)
+                .unwrap_or(false);
+            if matches {
+                if let Some(uid) = obj.get("uid").and_then(|v| v.as_str()) {
+                    out.push(uid.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+// Spawns `claude auth status --json` against this account's configDir,
+// updates the account's `lastKnown` snapshot in accounts.json, and
+// returns the updated value. The frontend calls this on app start (for
+// each account), after a successful login, and on the Account modal's
+// refresh button.
+#[tauri::command]
+async fn glyph_refresh_account_status(
+    app: AppHandle,
+    account_id: String,
+) -> Result<LastKnown, String> {
+    // Validate the account exists before spawning anything.
+    {
+        let file = load_accounts(&app)?;
+        if !file.accounts.iter().any(|a| a.id == account_id) {
+            return Err(format!("account not found: {}", account_id));
+        }
+    }
+
+    let mut cmd = glyph_claude_command_for(&app, &account_id)?;
+    let output = cmd
+        .arg("auth")
+        .arg("status")
+        .arg("--json")
+        .output()
+        .await
+        .map_err(|e| format!("spawn `claude auth status`: {}", e))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: Value = match serde_json::from_str(stdout.trim()) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!(
+                "[glyph account] refresh_account_status parse fail account={} stderr={:?} err={}",
+                account_id,
+                String::from_utf8_lossy(&output.stderr).trim(),
+                e
+            );
+            // Don't propagate — write an "unknown" snapshot so the UI
+            // shows "status unknown" rather than crashing.
+            let unknown = LastKnown {
+                checked_at: Some(now_unix_ms()),
+                ..Default::default()
+            };
+            persist_last_known(&app, &account_id, &unknown)?;
+            return Ok(unknown);
+        }
+    };
+
+    // Map the CLI's JSON shape to our `LastKnown`. The CLI's keys are
+    // `loggedIn`, `email`, `orgName`, `subscriptionType`, `authMethod`,
+    // `expiresAt` (last is rare — most flows don't expose it).
+    let last = LastKnown {
+        email: parsed.get("email").and_then(|v| v.as_str()).map(String::from),
+        org: parsed.get("orgName").and_then(|v| v.as_str()).map(String::from),
+        subscription: parsed
+            .get("subscriptionType")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        auth_method: parsed
+            .get("authMethod")
+            .and_then(|v| v.as_str())
+            .map(String::from),
+        logged_in: parsed.get("loggedIn").and_then(|v| v.as_bool()),
+        expires_at: parsed.get("expiresAt").and_then(|v| v.as_i64()),
+        checked_at: Some(now_unix_ms()),
+    };
+    persist_last_known(&app, &account_id, &last)?;
+    log::info!(
+        "[glyph account] refresh_account_status account={} loggedIn={:?} email={:?}",
+        account_id,
+        last.logged_in,
+        last.email
+    );
+    Ok(last)
+}
+
+fn persist_last_known(
+    app: &AppHandle,
+    account_id: &str,
+    last: &LastKnown,
+) -> Result<(), String> {
+    let mut file = load_accounts(app)?;
+    if let Some(acct) = file.accounts.iter_mut().find(|a| a.id == account_id) {
+        acct.last_known = last.clone();
+        save_accounts(app, &file)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn glyph_set_default_account(
+    app: AppHandle,
+    account_id: String,
+) -> Result<(), String> {
+    let mut file = load_accounts(&app)?;
+    if !file.accounts.iter().any(|a| a.id == account_id) {
+        return Err(format!("account not found: {}", account_id));
+    }
+    file.default_account_id = Some(account_id.clone());
+    save_accounts(&app, &file)?;
+    log::info!("[glyph account] set_default_account id={}", account_id);
+    Ok(())
+}
+
+#[tauri::command]
+fn glyph_set_window_account(
+    app: AppHandle,
+    window_label: String,
+    account_id: String,
+) -> Result<(), String> {
+    let mut file = load_accounts(&app)?;
+    if !file.accounts.iter().any(|a| a.id == account_id) {
+        return Err(format!("account not found: {}", account_id));
+    }
+    file.per_window_account
+        .insert(window_label.clone(), account_id.clone());
+    save_accounts(&app, &file)?;
+    log::info!(
+        "[glyph account] set_window_account window={} account={}",
+        window_label,
+        account_id
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn glyph_set_account_label(
+    app: AppHandle,
+    account_id: String,
+    label: String,
+) -> Result<(), String> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return Err("label cannot be empty".to_string());
+    }
+    if trimmed.len() > MAX_ACCOUNT_LABEL_LEN {
+        return Err(format!(
+            "label too long ({} chars, max {})",
+            trimmed.len(),
+            MAX_ACCOUNT_LABEL_LEN
+        ));
+    }
+    let mut file = load_accounts(&app)?;
+    let acct = file
+        .accounts
+        .iter_mut()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| format!("account not found: {}", account_id))?;
+    acct.label = trimmed.to_string();
+    save_accounts(&app, &file)?;
+    log::info!(
+        "[glyph account] set_account_label id={} label={:?}",
+        account_id,
+        trimmed
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn glyph_set_account_color(
+    app: AppHandle,
+    account_id: String,
+    color: String,
+) -> Result<(), String> {
+    if !is_valid_hex_color(&color) {
+        return Err(format!("invalid hex color: {}", color));
+    }
+    let mut file = load_accounts(&app)?;
+    let acct = file
+        .accounts
+        .iter_mut()
+        .find(|a| a.id == account_id)
+        .ok_or_else(|| format!("account not found: {}", account_id))?;
+    acct.color = color.clone();
+    save_accounts(&app, &file)?;
+    log::info!(
+        "[glyph account] set_account_color id={} color={}",
+        account_id,
+        color
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn glyph_ack_multi_account_tos(app: AppHandle) -> Result<u64, String> {
+    let mut file = load_accounts(&app)?;
+    let ts = now_unix_ms();
+    file.multi_account_tos_acknowledged_at = Some(ts);
+    save_accounts(&app, &file)?;
+    log::info!("[glyph account] multi-account ToS acknowledged at={}", ts);
+    Ok(ts)
+}
+
+// Spawns `claude auth login` targeting a SPECIFIC account's configDir.
+// Same streaming + supervisor + cancel semantics as the existing
+// `glyph_auth_login` (which still exists as the default-account wrapper
+// for the v0.3 Account modal). Used by the Settings → Accounts pane
+// when adding a second account or re-signing into an existing one.
+//
+// Important: the account row MUST already exist in accounts.json before
+// this is called (otherwise glyph_claude_command_for would refuse to
+// create the dir under a non-account uuid). The PR3 flow is:
+//   1. Frontend: glyph_add_account → returns new_id
+//   2. Frontend: glyph_login_account(new_id, mode) → spawn login
+//   3. On `glyph:auth:login:done` ok=true → glyph_refresh_account_status(new_id)
+#[tauri::command]
+async fn glyph_login_account(
+    app: AppHandle,
+    account_id: String,
+    mode: String,
+    state: tauri::State<'_, AuthLoginChild>,
+) -> Result<(), String> {
+    let flag = match mode.as_str() {
+        "claudeai" => "--claudeai",
+        "console" => "--console",
+        other => {
+            log::warn!(
+                "[glyph account] login_account rejected unknown mode={:?}",
+                other
+            );
+            return Err(format!("unknown login mode: {}", other));
+        }
+    };
+
+    // Validate the account exists before spawning anything.
+    {
+        let file = load_accounts(&app)?;
+        if !file.accounts.iter().any(|a| a.id == account_id) {
+            return Err(format!("account not found: {}", account_id));
+        }
+    }
+
+    // Cancel any prior in-flight login. Shared single-slot state with
+    // `glyph_auth_login` so the two cannot fight over the same Child.
+    if let Some(mut prior) = state.0.lock().unwrap().take() {
+        log::info!("[glyph account] login_account replacing in-flight child");
+        let _ = prior.start_kill();
+    }
+
+    log::info!(
+        "[glyph account] login_account dispatch account={} mode={}",
+        account_id,
+        mode
+    );
+
+    let mut cmd = glyph_claude_command_for(&app, &account_id)?;
+    cmd.arg("auth")
+        .arg("login")
+        .arg(flag)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn `claude auth login`: {}", e))?;
+    let pid = child.id().unwrap_or(0);
+    log::info!(
+        "[glyph account] login_account spawn account={} pid={} mode={}",
+        account_id,
+        pid,
+        mode
+    );
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    *state.0.lock().unwrap() = Some(child);
+
+    // Stream stdout for the OAuth URL. Same regex + event shape as the
+    // legacy `glyph_auth_login` so the Account modal's existing
+    // listeners on `glyph:auth:login:url` and `glyph:auth:login:done`
+    // work identically when triggered from the new Settings flow.
+    if let Some(s) = stdout {
+        let app_clone = app.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(s).lines();
+            let mut url_emitted = false;
+            while let Ok(Some(line)) = reader.next_line().await {
+                let _ = app_clone.emit(
+                    "glyph:auth:login:line",
+                    AuthLoginLine {
+                        stream: "stdout",
+                        text: line.clone(),
+                    },
+                );
+                if !url_emitted {
+                    if let Some(url) = extract_oauth_url(&line) {
+                        log::info!("[glyph account] login_account url received");
+                        url_emitted = true;
+                        let _ = app_clone
+                            .emit("glyph:auth:login:url", AuthLoginUrl { url });
+                    }
+                }
+            }
+        });
+    }
+
+    if let Some(s) = stderr {
+        let app_clone = app.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(s).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let _ = app_clone.emit(
+                    "glyph:auth:login:line",
+                    AuthLoginLine {
+                        stream: "stderr",
+                        text: line,
+                    },
+                );
+            }
+        });
+    }
+
+    let app_supervisor = app.clone();
+    let child_slot = state.0.clone();
+    let account_for_log = account_id.clone();
+    tokio::spawn(async move {
+        let waited = {
+            let mut g = child_slot.lock().unwrap();
+            g.take()
+        };
+        let Some(mut child) = waited else { return };
+        let wait = tokio::time::timeout(
+            Duration::from_secs(AUTH_LOGIN_TIMEOUT_SECS),
+            child.wait(),
+        )
+        .await;
+        match wait {
+            Ok(Ok(status)) => {
+                let code = status.code();
+                let ok = status.success();
+                let reason = if ok { "exit_ok" } else { "exit_nonzero" }.to_string();
+                log::info!(
+                    "[glyph account] login_account finished account={} ok={} code={:?}",
+                    account_for_log,
+                    ok,
+                    code
+                );
+                let _ = app_supervisor.emit(
+                    "glyph:auth:login:done",
+                    AuthLoginDone { ok, code, reason },
+                );
+            }
+            Ok(Err(e)) => {
+                log::error!(
+                    "[glyph account] login_account wait error account={}: {}",
+                    account_for_log,
+                    e
+                );
+                let _ = app_supervisor.emit(
+                    "glyph:auth:login:done",
+                    AuthLoginDone {
+                        ok: false,
+                        code: None,
+                        reason: format!("wait_error:{}", e),
+                    },
+                );
+            }
+            Err(_) => {
+                log::warn!(
+                    "[glyph account] login_account timeout account={} after {}s",
+                    account_for_log,
+                    AUTH_LOGIN_TIMEOUT_SECS
+                );
+                let _ = child.start_kill();
+                let _ = app_supervisor.emit(
+                    "glyph:auth:login:done",
+                    AuthLoginDone {
+                        ok: false,
+                        code: None,
+                        reason: "timeout".to_string(),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(())
+}
+
 // ─── End Phase 0.5 multi-account module ────────────────────────────────────
 
 // Ease-out cubic. Matches the JS `cubic-bezier(0.33, 1, 0.68, 1)` curve
@@ -4657,7 +5302,16 @@ pub fn run() {
             glyph_set_window_class_bg,
             glyph_update_tray_labels,
             glyph_list_accounts,
-            glyph_get_default_account_id
+            glyph_get_default_account_id,
+            glyph_add_account,
+            glyph_remove_account,
+            glyph_refresh_account_status,
+            glyph_set_default_account,
+            glyph_set_window_account,
+            glyph_set_account_label,
+            glyph_set_account_color,
+            glyph_ack_multi_account_tos,
+            glyph_login_account
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
