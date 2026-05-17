@@ -238,6 +238,15 @@ interface ChatMessage {
 
 interface Session {
   uid: string
+  // Phase 0.5 PR4: which Glyph account "owns" this session. Drives the
+  // CLAUDE_CONFIG_DIR the backend uses when spawning `claude`, so all
+  // assistant traffic for this tab is billed to the right account.
+  // Optional in the shape because (a) pre-PR4 sessions on disk don't
+  // carry it, and (b) the backend's save_sessions backstop stamps it
+  // with the current default whenever a session is saved without one.
+  // Net effect: a missing accountId is automatically adopted by the
+  // default account on next save; no migration needed.
+  accountId?: string
   claudeSessionId: string | null
   title: string
   messages: ChatMessage[]
@@ -2596,6 +2605,10 @@ function InitModal({
         prompt,
         cwd,
         model: null,
+        // PR4: oneshot has no owning session here (it's the
+        // /think-with-me action), so let the backend pick the default
+        // account. PR4 polish could route to the active tab's account.
+        accountId: null,
       })
       // Trim a wrapping code fence if claude ignored the instruction.
       let content = markdown.trim()
@@ -16160,6 +16173,11 @@ function App() {
           cwd,
           agent: target.selectedAgent,
           addedDirs: target.addedDirs ?? [],
+          // PR4: per-account routing. Null when the session has no
+          // accountId yet — backend falls back to the default account
+          // (same as v0.3 behavior). For loaded sessions this is the
+          // accountId stamped by save_sessions backstop.
+          accountId: target.accountId ?? null,
         })
       } catch (e) {
         const msg = String(e)
@@ -16606,6 +16624,9 @@ function App() {
             prompt,
             cwd: null,
             model: null,
+            // PR4: auto-title generation bills the same account as the
+            // session being titled. `s` is the session in this forEach.
+            accountId: s.accountId ?? null,
           })
           const cleaned = raw
             .trim()

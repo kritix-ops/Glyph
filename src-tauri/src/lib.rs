@@ -149,13 +149,26 @@ async fn start_session(
     cwd: Option<String>,
     agent: Option<String>,
     added_dirs: Option<Vec<String>>,
+    // Phase 0.5 PR4: explicit per-tab account routing. When the frontend
+    // passes a known accountId, spawn `claude` with THAT account's
+    // configDir — even if it differs from the current default. None means
+    // "frontend doesn't care; use the default" (matches v0.3 behavior, and
+    // is the path taken for sessions that haven't been stamped yet).
+    account_id: Option<String>,
 ) -> Result<(), String> {
     tokio::spawn(async move {
-        // Phase 0.3 step 2: route every claude spawn through glyph_claude_command
-        // so CLAUDE_CONFIG_DIR is set to Glyph's isolated auth dir. Without this
-        // the assistant stream would use the user's global terminal credential
-        // instead of Glyph's, defeating the whole isolation goal.
-        let mut cmd = match glyph_claude_command(&app) {
+        // Phase 0.3 step 2: route every claude spawn through
+        // glyph_claude_command(_for) so CLAUDE_CONFIG_DIR is pinned to
+        // the right account's dir. Without this the assistant stream
+        // would use the global terminal credential, defeating
+        // isolation. PR4: if the session carries an explicit accountId,
+        // honor it (per-tab account routing). Otherwise fall back to
+        // the default-account wrapper for legacy compatibility.
+        let cmd_result = match account_id.as_deref() {
+            Some(id) if !id.is_empty() => glyph_claude_command_for(&app, id),
+            _ => glyph_claude_command(&app),
+        };
+        let mut cmd = match cmd_result {
             Ok(c) => c,
             Err(e) => {
                 let _ = app.emit(
@@ -1789,10 +1802,19 @@ async fn glyph_oneshot_prompt(
     prompt: String,
     cwd: Option<String>,
     model: Option<String>,
+    // Phase 0.5 PR4: same per-account routing seam as start_session.
+    // Oneshot prompts are used for auto-title generation and similar
+    // server-side derivations of a session — they should bill the
+    // same account the session is bound to.
+    account_id: Option<String>,
 ) -> Result<String, String> {
-    // Phase 0.3 step 2: isolated auth dir applies here too — oneshot prompts
-    // run under Glyph's credential, not the user's global one.
-    let mut cmd = glyph_claude_command(&app)?;
+    // Phase 0.3 step 2: isolated auth dir applies here too — oneshot
+    // prompts run under Glyph's credential, not the global terminal one.
+    // PR4: honor explicit account_id when supplied, default otherwise.
+    let mut cmd = match account_id.as_deref() {
+        Some(id) if !id.is_empty() => glyph_claude_command_for(&app, id)?,
+        _ => glyph_claude_command(&app)?,
+    };
     cmd.arg("--print")
         .arg("--output-format")
         .arg("text")
