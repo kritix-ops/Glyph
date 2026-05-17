@@ -221,9 +221,9 @@ const en: HeResources = {
       windowAccountLabel: 'Default',
       windowAccountTitle:
         'Default account for this window. New tabs open under it; this chat keeps its own (see "This chat"). Currently: {{label}}. Click to change.',
-      sessionAccountLabel: 'This chat',
+      sessionAccountLabel: 'This session',
       sessionAccountTitle:
-        'The account paying for this conversation. Currently: {{label}}. Click to switch, right-click to branch into a new tab.',
+        'The account paying for this session. Currently: {{label}}. Click to switch, right-click to branch into a new tab.',
       permAsk: 'Ask before edits',
       permAcceptEdits: 'Edit automatically',
       permPlan: 'Plan mode',
