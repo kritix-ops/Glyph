@@ -217,6 +217,12 @@ const he = {
       accountTitle: 'חשבון: {{label}} — לחץ להחלפה',
       accountTitleEmpty: 'בחר חשבון לחלון זה',
       manageAccounts: 'ניהול חשבונות…',
+      windowAccountLabel: 'טאבים חדשים',
+      windowAccountTitle:
+        'החשבון שטאבים חדשים בחלון הזה ייפתחו תחתיו. כרגע: {{label}}. לחץ להחלפה.',
+      sessionAccountLabel: 'השיחה הזו',
+      sessionAccountTitle:
+        'החשבון שמשלם על התשובות בשיחה הזו. כרגע: {{label}}. לחץ להחלפה, לחיצה ימנית לפיצול לטאב חדש.',
       effortTitle: 'כמה Claude יחשוב לפני שיענה',
       // Choice labels include the English term in parentheses because
       // these are technical terms (Model / Effort / Permission modes)

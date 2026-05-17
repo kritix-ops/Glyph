@@ -8230,13 +8230,23 @@ interface ToolbarProps {
   onEffortChange: (value: Effort | null) => void
   onClearAgent: () => void
   onTogglePinAgent: () => void
-  // Phase 0.5 PR4 chunk 3: window-chrome account switcher. Renders
-  // before the model picker when there's at least one account. Click
-  // opens the shared context menu with switchable accounts + a
-  // "Manage accounts" link that deep-links into Settings.
+  // Phase 0.5 PR4 chunks 3+4 — TWO account pickers in the toolbar,
+  // visually distinguished by label so users immediately understand
+  // the scope:
+  //   * Left chip:  "New tabs:" — controls the WINDOW's default; new
+  //                 tabs opened in this window inherit it.
+  //   * Right chip: "This chat:" — controls the CURRENT session's
+  //                 account; clicking switches in-place (drops
+  //                 claudeSessionId); right-click branches into a
+  //                 new tab on the picked account, preserving the
+  //                 composer draft.
+  // The right chip replaces the old token/cost display (already shown
+  // in the top status line — no point repeating it here).
   accounts: Array<{ id: string; label: string; color: string }>
   windowAccountId: string | null
   onSetWindowAccount: (accountId: string) => void
+  onSwitchSessionAccount: (accountId: string) => void
+  onOpenNewTabWithAccount: (accountId: string) => void
   onOpenAccountsSettings: () => void
   onOpenContextMenu: (
     e: React.MouseEvent,
@@ -8255,15 +8265,20 @@ function Toolbar({
   accounts,
   windowAccountId,
   onSetWindowAccount,
+  onSwitchSessionAccount,
+  onOpenNewTabWithAccount,
   onOpenAccountsSettings,
   onOpenContextMenu,
 }: ToolbarProps) {
   const { t: tr } = useTranslation(['chat', 'common'])
   const isBypass = session.permissionMode === 'bypassPermissions'
-  const currentAccount =
+  const windowAccount =
     windowAccountId != null
       ? accounts.find((a) => a.id === windowAccountId) ?? null
       : null
+  const sessionAccount = session.accountId
+    ? accounts.find((a) => a.id === session.accountId) ?? null
+    : null
   return (
     // Direction inherits from <html dir>; chrome flips with UI language.
     <div className="border-t border-gray-200 bg-gray-50 px-4 py-2 text-sm">
@@ -8292,45 +8307,42 @@ function Toolbar({
         <button
           type="button"
           onClick={(e) => {
-            // PR4 chunk 3: open the shared context menu with one row per
-            // account (switching the WINDOW default) plus a "Manage
-            // accounts" deep-link into Settings. Per-tab account
-            // overrides are PR4 chunk 4's empty-tab pill — this chip
-            // controls the window-level default, which is what new tabs
-            // in this window inherit on creation.
+            // LEFT chip: WINDOW default. Selecting here changes which
+            // account NEW tabs in this window will inherit. Does NOT
+            // touch the currently-open session (that's the right chip).
             const items: ContextMenuItem[] = []
             for (const a of accounts) {
               const isActive = a.id === windowAccountId
               items.push({
-                id: `acct-${a.id}`,
-                label: a.label,
+                id: `winacct-${a.id}`,
+                label: isActive ? `✓ ${a.label}` : a.label,
                 action: isActive ? () => {} : () => onSetWindowAccount(a.id),
-                // Use checked marker if the data model supports it;
-                // ContextMenuItem may or may not. Title gets a small
-                // dot annotation via the label string for robustness.
+                enabled: !isActive,
               })
             }
+            items.push({ kind: 'separator' })
             items.push({
               id: 'manage-accounts',
               label: tr('chat:toolbar.manageAccounts'),
               action: onOpenAccountsSettings,
             })
-            onOpenContextMenu(e, items, 'toolbar-account')
+            onOpenContextMenu(e, items, 'toolbar-account-window')
           }}
           className="flex items-center gap-1.5 text-gray-600 hover:text-gray-900 px-2 py-1 rounded hover:bg-white border border-transparent hover:border-gray-300"
-          title={
-            currentAccount
-              ? tr('chat:toolbar.accountTitle', { label: currentAccount.label })
-              : tr('chat:toolbar.accountTitleEmpty')
-          }
+          title={tr('chat:toolbar.windowAccountTitle', {
+            label: windowAccount?.label ?? '—',
+          })}
         >
+          <span className="text-[10px] uppercase tracking-wider opacity-60 shrink-0">
+            {tr('chat:toolbar.windowAccountLabel')}
+          </span>
           <span
             className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
-            style={{ backgroundColor: currentAccount?.color ?? '#9ca3af' }}
+            style={{ backgroundColor: windowAccount?.color ?? '#9ca3af' }}
             aria-hidden
           />
           <span className="text-[11px] whitespace-nowrap" dir="auto">
-            {currentAccount?.label ?? tr('chat:toolbar.accountNone')}
+            {windowAccount?.label ?? tr('chat:toolbar.accountNone')}
           </span>
           <span className="text-[10px] opacity-50">▾</span>
         </button>
@@ -8431,26 +8443,69 @@ function Toolbar({
        *  ms-auto absorbs the free space (replaces the old spacer) and
        *  handles RTL automatically — Hebrew puts the chip on the left,
        *  English on the right. */}
-      {(() => {
-        const tok = session.totalTokens
-        const tokensSum =
-          (tok?.input ?? 0) +
-          (tok?.output ?? 0) +
-          (tok?.cacheRead ?? 0) +
-          (tok?.cacheCreation ?? 0)
-        const costStr = `$${(session.totalCost ?? 0).toFixed(2)}`
-        return (
-          <div
-            dir="ltr"
-            className="ms-auto inline-flex items-center gap-1.5 rounded-full border border-gray-200 bg-white px-2.5 py-0.5 text-[11px] font-mono text-gray-500"
-            title={tr('chat:toolbar.usageTitle')}
-          >
-            <span>{formatTokens(tokensSum)} tok</span>
-            <span className="text-gray-300" aria-hidden>·</span>
-            <span>{costStr}</span>
-          </div>
-        )
-      })()}
+      {accounts.length > 0 && (
+        <button
+          type="button"
+          onClick={(e) => {
+            // RIGHT chip: THIS SESSION's account. Click → switch in
+            // place (drops claudeSessionId; React-side history visible,
+            // claude server-side resets). Right-click → branch into a
+            // new tab on a chosen account (preserves composer draft +
+            // model/mode/effort). Distinct from the LEFT chip both by
+            // label ("This chat:" vs "New tabs:") AND by being on the
+            // opposite end of the toolbar via ms-auto.
+            const items: ContextMenuItem[] = []
+            for (const a of accounts) {
+              const isActive = a.id === session.accountId
+              items.push({
+                id: `sessacct-switch-${a.id}`,
+                label: isActive
+                  ? `✓ ${a.label}`
+                  : tr('chat:pill.switchTo', { label: a.label }),
+                action: isActive ? () => {} : () => onSwitchSessionAccount(a.id),
+                enabled: !isActive,
+              })
+            }
+            items.push({ kind: 'separator' })
+            for (const a of accounts) {
+              items.push({
+                id: `sessacct-newtab-${a.id}`,
+                label: tr('chat:pill.newTabWith', { label: a.label }),
+                action: () => onOpenNewTabWithAccount(a.id),
+              })
+            }
+            onOpenContextMenu(e, items, 'toolbar-account-session')
+          }}
+          onContextMenu={(e) => {
+            const items: ContextMenuItem[] = []
+            for (const a of accounts) {
+              items.push({
+                id: `sessacct-newtab-rc-${a.id}`,
+                label: tr('chat:pill.newTabWith', { label: a.label }),
+                action: () => onOpenNewTabWithAccount(a.id),
+              })
+            }
+            onOpenContextMenu(e, items, 'toolbar-account-session-rc')
+          }}
+          className="ms-auto flex items-center gap-1.5 text-gray-600 hover:text-gray-900 px-2 py-1 rounded hover:bg-white border border-transparent hover:border-gray-300"
+          title={tr('chat:toolbar.sessionAccountTitle', {
+            label: sessionAccount?.label ?? '—',
+          })}
+        >
+          <span className="text-[10px] uppercase tracking-wider opacity-60 shrink-0">
+            {tr('chat:toolbar.sessionAccountLabel')}
+          </span>
+          <span
+            className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
+            style={{ backgroundColor: sessionAccount?.color ?? '#9ca3af' }}
+            aria-hidden
+          />
+          <span className="text-[11px] whitespace-nowrap" dir="auto">
+            {sessionAccount?.label ?? tr('chat:toolbar.accountNone')}
+          </span>
+          <span className="text-[10px] opacity-50">▾</span>
+        </button>
+      )}
       </div>
       {session.selectedAgent && (() => {
         const info = AGENT_INFO[session.selectedAgent]
@@ -17498,6 +17553,49 @@ function App() {
                   console.error('[glyph account] set-window-account failed', e)
                 }
               }}
+              onSwitchSessionAccount={(accountId) => {
+                if (!active || active.accountId === accountId) return
+                console.info('[glyph account] switch session account', {
+                  uid: active.uid,
+                  from: active.accountId,
+                  to: accountId,
+                  hadClaudeSession: !!active.claudeSessionId,
+                })
+                // Drop claudeSessionId on switch — claude --resume is
+                // tied to the credential that created the session, so
+                // the next turn cannot resume under the new account.
+                // React-side history stays visible; claude server-side
+                // starts fresh.
+                const targetUid = active.uid
+                setSessions((prev) =>
+                  prev.map((s) =>
+                    s.uid === targetUid
+                      ? { ...s, accountId, claudeSessionId: null }
+                      : s,
+                  ),
+                )
+              }}
+              onOpenNewTabWithAccount={(accountId) => {
+                if (!active) return
+                console.info('[glyph account] new-tab-with-account', {
+                  fromUid: active.uid,
+                  accountId,
+                  hasDraft: (active.composerDraft ?? '').length > 0,
+                })
+                sessionCounter.current += 1
+                const fresh: Session = {
+                  ...newSession(sessionCounter.current),
+                  accountId,
+                  // Preserve composer draft + per-session prefs so the
+                  // branch feels like a continuation, not a surprise.
+                  composerDraft: active.composerDraft ?? '',
+                  selectedModel: active.selectedModel,
+                  permissionMode: active.permissionMode,
+                  effort: active.effort,
+                }
+                setSessions((prev) => [...prev, fresh])
+                setActiveUid(fresh.uid)
+              }}
               onOpenAccountsSettings={() => {
                 setSettingsInitialCategory('accounts')
                 setShowSettings(true)
@@ -17553,61 +17651,6 @@ function App() {
               )
             }}
           />
-          {active && (accountsFile?.accounts.length ?? 0) > 0 && (
-            <SessionAccountPill
-              session={active}
-              accounts={accountsFile?.accounts ?? []}
-              onSwitchSessionAccount={(accountId) => {
-                if (!active || active.accountId === accountId) return
-                console.info('[glyph account] switch session account', {
-                  uid: active.uid,
-                  from: active.accountId,
-                  to: accountId,
-                  hadClaudeSession: !!active.claudeSessionId,
-                })
-                // Drop claudeSessionId on switch: --resume is tied to
-                // the credential that created the session, so the next
-                // turn cannot resume under the new account. Starting
-                // fresh under the new account is the honest behavior;
-                // the chat history stays visible (React + disk state)
-                // but claude's context window resets.
-                const targetUid = active.uid
-                setSessions((prev) =>
-                  prev.map((s) =>
-                    s.uid === targetUid
-                      ? { ...s, accountId, claudeSessionId: null }
-                      : s,
-                  ),
-                )
-              }}
-              onOpenNewTabWithAccount={(accountId) => {
-                if (!active) return
-                console.info('[glyph account] new-tab-with-account', {
-                  fromUid: active.uid,
-                  accountId,
-                  hasDraft: (active.composerDraft ?? '').length > 0,
-                })
-                sessionCounter.current += 1
-                const fresh: Session = {
-                  ...newSession(sessionCounter.current),
-                  accountId,
-                  // Preserve the composer draft so the user doesn't
-                  // lose what they were typing when branching to a
-                  // new tab on a different account.
-                  composerDraft: active.composerDraft ?? '',
-                  // Inherit the original session's model / mode /
-                  // effort so the branch feels like a continuation,
-                  // not a brand-new tab with surprise defaults.
-                  selectedModel: active.selectedModel,
-                  permissionMode: active.permissionMode,
-                  effort: active.effort,
-                }
-                setSessions((prev) => [...prev, fresh])
-                setActiveUid(fresh.uid)
-              }}
-              onOpenContextMenu={openContextMenu}
-            />
-          )}
           <Composer
             onSend={handleSend}
             onInterruptSend={handleInterruptSend}

@@ -218,6 +218,12 @@ const en: HeResources = {
       accountTitle: 'Account: {{label}} — click to switch',
       accountTitleEmpty: 'Pick an account for this window',
       manageAccounts: 'Manage accounts…',
+      windowAccountLabel: 'New tabs',
+      windowAccountTitle:
+        'The account that new tabs in this window will open under. Currently: {{label}}. Click to change.',
+      sessionAccountLabel: 'This chat',
+      sessionAccountTitle:
+        'The account paying for this conversation. Currently: {{label}}. Click to switch, right-click to branch into a new tab.',
       permAsk: 'Ask before edits',
       permAcceptEdits: 'Edit automatically',
       permPlan: 'Plan mode',
