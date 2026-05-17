@@ -5942,11 +5942,20 @@ function TabStrip({
             // thicker because account identity is the dominant signal.
             // The active tab still gets a bottom underline keyed to
             // var(--glyph-accent) for the user-customizable accent.
+            //
+            // CSS gotcha: borderTopColor + borderTopWidth alone do
+            // NOT render a border — `borderTopStyle` must be 'solid'
+            // too. The earlier version relied on a `border-t-solid`
+            // Tailwind class that doesn't actually exist (Tailwind
+            // exposes `border-solid` globally, not `border-t-solid`),
+            // so the stripe silently never rendered. Setting all three
+            // inline guarantees it shows up.
             style={{
               ...(stripeColor
                 ? {
                     borderTopColor: stripeColor,
                     borderTopWidth: accountColor ? 3 : 2,
+                    borderTopStyle: 'solid',
                   }
                 : null),
               ...(isActive
@@ -5960,8 +5969,6 @@ function TabStrip({
                 ? 'bg-white text-gray-900'
                 : 'text-gray-600 hover:bg-gray-50'
             } ${!stripeColor && isBypass ? 'border-t-2 border-t-red-500' : ''} ${
-              stripeColor ? 'border-t-solid' : ''
-            } ${
               dropTargetUid === s.uid ? 'bg-blue-50 dark:bg-blue-900/40' : ''
             }`}
           >
@@ -5969,12 +5976,16 @@ function TabStrip({
               <span
                 // PR4 per-tab account dot. Same color as the stripe (both
                 // read from `accountColor`) so the two can never disagree.
-                // Tooltip surfaces the account id since the chrome doesn't
-                // yet show account labels — PR4 chunk 3 (window-chrome
-                // switcher) will add label affordances.
+                // 8px disc with a 1px translucent ring so it stays
+                // visible on both light and dark theme tabs — a flat
+                // 6px disc was invisible on the dark theme (the bug
+                // 2026-05-17 testing reported as "no colors at all").
                 title={`Account ${s.accountId ?? ''}`}
-                className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
-                style={{ backgroundColor: accountColor }}
+                className="inline-block w-2 h-2 rounded-full shrink-0"
+                style={{
+                  backgroundColor: accountColor,
+                  boxShadow: '0 0 0 1px rgba(255,255,255,0.25)',
+                }}
                 aria-hidden
               />
             )}
@@ -11043,6 +11054,14 @@ function fromPersisted(raw: unknown): Session {
   const s = raw as Partial<Session>
   return {
     uid: s.uid ?? crypto.randomUUID(),
+    // PR4 chunk 2 critical bridge: preserve accountId across the
+    // disk -> React-state round-trip. Without this, fromPersisted
+    // drops the field every load, React's Session has accountId
+    // undefined, the tab indicator can never read a color, and the
+    // dot + stripe silently never render — even though the file on
+    // disk is correctly stamped. This was the actual root cause of
+    // the 2026-05-18 "no colors at all" report.
+    accountId: s.accountId ?? undefined,
     claudeSessionId: s.claudeSessionId ?? null,
     title: s.title ?? 'שיחה',
     messages: (s.messages ?? []).map((m) => ({
