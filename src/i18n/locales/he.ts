@@ -564,6 +564,11 @@ const he = {
     title: 'חשבון ושימוש',
     refresh: 'רענן',
     closeAria: 'סגור',
+    currentSession: 'השיחה הנוכחית',
+    noAccountBound: 'לשיחה הזו עדיין לא משויך חשבון. שלח הודעה כדי להתחיל.',
+    noAccountsEmpty: 'אין חשבונות מוגדרים. פתח את ההגדרות כדי להוסיף חשבון Claude.',
+    manageAllAccounts: 'ניהול כל החשבונות',
+    usageSectionScoped: 'שימוש עבור {{label}}',
     resumePrompt: {
       title: 'השיחה הזו שייכת ל-{{label}}',
       body: 'השיחה המארכבת נוצרה תחת {{archived}}, אבל החלון הזה כרגע על {{current}}. ל-claude --resume אפשר רק עם החשבון שיצר את השיחה. בחר כיצד להמשיך:',

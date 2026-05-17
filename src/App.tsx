@@ -7087,19 +7087,10 @@ function openContextMenuAt(
   setState({ x: e.clientX, y: e.clientY, items, source })
 }
 
-// JSON shape returned by `claude auth status` (proxied through the Rust
-// `get_auth_status` command). All fields except `loggedIn` are nullable
-// because the CLI omits them when the user is signed out or using a non-
-// standard auth provider.
-interface AuthStatus {
-  loggedIn: boolean
-  authMethod: string | null
-  apiProvider: string | null
-  email: string | null
-  orgId: string | null
-  orgName: string | null
-  subscriptionType: string | null
-}
+// (v0.6 cleanup) AuthStatus interface removed — the modal used to call
+// get_auth_status directly. It now reads from accountsFile.lastKnown
+// which has the same fields under a different (per-account) shape. If
+// a future surface needs to call get_auth_status again, re-declare here.
 
 // Friendly Hebrew/English label for the raw `authMethod` and `subscriptionType`
 // strings the CLI emits. Falls back to the raw value so an unknown future
@@ -7212,240 +7203,131 @@ function preflightCopy(
   }
 }
 
+interface AccountModalAccount {
+  id: string
+  label: string
+  color: string
+  lastKnown: {
+    email?: string | null
+    org?: string | null
+    subscription?: string | null
+    authMethod?: string | null
+    loggedIn?: boolean | null
+  }
+}
 interface AccountModalProps {
   onClose: () => void
-  // Aggregated usage Glyph has tracked locally across all sessions. The CLI's
-  // /usage panel exposes plan-level 5hr / weekly buckets that are NOT in the
-  // stream-json output, so we show what we actually have plus a deferral note.
-  totalCost: number
-  totalTokens: TokenUsage
-  sessionCount: number
+  // The account bound to the CURRENT chat session — what the user is
+  // looking at when they click the bell icon. Null when no session is
+  // active or accounts.json is empty.
+  activeAccountId: string | null
+  // Mirror of accountsFile.accounts so the modal can look up the
+  // active account's label/color/lastKnown without an extra backend
+  // round-trip on every open. Passed from App where accountsFile lives.
+  accounts: AccountModalAccount[]
+  // Usage scoped to the current session's account (sum across every
+  // session + archived session whose accountId matches activeAccountId).
+  // Computed at the call site; the modal just displays.
+  accountCost: number
+  accountTokens: TokenUsage
+  accountSessionCount: number
+  // Opens Settings > Accounts pane (deep-link). Used for "Manage all
+  // accounts" — the modal's only management affordance. Add/remove/
+  // login/logout/recolor all live in Settings now; this modal is a
+  // read-only snapshot.
+  onOpenAccountsSettings: () => void
 }
 
-// Account modal - Phase 0.3 isolated auth surface. Drives four UI states:
+// Account modal — v0.6 rewrite.
 //
-//   • preflight-failure  - `claude` missing / too old / unsupported shim /
-//                          unsupported platform. Login buttons disabled.
-//   • logged-out-idle    - preflight ok, isolated dir has no credential.
-//                          Two big sign-in buttons (Pro/Max + Console).
-//   • login-in-flight    - `claude auth login` running. Shows OAuth URL
-//                          (when emitted), Copy + Cancel buttons. Soft
-//                          5-min timeout countdown.
-//   • logged-in          - credential exists; show email/org/subscription
-//                          and offer logout / switch-account.
+// The original v0.3 surface owned the full sign-in flow (preflight,
+// login, logout, switch, OAuth URL display, 5-min timeout). With v0.5
+// shipping the Settings > Accounts pane and v0.6 closing the last
+// isolation gap, account MANAGEMENT lives in one place (Settings). This
+// modal is the bell-icon snapshot: "who am I right now and how much
+// have I spent?"
 //
-// State is held flat (separate useState slots, not a discriminated union)
-// because the transitions are linear: load preflight → load status → maybe
-// run login → reload status. A union would force a transitional `loading`
-// state into every branch and obscure rather than clarify.
-function AccountModal({ onClose, totalCost, totalTokens, sessionCount }: AccountModalProps) {
+// Content:
+//   • CURRENT SESSION: colored dot + label + email/org/subscription
+//     (read from accountsFile.lastKnown — no extra backend roundtrip).
+//   • "Manage all accounts" button — deep-links to Settings > Accounts.
+//   • USAGE (scoped to this account): cost + tokens + session count
+//     across every session whose accountId matches activeAccountId.
+//   • Footer: "Manage usage on claude.ai" external link (unchanged).
+//
+// Preflight failure (claude not installed / too old / shim broken)
+// still surfaces here — it's still the right "your install is broken"
+// real estate. The login/logout/switch buttons are gone.
+function AccountModal({
+  onClose,
+  activeAccountId,
+  accounts,
+  accountCost,
+  accountTokens,
+  accountSessionCount,
+  onOpenAccountsSettings,
+}: AccountModalProps) {
   const { t: tr } = useTranslation(['account', 'common'])
   const [preflight, setPreflight] = useState<PreflightResult | null>(null)
-  const [status, setStatus] = useState<AuthStatus | null>(null)
-  const [loadError, setLoadError] = useState<string | null>(null)
-  const [login, setLogin] = useState<{
-    mode: 'claudeai' | 'console'
-    url: string | null
-    error: string | null
-    startedAt: number
-  } | null>(null)
-  const [logoutPending, setLogoutPending] = useState(false)
-  const [showLogoutConfirm, setShowLogoutConfirm] = useState(false)
-  const [nowMs, setNowMs] = useState(() => Date.now())
+  const [refreshing, setRefreshing] = useState(false)
+  const [refreshError, setRefreshError] = useState<string | null>(null)
 
-  // Tick once per second while a login is in flight so the timeout
-  // countdown updates. Pure cosmetic - the real timeout fires in the
-  // backend; this is only the "you have 4:32 left" text.
+  // Preflight on mount (still useful — "claude not installed" / too
+  // old surfaces here too). Per-account status comes from accountsFile
+  // (cached via App's listener); no extra fetch needed.
   useEffect(() => {
-    if (!login) return
-    const id = setInterval(() => setNowMs(Date.now()), 1000)
-    return () => clearInterval(id)
-  }, [login])
-
-  // Re-fetches preflight + status from the Rust side. Used on mount and
-  // via the refresh button so the user can pick up state changes
-  // (post-login, post-logout, post-CLI-update).
-  const refresh = useCallback(async () => {
-    console.info('[glyph auth] dispatch refresh')
-    setLoadError(null)
-    setStatus(null)
-    setPreflight(null)
-    try {
-      const p = await invoke<PreflightResult>('glyph_auth_preflight')
-      console.info('[glyph auth] preflight', p)
-      setPreflight(p)
-      if (p.kind !== 'ok') {
-        // Skip status fetch - `claude auth status` won't work if claude
-        // itself is unhealthy. The modal renders the preflight failure
-        // message instead.
-        return
+    void (async () => {
+      try {
+        const p = await invoke<PreflightResult>('glyph_auth_preflight')
+        setPreflight(p)
+      } catch (e) {
+        console.warn('[glyph account] modal preflight failed', e)
+        setPreflight(null)
       }
-      const s = await invoke<AuthStatus>('get_auth_status')
-      console.info('[glyph auth] status', { loggedIn: s.loggedIn, authMethod: s.authMethod })
-      setStatus(s)
-    } catch (e) {
-      console.error('[glyph auth] refresh failed', e)
-      setLoadError(String(e))
-    }
+    })()
   }, [])
 
-  useEffect(() => {
-    void refresh()
-  }, [refresh])
-
-  // Subscribe to login-flow events. Mounted once, lives for the whole
-  // modal lifetime - the backend emits these whether or not we're in
-  // the login state, and the handlers short-circuit when login is null.
-  //
-  // `cancelled` guard prevents StrictMode (which mounts → unmounts →
-  // remounts effects in dev) from leaking listeners. Without it, every
-  // dev-mode mount stacks another `listen()` subscription and the same
-  // emit fires its callback N times. The browser-open is done backend-
-  // side now so duplicate frontend fires are cosmetic, but the leak is
-  // still real - fix it properly.
-  useEffect(() => {
-    let cancelled = false
-    let unUrl: UnlistenFn | null = null
-    let unDone: UnlistenFn | null = null
-    void listen<{ url: string }>('glyph:auth:login:url', (e) => {
-      console.info('[glyph auth] event url', e.payload)
-      setLogin((prev) => (prev ? { ...prev, url: e.payload.url } : prev))
-    }).then((un) => {
-      if (cancelled) un()
-      else unUrl = un
-    })
-    void listen<{ ok: boolean; code: number | null; reason: string }>('glyph:auth:login:done', (e) => {
-      console.info('[glyph auth] event done', e.payload)
-      if (e.payload.ok) {
-        setLogin(null)
-        void refresh()
-      } else if (e.payload.reason === 'cancelled') {
-        setLogin(null)
-      } else {
-        setLogin((prev) =>
-          prev ? { ...prev, error: e.payload.reason } : prev,
-        )
-      }
-    }).then((un) => {
-      if (cancelled) un()
-      else unDone = un
-    })
-    return () => {
-      cancelled = true
-      unUrl?.()
-      unDone?.()
+  // Re-fetch the active account's auth status. Updates accountsFile
+  // server-side; App.tsx listens on glyph:accounts-changed and
+  // refreshes the `accounts` prop the modal reads from.
+  const refresh = useCallback(async () => {
+    if (!activeAccountId) return
+    setRefreshing(true)
+    setRefreshError(null)
+    try {
+      await invoke('glyph_refresh_account_status', { accountId: activeAccountId })
+      await emit('glyph:accounts-changed', {})
+    } catch (e) {
+      console.error('[glyph account] modal refresh failed', e)
+      setRefreshError(String(e))
+    } finally {
+      setRefreshing(false)
     }
-  }, [refresh])
+  }, [activeAccountId])
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (showLogoutConfirm) {
-          // Inside the logout confirm, Escape cancels the confirm - not
-          // the whole modal. Lets the user back out of a misclick
-          // without losing the rest of their context.
-          setShowLogoutConfirm(false)
-          return
-        }
-        onClose()
-      }
+      if (e.key === 'Escape') onClose()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [onClose, showLogoutConfirm])
+  }, [onClose])
 
-  const startLogin = useCallback(async (mode: 'claudeai' | 'console') => {
-    console.info('[glyph auth] dispatch login', { mode })
-    setLogin({ mode, url: null, error: null, startedAt: Date.now() })
-    try {
-      await invoke('glyph_auth_login', { mode })
-    } catch (e) {
-      console.error('[glyph auth] login dispatch failed', e)
-      setLogin({
-        mode,
-        url: null,
-        error: String(e),
-        startedAt: Date.now(),
-      })
-    }
-  }, [])
-
-  const cancelLogin = useCallback(async () => {
-    console.info('[glyph auth] dispatch cancel')
-    try {
-      await invoke('glyph_auth_cancel_login')
-    } catch (e) {
-      console.error('[glyph auth] cancel failed', e)
-    }
-    // The backend will also emit `done:cancelled`; we clear locally for
-    // immediate UI feedback so the user doesn't see a stale spinner.
-    setLogin(null)
-  }, [])
-
-  const performLogout = useCallback(async () => {
-    console.info('[glyph auth] dispatch logout')
-    setLogoutPending(true)
-    setShowLogoutConfirm(false)
-    try {
-      await invoke('glyph_auth_logout')
-      console.info('[glyph auth] logout ok')
-      await refresh()
-    } catch (e) {
-      console.error('[glyph auth] logout failed', e)
-      setLoadError(String(e))
-    } finally {
-      setLogoutPending(false)
-    }
-  }, [refresh])
-
-  const switchAccount = useCallback(async () => {
-    console.info('[glyph auth] dispatch switch')
-    setLogoutPending(true)
-    try {
-      await invoke('glyph_auth_logout')
-    } catch (e) {
-      console.error('[glyph auth] switch logout failed', e)
-      // Continue to login anyway - failing to logout cleanly is
-      // recoverable; the user clicked switch for a reason.
-    } finally {
-      setLogoutPending(false)
-    }
-    setStatus(null)
-    await startLogin('claudeai')
-  }, [startLogin])
-
-  const copyOauthUrl = useCallback(async () => {
-    if (!login?.url) return
-    try {
-      await navigator.clipboard.writeText(login.url)
-      console.info('[glyph auth] url copied')
-    } catch (e) {
-      console.warn('[glyph auth] clipboard unavailable', e)
-    }
-  }, [login])
-
+  const account = activeAccountId
+    ? accounts.find((a) => a.id === activeAccountId) ?? null
+    : null
   const tokensSum =
-    totalTokens.input + totalTokens.output + totalTokens.cacheRead + totalTokens.cacheCreation
-  const isLoggedIn = !!status?.loggedIn
+    accountTokens.input +
+    accountTokens.output +
+    accountTokens.cacheRead +
+    accountTokens.cacheCreation
   const preflightOk = preflight?.kind === 'ok'
-
-  // Soft countdown for the in-flight login. The backend kills the child
-  // at exactly 5 min and emits done:timeout; this text only nudges the
-  // user before that happens.
-  const loginRemainingSec = login
-    ? Math.max(0, 300 - Math.floor((nowMs - login.startedAt) / 1000))
-    : 0
-  const loginRemainingFormatted = `${Math.floor(loginRemainingSec / 60)}:${String(loginRemainingSec % 60).padStart(2, '0')}`
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
       onClick={onClose}
     >
-      {/* Direction inherits from <html dir> via applyLanguage(). Modal
-          chrome (header / buttons / footer) re-flows for the active UI
-          language. The inner sections of this modal are still Hebrew-
-          literal in Phase 1; Phase 2 extracts them. */}
       <div
         onClick={(e) => e.stopPropagation()}
         className="max-w-md w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden"
@@ -7473,7 +7355,7 @@ function AccountModal({ onClose, totalCost, totalTokens, sessionCount }: Account
               className="text-gray-400 hover:text-gray-700 text-sm px-2 py-1 rounded hover:bg-gray-100 disabled:opacity-40"
               title={tr('account:refresh')}
               aria-label={tr('account:refresh')}
-              disabled={!!login}
+              disabled={refreshing || !activeAccountId}
             >
               ↻
             </button>
@@ -7488,206 +7370,118 @@ function AccountModal({ onClose, totalCost, totalTokens, sessionCount }: Account
         </div>
 
         <div className="px-6 py-4 space-y-5 text-sm">
-          {/* ACCOUNT */}
-          <section>
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-500 mb-2">
-              {tr('account:accountSection')}
-            </h3>
+          {/* Preflight loading */}
+          {!preflight && (
+            <div className="text-gray-400 text-xs">{tr('account:checking')}</div>
+          )}
 
-            {/* Preflight loading */}
-            {!preflight && !loadError && (
-              <div className="text-gray-400 text-xs">{tr('account:checking')}</div>
-            )}
-
-            {/* Preflight failure - disables every login path */}
-            {preflight && preflight.kind !== 'ok' && (() => {
-              // Cast: i18next's TFunction has a complex overload list that
-              // doesn't match the simple (key, opts) signature; the wrapper
-              // adapts it without losing typing on the caller side.
-              const tx = tr as unknown as (k: string, o?: Record<string, unknown>) => string
-              const copy = preflightCopy(preflight, tx)
-              return (
-                <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-2">
-                  <div className="font-semibold text-amber-900 text-sm">⚠️ {copy.title}</div>
-                  <div className="text-amber-800 text-xs leading-relaxed">{copy.body}</div>
-                  {copy.cta && copy.ctaUrl && (
-                    <button
-                      onClick={() => void openExternal(copy.ctaUrl, 'preflight-cta')}
-                      className="text-xs px-3 py-1.5 rounded bg-amber-600 text-white hover:bg-amber-700"
-                    >
-                      {copy.cta} ↗
-                    </button>
-                  )}
-                </div>
-              )
-            })()}
-
-            {/* Status error (preflight ok but status fetch failed) */}
-            {preflightOk && loadError && (
-              <div className="text-red-600 bg-red-50 border border-red-200 rounded px-3 py-2 text-xs">
-                {loadError}
-              </div>
-            )}
-
-            {/* Login in flight */}
-            {preflightOk && login && (
-              <div className="space-y-3">
-                <div className="flex items-center gap-2 text-gray-700">
-                  <span className="inline-block w-3 h-3 rounded-full bg-blue-500 animate-pulse" />
-                  <span>
-                    {login.mode === 'claudeai'
-                      ? tr('account:connectingPro')
-                      : tr('account:connectingApi')}
-                  </span>
-                  <span className="ms-auto text-[11px] text-gray-400 font-mono">
-                    {loginRemainingFormatted}
-                  </span>
-                </div>
-                {login.url && (
-                  <div className="space-y-1">
-                    <div className="text-[11px] text-gray-500">
-                      {tr('account:browserDidNotOpen')}
-                    </div>
-                    <div className="flex items-stretch gap-2">
-                      <code
-                        dir="ltr"
-                        className="flex-1 bg-gray-900 text-gray-100 px-3 py-2 rounded font-mono text-[10px] flex items-center overflow-hidden whitespace-nowrap text-ellipsis"
-                        title={login.url}
-                      >
-                        {login.url}
-                      </code>
-                      <button
-                        onClick={() => void copyOauthUrl()}
-                        className="text-xs px-3 py-2 rounded border border-gray-300 hover:bg-gray-50 whitespace-nowrap"
-                      >
-                        {tr('account:copy')}
-                      </button>
-                    </div>
-                  </div>
-                )}
-                {login.error && (
-                  <div className="text-red-600 bg-red-50 border border-red-200 rounded px-3 py-2 text-xs">
-                    {tr('account:loginFailed')} <span dir="ltr">{login.error}</span>
-                  </div>
-                )}
-                <div className="flex gap-2">
+          {/* Preflight failure (claude not installed / too old / shim broken) */}
+          {preflight && preflight.kind !== 'ok' && (() => {
+            const tx = tr as unknown as (k: string, o?: Record<string, unknown>) => string
+            const copy = preflightCopy(preflight, tx)
+            return (
+              <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 space-y-2">
+                <div className="font-semibold text-amber-900 text-sm">⚠️ {copy.title}</div>
+                <div className="text-amber-800 text-xs leading-relaxed">{copy.body}</div>
+                {copy.cta && copy.ctaUrl && (
                   <button
-                    onClick={() => void cancelLogin()}
-                    className="text-xs px-3 py-1.5 rounded border border-gray-300 hover:bg-gray-50"
+                    onClick={() => void openExternal(copy.ctaUrl, 'preflight-cta')}
+                    className="text-xs px-3 py-1.5 rounded bg-amber-600 text-white hover:bg-amber-700"
                   >
-                    {tr('account:cancel')}
+                    {copy.cta} ↗
                   </button>
-                </div>
-              </div>
-            )}
-
-            {/* Logged in */}
-            {preflightOk && !login && status && isLoggedIn && (
-              <>
-                <dl className="space-y-1.5">
-                  <Row label={tr('account:authMethod')} value={prettyAuthMethod(status.authMethod, (k) => tr(k as never))} />
-                  <Row label={tr('account:email')} value={wrapLtr(status.email) || '-'} ltr />
-                  <Row label={tr('account:organization')} value={wrapLtr(status.orgName) || '-'} />
-                  <Row label={tr('account:subscription')} value={prettySubscription(status.subscriptionType)} />
-                </dl>
-
-                {showLogoutConfirm ? (
-                  <div className="mt-4 rounded-lg border border-gray-200 bg-gray-50 p-3 space-y-2">
-                    <div className="text-xs text-gray-700 leading-relaxed">
-                      {tr('account:logoutBody')}
-                    </div>
-                    <div className="flex gap-2 justify-end">
-                      <button
-                        // Default focus deliberately on cancel - Council fix:
-                        // Enter-through must NOT log the user out.
-                        autoFocus
-                        onClick={() => setShowLogoutConfirm(false)}
-                        className="text-xs px-3 py-1.5 rounded border border-gray-300 bg-white hover:bg-gray-50"
-                      >
-                        {tr('account:logoutCancel')}
-                      </button>
-                      <button
-                        onClick={() => void performLogout()}
-                        disabled={logoutPending}
-                        className="text-xs px-3 py-1.5 rounded bg-red-600 text-white hover:bg-red-700 disabled:opacity-40"
-                      >
-                        {logoutPending ? tr('account:logoutPending') : tr('account:logoutAction')}
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="mt-4 flex gap-2">
-                    <button
-                      onClick={() => setShowLogoutConfirm(true)}
-                      disabled={logoutPending}
-                      className="text-xs px-3 py-1.5 rounded border border-gray-300 hover:bg-gray-50 disabled:opacity-40"
-                    >
-                      {tr('account:logoutGlyph')}
-                    </button>
-                    <button
-                      onClick={() => void switchAccount()}
-                      disabled={logoutPending}
-                      className="text-xs px-3 py-1.5 rounded border border-gray-300 hover:bg-gray-50 disabled:opacity-40"
-                    >
-                      {tr('account:switchAccount')}
-                    </button>
-                  </div>
                 )}
-
-                <p className="text-[11px] text-gray-400 mt-3 leading-relaxed">
-                  {tr('account:isolatedHint')}
-                </p>
-              </>
-            )}
-
-            {/* Logged out - preflight ok, no credential in isolated dir */}
-            {preflightOk && !login && status && !isLoggedIn && (
-              <div className="space-y-3">
-                <p className="text-gray-600">
-                  {tr('account:loginCta')}
-                </p>
-                <div className="space-y-2">
-                  <button
-                    onClick={() => void startLogin('claudeai')}
-                    className="w-full text-start px-3 py-2.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 transition-colors"
-                  >
-                    <div className="font-medium text-blue-900 text-sm">
-                      {tr('account:loginProTitle')}
-                    </div>
-                    <div className="text-[11px] text-blue-700/80 mt-0.5">
-                      {tr('account:loginProBody')}
-                    </div>
-                  </button>
-                  <button
-                    onClick={() => void startLogin('console')}
-                    className="w-full text-start px-3 py-2.5 rounded-lg border border-gray-200 bg-white hover:bg-gray-50 transition-colors"
-                  >
-                    <div className="font-medium text-gray-900 text-sm">
-                      {tr('account:loginApiTitle')}
-                    </div>
-                    <div className="text-[11px] text-gray-600 mt-0.5">
-                      {tr('account:loginApiBody', { url: wrapLtr('console.anthropic.com') })}
-                    </div>
-                  </button>
-                </div>
-                <p className="text-[11px] text-gray-500 leading-relaxed">
-                  {tr('account:loginBrowserOpens')}
-                </p>
               </div>
-            )}
-          </section>
+            )
+          })()}
 
-          {/* USAGE */}
-          <section>
-            <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-500 mb-2">
-              {tr('account:usageSection')}
-            </h3>
-            <dl className="space-y-1.5">
-              <Row label={tr('account:sessionsCount')} value={sessionCount.toString()} />
-              <Row label={tr('account:totalCost')} value={`$${totalCost.toFixed(4)}`} ltr />
-              <Row label={tr('account:totalTokens')} value={formatTokens(tokensSum)} ltr />
-            </dl>
-          </section>
+          {refreshError && (
+            <div className="text-red-600 bg-red-50 border border-red-200 rounded px-3 py-2 text-xs">
+              {refreshError}
+            </div>
+          )}
+
+          {/* Empty state: no accounts configured */}
+          {preflightOk && accounts.length === 0 && (
+            <div className="space-y-3">
+              <p className="text-gray-600 text-sm">{tr('account:noAccountsEmpty')}</p>
+              <button
+                onClick={onOpenAccountsSettings}
+                className="w-full text-center text-sm px-3 py-2 rounded bg-gray-900 text-white hover:bg-gray-800"
+              >
+                {tr('account:manageAllAccounts')}
+              </button>
+            </div>
+          )}
+
+          {/* CURRENT SESSION */}
+          {preflightOk && accounts.length > 0 && (
+            <section>
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-500 mb-2">
+                {tr('account:currentSession')}
+              </h3>
+              {!account ? (
+                <div className="text-gray-500 text-xs">
+                  {tr('account:noAccountBound')}
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center gap-2 mb-3">
+                    <span
+                      className="inline-block w-3 h-3 rounded-full shrink-0"
+                      style={{
+                        backgroundColor: account.color,
+                        boxShadow: '0 0 0 1px rgba(0,0,0,0.1)',
+                      }}
+                      aria-hidden
+                    />
+                    <span className="text-sm font-semibold text-gray-900" dir="auto">
+                      {account.label}
+                    </span>
+                  </div>
+                  <dl className="space-y-1.5">
+                    <Row
+                      label={tr('account:authMethod')}
+                      value={prettyAuthMethod(account.lastKnown.authMethod ?? null, (k) => tr(k as never))}
+                    />
+                    <Row
+                      label={tr('account:email')}
+                      value={wrapLtr(account.lastKnown.email ?? null) || '-'}
+                      ltr
+                    />
+                    <Row
+                      label={tr('account:organization')}
+                      value={wrapLtr(account.lastKnown.org ?? null) || '-'}
+                    />
+                    <Row
+                      label={tr('account:subscription')}
+                      value={prettySubscription(account.lastKnown.subscription ?? null)}
+                    />
+                  </dl>
+                </>
+              )}
+              <button
+                onClick={onOpenAccountsSettings}
+                className="mt-4 w-full text-center text-xs px-3 py-2 rounded border border-gray-300 hover:bg-gray-50"
+              >
+                {tr('account:manageAllAccounts')} →
+              </button>
+            </section>
+          )}
+
+          {/* USAGE — scoped to the active account */}
+          {preflightOk && account && (
+            <section>
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-500 mb-2">
+                {tr('account:usageSectionScoped', { label: account.label })}
+              </h3>
+              <dl className="space-y-1.5">
+                <Row label={tr('account:sessionsCount')} value={accountSessionCount.toString()} />
+                <Row label={tr('account:totalCost')} value={`$${accountCost.toFixed(4)}`} ltr />
+                <Row label={tr('account:totalTokens')} value={formatTokens(tokensSum)} ltr />
+              </dl>
+            </section>
+          )}
         </div>
 
         <div className="px-6 py-3 border-t border-gray-200 bg-gray-50 text-xs">
@@ -18252,22 +18046,45 @@ function App() {
           }}
         />
       )}
-      {accountModalOpen && (
-        <AccountModal
-          onClose={() => setAccountModalOpen(false)}
-          totalCost={sessions.reduce((acc, s) => acc + s.totalCost, 0)}
-          totalTokens={sessions.reduce(
-            (acc, s) => ({
-              input: acc.input + s.totalTokens.input,
-              output: acc.output + s.totalTokens.output,
-              cacheRead: acc.cacheRead + s.totalTokens.cacheRead,
-              cacheCreation: acc.cacheCreation + s.totalTokens.cacheCreation,
-            }),
-            { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }
-          )}
-          sessionCount={sessions.length}
-        />
-      )}
+      {accountModalOpen && (() => {
+        // v0.6: usage is scoped to the active session's account. Filter
+        // both open sessions AND archived sessions by accountId, sum
+        // cost + tokens, count entries. activeAccountId comes from the
+        // currently-focused session; null when no session or the
+        // session has no accountId yet.
+        const activeAccountId = active?.accountId ?? null
+        const matchesAccount = (s: Session) =>
+          activeAccountId != null && s.accountId === activeAccountId
+        const scoped: Session[] = [
+          ...sessions.filter(matchesAccount),
+          ...archivedSessions.filter(matchesAccount),
+        ]
+        const accountCost = scoped.reduce((acc, s) => acc + (s.totalCost ?? 0), 0)
+        const accountTokens = scoped.reduce(
+          (acc, s) => ({
+            input: acc.input + (s.totalTokens?.input ?? 0),
+            output: acc.output + (s.totalTokens?.output ?? 0),
+            cacheRead: acc.cacheRead + (s.totalTokens?.cacheRead ?? 0),
+            cacheCreation: acc.cacheCreation + (s.totalTokens?.cacheCreation ?? 0),
+          }),
+          { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
+        )
+        return (
+          <AccountModal
+            onClose={() => setAccountModalOpen(false)}
+            activeAccountId={activeAccountId}
+            accounts={accountsFile?.accounts ?? []}
+            accountCost={accountCost}
+            accountTokens={accountTokens}
+            accountSessionCount={scoped.length}
+            onOpenAccountsSettings={() => {
+              setAccountModalOpen(false)
+              setSettingsInitialCategory('accounts')
+              setShowSettings(true)
+            }}
+          />
+        )
+      })()}
       {aboutOpen && <AboutModal onClose={() => setAboutOpen(false)} />}
       <ContextMenuShell
         state={contextMenu}

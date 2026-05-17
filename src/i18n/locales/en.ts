@@ -565,6 +565,11 @@ const en: HeResources = {
   },
 
   account: {
+    currentSession: 'Current session',
+    noAccountBound: 'No account bound to this session yet. Send a message to get started.',
+    noAccountsEmpty: 'No accounts configured. Open Settings to add a Claude account.',
+    manageAllAccounts: 'Manage all accounts',
+    usageSectionScoped: 'Usage for {{label}}',
     resumePrompt: {
       title: 'This conversation belongs to {{label}}',
       body: 'The archived conversation was created under {{archived}}, but this window is currently on {{current}}. `claude --resume` only works under the account that created the session. How do you want to continue?',
