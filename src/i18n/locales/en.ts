@@ -336,6 +336,8 @@ const en: HeResources = {
       closeOne: 'Close this conversation',
       closeAll: 'Close all',
       renameTitle: 'Click to rename',
+      colorTitle: 'Choose account color',
+      colorPickerHint: 'Pick a color used to identify this account on tabs and chips',
       archivedNote_one:
         '1 archived conversation on this account will become read-only (history is preserved, but you cannot resume it).',
       archivedNote_other:

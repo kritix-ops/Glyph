@@ -1603,6 +1603,26 @@ type AddModalState =
   | { kind: 'form'; label: string; mode: AddMode }
   | { kind: 'tos'; label: string; mode: AddMode }
 
+// Mirror of the backend's ACCOUNT_PALETTE in lib.rs. Kept in sync by
+// convention — both lists are the same 12 hex values, in the same
+// order, so the picker's swatches match what the backend's auto-
+// assign would have picked. If you add a color here, add it in
+// src-tauri/src/lib.rs::ACCOUNT_PALETTE too.
+const ACCOUNT_PALETTE: ReadonlyArray<string> = [
+  '#3b82f6', // blue
+  '#10b981', // emerald
+  '#f59e0b', // amber
+  '#ef4444', // red
+  '#8b5cf6', // violet
+  '#ec4899', // pink
+  '#14b8a6', // teal
+  '#f97316', // orange
+  '#6366f1', // indigo
+  '#84cc16', // lime
+  '#06b6d4', // cyan
+  '#a855f7', // purple
+]
+
 function AccountsSection() {
   const { t } = useTranslation('settings')
   const [file, setFile] = useState<AccountsFileShape | null>(null)
@@ -1614,6 +1634,20 @@ function AccountsSection() {
   // Inline-rename state: the account being edited + the in-flight label.
   // Null when no row is being renamed. Esc cancels, Enter commits.
   const [renaming, setRenaming] = useState<{ id: string; label: string } | null>(null)
+  // Open-popover state for the color picker: the account whose color
+  // swatch is currently expanded into the 12-color palette. Click
+  // outside or pick a color to close.
+  const [colorPickingId, setColorPickingId] = useState<string | null>(null)
+  const commitColor = async (accountId: string, color: string) => {
+    try {
+      await invoke('glyph_set_account_color', { accountId, color })
+      console.info('[glyph account] recolor ok', { id: accountId, color })
+      setColorPickingId(null)
+      await reload()
+    } catch (e) {
+      console.error('[glyph account] recolor failed', e)
+    }
+  }
 
   const commitRename = async () => {
     if (!renaming) return
@@ -2032,7 +2066,7 @@ function AccountsSection() {
                 // glance — no squinting at a tiny 3px dot. Matches the
                 // PR4 per-tab indicator visual language so the stripe
                 // here is a preview of what the tab will look like.
-                className="rounded-lg border border-gray-200 bg-white shadow-sm overflow-hidden"
+                className="rounded-lg border border-gray-200 bg-white shadow-sm overflow-hidden relative"
                 style={{ borderInlineStart: `4px solid ${acct.color}` }}
               >
                 {/* Identity row: label (never truncates), DEFAULT pill,
@@ -2041,6 +2075,23 @@ function AccountsSection() {
                  *  LTR even in Hebrew context — wrapped with dir="ltr". */}
                 <div className="px-3 pt-2.5 pb-1.5 flex flex-col gap-1">
                   <div className="flex items-center gap-2 flex-wrap">
+                    {/* Color swatch — click opens the palette popover.
+                     *  The 4px inline-start stripe already shows the
+                     *  color at the row scale, but a clickable swatch
+                     *  is the explicit affordance for "change color". */}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setColorPickingId(
+                          colorPickingId === acct.id ? null : acct.id,
+                        )
+                      }
+                      className="w-5 h-5 rounded-full border border-gray-300 hover:border-gray-500 shrink-0"
+                      style={{ backgroundColor: acct.color }}
+                      title={t('accounts.colorTitle')}
+                      aria-label={t('accounts.colorTitle')}
+                      aria-expanded={colorPickingId === acct.id}
+                    />
                     {renaming?.id === acct.id ? (
                       <input
                         type="text"
@@ -2128,6 +2179,43 @@ function AccountsSection() {
                     {t('accounts.remove')}
                   </button>
                 </div>
+                {colorPickingId === acct.id && (
+                  <div className="px-3 py-3 border-t border-gray-100 bg-gray-50">
+                    <div className="text-[11px] text-gray-600 mb-2">
+                      {t('accounts.colorPickerHint')}
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {ACCOUNT_PALETTE.map((c) => {
+                        const isCurrent = c.toLowerCase() === acct.color.toLowerCase()
+                        return (
+                          <button
+                            key={c}
+                            type="button"
+                            onClick={() => void commitColor(acct.id, c)}
+                            disabled={isCurrent}
+                            className={
+                              'w-6 h-6 rounded-full border transition-transform ' +
+                              (isCurrent
+                                ? 'border-gray-900 ring-2 ring-offset-1 ring-gray-900 cursor-default'
+                                : 'border-gray-300 hover:border-gray-700 hover:scale-110')
+                            }
+                            style={{ backgroundColor: c }}
+                            title={c}
+                            aria-label={c}
+                            aria-pressed={isCurrent}
+                          />
+                        )
+                      })}
+                      <button
+                        type="button"
+                        onClick={() => setColorPickingId(null)}
+                        className="ms-auto text-xs px-2 py-1 rounded text-gray-600 hover:bg-gray-100"
+                      >
+                        {t('accounts.cancel')}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </li>
             )
           })}
