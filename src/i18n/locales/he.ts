@@ -554,6 +554,18 @@ const he = {
     title: 'חשבון ושימוש',
     refresh: 'רענן',
     closeAria: 'סגור',
+    resumePrompt: {
+      title: 'השיחה הזו שייכת ל-{{label}}',
+      body: 'השיחה המארכבת נוצרה תחת {{archived}}, אבל החלון הזה כרגע על {{current}}. ל-claude --resume אפשר רק עם החשבון שיצר את השיחה. בחר כיצד להמשיך:',
+      noAccount: 'ללא חשבון',
+      switchAndResume: 'עבור ל-{{label}} והמשך את השיחה',
+      switchAndResumeHint:
+        'מחבר את החלון לחשבון המקורי וטוען את כל הרצף של השיחה ב-claude.',
+      startFresh: 'התחל שיחה חדשה תחת {{label}}',
+      startFreshHint:
+        'פותח את ההיסטוריה כתצוגה בלבד; השיחה הבאה עם claude מתחילה מאפס תחת החשבון הנוכחי.',
+      cancel: 'ביטול',
+    },
     accountSection: 'חשבון',
     checking: 'בודק התקנת Claude Code…',
     connectingPro: 'מתחבר עם Claude Pro/Max…',

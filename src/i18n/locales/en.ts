@@ -555,6 +555,18 @@ const en: HeResources = {
   },
 
   account: {
+    resumePrompt: {
+      title: 'This conversation belongs to {{label}}',
+      body: 'The archived conversation was created under {{archived}}, but this window is currently on {{current}}. `claude --resume` only works under the account that created the session. How do you want to continue?',
+      noAccount: 'no account',
+      switchAndResume: 'Switch to {{label}} and resume',
+      switchAndResumeHint:
+        'Binds this window to the original account and loads the full claude-side history for resume.',
+      startFresh: 'Start fresh under {{label}}',
+      startFreshHint:
+        'Opens the history as a read-only view; the next message starts a brand-new claude session under the current account.',
+      cancel: 'Cancel',
+    },
     title: 'Account & usage',
     refresh: 'Refresh',
     closeAria: 'Close',

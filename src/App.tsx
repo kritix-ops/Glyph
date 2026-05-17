@@ -11217,6 +11217,8 @@ function App() {
     'chat',
     'common',
     'settings',
+    // PR4 chunk 5: cross-account resume prompt uses account:* keys.
+    'account',
   ])
 
   // Mirror the active language into the OS tray menu. Runs on mount
@@ -11358,6 +11360,16 @@ function App() {
   // overlays the chat and Composer keyboard handling is suspended until the
   // user picks or Esc-cancels.
   const [historySearchOpen, setHistorySearchOpen] = useState(false)
+
+  // PR4 chunk 5: cross-account resume prompt. Set by handleOpenArchived
+  // when the archived session's accountId doesn't match the current
+  // window's account. Cleared when the user picks Switch / Fresh /
+  // Cancel. Null = no prompt active.
+  const [crossAccountResume, setCrossAccountResume] = useState<{
+    entryUid: string
+    archivedAcctId: string
+    currentAcctId: string | null
+  } | null>(null)
 
   // Current git branch for the active workspace (statusline segment). null
   // when the workspace isn't a git repo or before the first probe lands.
@@ -15439,6 +15451,46 @@ function App() {
   // active tab already represents this claudeSessionId, just activate it
   // and drop the duplicate archive entry. Otherwise restore the full
   // Session into a fresh tab (mirror of Ctrl+Shift+T reopen).
+  // Actually create the open tab for an archived session under a
+  // specific account. The `forceFreshClaudeSession` flag drops
+  // claudeSessionId so the next claude turn starts under the new
+  // credential (used when the user chose "start fresh" in the
+  // cross-account prompt).
+  const finalizeOpenArchived = useCallback(
+    (entryUid: string, accountId: string | undefined, forceFreshClaudeSession: boolean) => {
+      const entry = archivedSessions.find((s) => s.uid === entryUid)
+      if (!entry) return
+      sessionCounter.current += 1
+      const fresh: Session = {
+        ...newSession(sessionCounter.current),
+        accountId: accountId ?? undefined,
+        title: entry.title,
+        claudeSessionId: forceFreshClaudeSession ? null : entry.claudeSessionId,
+        messages: entry.messages.map((m) => ({ ...m, pending: false })),
+        totalCost: entry.totalCost,
+        totalTokens: entry.totalTokens,
+        model: entry.model,
+        selectedModel: entry.selectedModel,
+        permissionMode: entry.permissionMode,
+        effort: entry.effort,
+        color: entry.color,
+        goal: entry.goal,
+        addedDirs: entry.addedDirs,
+        slashCommands: entry.slashCommands,
+        skills: entry.skills,
+        agents: entry.agents,
+        plugins: entry.plugins,
+        mcpServers: entry.mcpServers,
+        manuallyRenamed: entry.manuallyRenamed,
+      }
+      setSessions((prev) => [...prev, fresh])
+      setActiveUid(fresh.uid)
+      setArchivedSessions((arch) => arch.filter((a) => a.uid !== entryUid))
+      broadcastArchiveRemove([entryUid])
+    },
+    [archivedSessions]
+  )
+
   const handleOpenArchived = useCallback(
     (uid: string) => {
       const entry = archivedSessions.find((s) => s.uid === uid)
@@ -15462,39 +15514,46 @@ function App() {
           return
         }
       }
+      // PR4 chunk 5: cross-account resume prompt. If the archived
+      // entry is bound to an account that exists AND differs from the
+      // current window's account, ask the user how to proceed:
+      //   * Switch to the archived's account + resume normally
+      //     (claudeSessionId preserved -> claude --resume works)
+      //   * Start fresh under the current window's account
+      //     (drop claudeSessionId; chat history stays visible)
+      //   * Cancel
+      // If the archived account no longer exists (was removed) OR
+      // matches the current window default, skip the prompt — just
+      // open normally with the current account (newSession will pick
+      // up __currentWindowAccountIdForNewSession).
+      const archivedAcct = entry.accountId
+      const archivedAcctValid =
+        archivedAcct != null &&
+        (accountsFile?.accounts.some((a) => a.id === archivedAcct) ?? false)
+      const shouldPrompt =
+        archivedAcctValid &&
+        archivedAcct !== currentWindowAccountId
+      if (shouldPrompt) {
+        console.info('[glyph sessions archive] cross-account resume prompt', {
+          uid,
+          archivedAcct,
+          currentAcct: currentWindowAccountId,
+        })
+        setCrossAccountResume({
+          entryUid: uid,
+          archivedAcctId: archivedAcct as string,
+          currentAcctId: currentWindowAccountId,
+        })
+        return
+      }
       console.info('[glyph sessions archive] open as new tab', {
         uid,
         title: entry.title,
         messages: entry.messages.length,
       })
-      sessionCounter.current += 1
-      const fresh: Session = {
-        ...newSession(sessionCounter.current),
-        title: entry.title,
-        claudeSessionId: entry.claudeSessionId,
-        messages: entry.messages.map((m) => ({ ...m, pending: false })),
-        totalCost: entry.totalCost,
-        totalTokens: entry.totalTokens,
-        model: entry.model,
-        selectedModel: entry.selectedModel,
-        permissionMode: entry.permissionMode,
-        effort: entry.effort,
-        color: entry.color,
-        goal: entry.goal,
-        addedDirs: entry.addedDirs,
-        slashCommands: entry.slashCommands,
-        skills: entry.skills,
-        agents: entry.agents,
-        plugins: entry.plugins,
-        mcpServers: entry.mcpServers,
-        manuallyRenamed: entry.manuallyRenamed,
-      }
-      setSessions((prev) => [...prev, fresh])
-      setActiveUid(fresh.uid)
-      setArchivedSessions((arch) => arch.filter((a) => a.uid !== uid))
-      broadcastArchiveRemove([uid])
+      finalizeOpenArchived(uid, currentWindowAccountId ?? undefined, false)
     },
-    [archivedSessions, sessions]
+    [archivedSessions, sessions, accountsFile, currentWindowAccountId, finalizeOpenArchived]
   )
 
   // Create a NEW tab pre-configured like the archived session (color,
@@ -17592,6 +17651,119 @@ function App() {
             workspaceCwd={cwd}
             composerSettings={glyphSettings.composer ?? DEFAULT_COMPOSER}
           />
+          {crossAccountResume && (() => {
+            const archAcct = accountsFile?.accounts.find(
+              (a) => a.id === crossAccountResume.archivedAcctId,
+            )
+            const curAcct = crossAccountResume.currentAcctId
+              ? accountsFile?.accounts.find(
+                  (a) => a.id === crossAccountResume.currentAcctId,
+                ) ?? null
+              : null
+            return (
+              <div className="fixed inset-0 z-40 bg-black/40 flex items-center justify-center p-4">
+                <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-4">
+                  <h3 className="text-base font-semibold text-gray-900">
+                    {tr('account:resumePrompt.title', { label: archAcct?.label ?? '?' })}
+                  </h3>
+                  <p className="text-sm text-gray-700">
+                    {tr('account:resumePrompt.body', {
+                      archived: archAcct?.label ?? '?',
+                      current: curAcct?.label ?? tr('account:resumePrompt.noAccount'),
+                    })}
+                  </p>
+                  <div className="flex flex-col gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        // "Switch and resume": use the archived's account
+                        // for this tab, preserve claudeSessionId so
+                        // --resume can pick up the server-side history.
+                        // Also re-bind the window default to this account
+                        // so subsequent tabs in this window default to it
+                        // (matches the user's signal that "I'm working
+                        // in account X right now").
+                        try {
+                          await invoke('glyph_set_window_account', {
+                            windowLabel: currentWindowLabel,
+                            accountId: crossAccountResume.archivedAcctId,
+                          })
+                          setAccountsFile((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  perWindowAccount: {
+                                    ...prev.perWindowAccount,
+                                    [currentWindowLabel]:
+                                      crossAccountResume.archivedAcctId,
+                                  },
+                                }
+                              : prev,
+                          )
+                          void emit('glyph:accounts-changed', {})
+                        } catch (e) {
+                          console.warn(
+                            '[glyph account] resume-switch set window failed',
+                            e,
+                          )
+                        }
+                        finalizeOpenArchived(
+                          crossAccountResume.entryUid,
+                          crossAccountResume.archivedAcctId,
+                          false, // keep claudeSessionId
+                        )
+                        setCrossAccountResume(null)
+                      }}
+                      className="text-start rounded border border-gray-900 bg-gray-900 text-white px-3 py-2 hover:bg-gray-800"
+                    >
+                      <div className="text-sm font-medium">
+                        {tr('account:resumePrompt.switchAndResume', {
+                          label: archAcct?.label ?? '?',
+                        })}
+                      </div>
+                      <div className="text-xs opacity-80 mt-0.5">
+                        {tr('account:resumePrompt.switchAndResumeHint')}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        // "Start fresh under current account": drop
+                        // claudeSessionId so claude starts a new
+                        // server-side session. UI history stays visible.
+                        finalizeOpenArchived(
+                          crossAccountResume.entryUid,
+                          crossAccountResume.currentAcctId ?? undefined,
+                          true, // drop claudeSessionId
+                        )
+                        setCrossAccountResume(null)
+                      }}
+                      className="text-start rounded border border-gray-300 px-3 py-2 hover:bg-gray-50"
+                    >
+                      <div className="text-sm font-medium text-gray-900">
+                        {tr('account:resumePrompt.startFresh', {
+                          label: curAcct?.label ?? tr('account:resumePrompt.noAccount'),
+                        })}
+                      </div>
+                      <div className="text-xs text-gray-500 mt-0.5">
+                        {tr('account:resumePrompt.startFreshHint')}
+                      </div>
+                    </button>
+                  </div>
+                  <div className="flex items-center justify-end">
+                    <button
+                      type="button"
+                      autoFocus
+                      onClick={() => setCrossAccountResume(null)}
+                      className="px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 rounded"
+                    >
+                      {tr('account:resumePrompt.cancel')}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )
+          })()}
           {historySearchOpen && (
             <HistorySearchModal
               history={cwd ? historyByWorkspace[cwd] ?? [] : []}
