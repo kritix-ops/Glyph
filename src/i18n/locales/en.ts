@@ -308,8 +308,17 @@ const en: HeResources = {
       removeConfirmBodyEmpty:
         "You'll be signed out of this account inside Glyph and its local directory will be deleted. The account itself at Anthropic is unaffected, and you can sign in again later.",
       removeConfirmBodyInUse:
-        'This account is in use by the following conversations. Close them first, then try again:',
+        'This account is in use by the following OPEN conversations. Close them first, then try again:',
       removeConfirmAction: 'Remove',
+      windowMain: 'Main window',
+      windowPopout: 'Popout window',
+      moreSessions: 'more conversations…',
+      closeOne: 'Close this conversation',
+      closeAll: 'Close all',
+      archivedNote_one:
+        '1 archived conversation on this account will become read-only (history is preserved, but you cannot resume it).',
+      archivedNote_other:
+        '{{count}} archived conversations on this account will become read-only (history is preserved, but you cannot resume them).',
       statusLoggedIn: 'Signed in',
       statusLoggedOut: 'Not signed in',
       statusUnknown: 'Status unknown',

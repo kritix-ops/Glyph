@@ -1569,9 +1569,19 @@ interface AccountsFileShape {
   perWindowAccount: Record<string, string>
   multiAccountToSAcknowledgedAt: number | null
 }
+interface OpenSessionRefShape {
+  uid: string
+  title: string
+  window_label: string
+}
 type RemoveAccountResultShape =
   | { kind: 'removed'; remaining: number; new_default: string | null }
-  | { kind: 'in_use'; session_uids: string[]; window_labels: string[] }
+  | {
+      kind: 'in_use'
+      sessions: OpenSessionRefShape[]
+      archived_count: number
+      window_labels: string[]
+    }
 type AddMode = 'claudeai' | 'console'
 interface LoginInFlight {
   accountId: string
@@ -1582,7 +1592,11 @@ interface LoginInFlight {
 }
 interface RemoveConfirm {
   account: AccountShape
-  in_use?: { session_uids: string[]; window_labels: string[] }
+  in_use?: {
+    sessions: OpenSessionRefShape[]
+    archived_count: number
+    window_labels: string[]
+  }
 }
 type AddModalState =
   | { kind: 'closed' }
@@ -1828,16 +1842,112 @@ function AccountsSection() {
       } else {
         console.info('[glyph account] remove blocked in_use', {
           id: remove.account.id,
-          sessions: result.session_uids.length,
+          open: result.sessions.length,
+          archived: result.archived_count,
         })
         setRemove({
           account: remove.account,
-          in_use: { session_uids: result.session_uids, window_labels: result.window_labels },
+          in_use: {
+            sessions: result.sessions,
+            archived_count: result.archived_count,
+            window_labels: result.window_labels,
+          },
         })
       }
     } catch (e) {
       console.error('[glyph account] remove failed', e)
     }
+  }
+
+  // Re-check the in-use list (without attempting actual removal).
+  // Used after close-session actions to refresh the modal's contents.
+  const recheckRemove = async () => {
+    if (!remove) return
+    try {
+      const result = await invoke<RemoveAccountResultShape>('glyph_remove_account', {
+        accountId: remove.account.id,
+      })
+      if (result.kind === 'removed') {
+        // Race: all sessions closed AND backend already cleaned up.
+        // Treat the same as a normal removal.
+        console.info('[glyph account] recheck found removed', { id: remove.account.id })
+        setRemove(null)
+        await reload()
+      } else {
+        setRemove({
+          account: remove.account,
+          in_use: {
+            sessions: result.sessions,
+            archived_count: result.archived_count,
+            window_labels: result.window_labels,
+          },
+        })
+      }
+    } catch (e) {
+      console.warn('[glyph account] recheck failed', e)
+    }
+  }
+
+  // Asks the owning window (main or popout) to close a specific session.
+  // The frontend's handleCloseSession archives + saves, which fires
+  // save_sessions, which re-stamps the remaining sessions. After a brief
+  // settle delay (so save_sessions has flushed to disk) we re-check the
+  // in-use list.
+  const requestCloseOne = async (windowLabel: string, uid: string) => {
+    // Optimistic UI: remove the row from the modal immediately so the
+    // user sees the click registered. The recheck below is the source
+    // of truth; if the close failed, the row reappears.
+    setRemove((cur) =>
+      cur && cur.in_use
+        ? {
+            ...cur,
+            in_use: {
+              ...cur.in_use,
+              sessions: cur.in_use.sessions.filter(
+                (s) => !(s.uid === uid && s.window_label === windowLabel),
+              ),
+            },
+          }
+        : cur,
+    )
+    try {
+      await invoke('glyph_request_close_session', { windowLabel, uid })
+    } catch (e) {
+      console.error('[glyph account] request_close_session failed', e)
+    }
+    // Wait for the save_sessions debounce on the receiving window.
+    // 400ms is generous — save is debounced at 200ms in App.tsx.
+    window.setTimeout(() => void recheckRemove(), 400)
+  }
+
+  // Close every listed open conversation. Fires close requests in a
+  // loop with a small stagger so the receiving window can process them
+  // sequentially (handleCloseSession picks a new active tab after each
+  // close — racing them would confuse that logic).
+  const requestCloseAll = async () => {
+    if (!remove || !remove.in_use) return
+    const toClose = [...remove.in_use.sessions]
+    console.info('[glyph account] close-all dispatch', { count: toClose.length })
+    setRemove((cur) =>
+      cur && cur.in_use
+        ? { ...cur, in_use: { ...cur.in_use, sessions: [] } }
+        : cur,
+    )
+    for (const s of toClose) {
+      try {
+        await invoke('glyph_request_close_session', {
+          windowLabel: s.window_label,
+          uid: s.uid,
+        })
+      } catch (e) {
+        console.error('[glyph account] close-all one failed', { uid: s.uid, e })
+      }
+      // Small stagger between closes so the target window can settle.
+      await new Promise((r) => window.setTimeout(r, 80))
+    }
+    // After the burst, give save_sessions one more debounce window then
+    // recheck (which may transition to the "ready to remove" empty state).
+    window.setTimeout(() => void recheckRemove(), 500)
   }
 
   const copyUrl = async (url: string) => {
@@ -1879,47 +1989,62 @@ function AccountsSection() {
                   : t('accounts.statusUnknown')
             const statusColor =
               status === true ? 'text-emerald-600' : status === false ? 'text-amber-600' : 'text-gray-500'
+            // Identity tagline: prefer email (ground truth from the CLI),
+            // fall back to label if we haven't refreshed yet. The label
+            // alone wasn't enough — auto-named "Account 1" tells the user
+            // nothing about WHICH account this is.
+            const tagline = acct.lastKnown.email ?? ''
+            const subBadge = acct.lastKnown.subscription
             return (
               <li
                 key={acct.id}
-                className="rounded border border-gray-200 bg-white px-3 py-3 flex items-center gap-3"
+                // Stripe on the inline-start edge keyed off the account
+                // color makes "which account is this" answerable at a
+                // glance — no squinting at a tiny 3px dot. Matches the
+                // PR4 per-tab indicator visual language so the stripe
+                // here is a preview of what the tab will look like.
+                className="rounded-lg border border-gray-200 bg-white shadow-sm overflow-hidden"
+                style={{ borderInlineStart: `4px solid ${acct.color}` }}
               >
-                <span
-                  className="inline-block w-3 h-3 rounded-full shrink-0"
-                  style={{ backgroundColor: acct.color }}
-                  aria-hidden
-                />
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-medium text-gray-900 truncate" dir="auto">
+                {/* Identity row: label (never truncates), DEFAULT pill,
+                 *  status, then on a second line the email + subscription
+                 *  (the ground-truth identifier). Email always renders
+                 *  LTR even in Hebrew context — wrapped with dir="ltr". */}
+                <div className="px-3 pt-2.5 pb-1.5 flex flex-col gap-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-semibold text-gray-900" dir="auto">
                       {acct.label}
                     </span>
                     {isDefault && (
-                      <span className="text-[10px] uppercase tracking-wider rounded bg-gray-100 text-gray-600 px-1.5 py-0.5">
+                      <span className="text-[10px] uppercase tracking-wider rounded bg-gray-900 text-white px-1.5 py-0.5">
                         {t('accounts.defaultBadge')}
                       </span>
                     )}
+                    <span className={`text-xs ${statusColor} ms-auto whitespace-nowrap`}>
+                      ● {statusLabel}
+                    </span>
                   </div>
-                  <div className="mt-0.5 text-xs flex items-baseline gap-2">
-                    <span className={statusColor}>{statusLabel}</span>
-                    {acct.lastKnown.email && (
-                      <span className="text-gray-500 truncate" dir="ltr">
-                        {acct.lastKnown.email}
-                      </span>
-                    )}
-                    {acct.lastKnown.subscription && (
-                      <span className="text-gray-400 truncate" dir="ltr">
-                        · {acct.lastKnown.subscription}
-                      </span>
-                    )}
-                  </div>
+                  {tagline && (
+                    <div className="text-xs text-gray-600 flex items-baseline gap-1.5 flex-wrap" dir="ltr">
+                      <span className="break-all">{tagline}</span>
+                      {subBadge && (
+                        <>
+                          <span className="text-gray-400">·</span>
+                          <span className="text-gray-500">{subBadge}</span>
+                        </>
+                      )}
+                    </div>
+                  )}
                 </div>
-                <div className="flex items-center gap-1 shrink-0">
+                {/* Actions row: smaller, right-aligned, with a divider
+                 *  above so they read as secondary chrome and don't
+                 *  compete with the identity above. */}
+                <div className="px-3 py-2 border-t border-gray-100 flex items-center justify-end gap-1 flex-wrap">
                   {!isDefault && (
                     <button
                       type="button"
                       onClick={() => void setDefault(acct)}
-                      className="text-xs px-2 py-1 rounded text-gray-600 hover:bg-gray-100"
+                      className="text-xs px-2 py-1 rounded text-gray-700 hover:bg-gray-100 whitespace-nowrap"
                       title={t('accounts.setDefault')}
                     >
                       {t('accounts.setDefault')}
@@ -1929,15 +2054,15 @@ function AccountsSection() {
                     type="button"
                     onClick={() => void refresh(acct)}
                     disabled={refreshingId === acct.id}
-                    className="text-xs px-2 py-1 rounded text-gray-600 hover:bg-gray-100 disabled:opacity-50"
+                    className="text-xs px-2 py-1 rounded text-gray-700 hover:bg-gray-100 disabled:opacity-50 whitespace-nowrap"
                     title={t('accounts.refresh')}
                   >
-                    {t('accounts.refresh')}
+                    {refreshingId === acct.id ? '…' : t('accounts.refresh')}
                   </button>
                   <button
                     type="button"
                     onClick={() => void startRemove(acct)}
-                    className="text-xs px-2 py-1 rounded text-red-600 hover:bg-red-50"
+                    className="text-xs px-2 py-1 rounded text-red-600 hover:bg-red-50 whitespace-nowrap"
                     title={t('accounts.remove')}
                   >
                     {t('accounts.remove')}
@@ -2092,19 +2217,57 @@ function AccountsSection() {
             {remove.in_use ? (
               <>
                 <p className="text-sm text-gray-700">{t('accounts.removeConfirmBodyInUse')}</p>
-                <ul className="text-xs text-gray-600 list-disc ps-5 max-h-32 overflow-y-auto">
-                  {remove.in_use.session_uids.slice(0, 20).map((uid) => (
-                    <li key={uid} dir="ltr">{uid}</li>
+                <ul className="text-sm text-gray-800 max-h-48 overflow-y-auto rounded border border-gray-200 divide-y divide-gray-100">
+                  {remove.in_use.sessions.slice(0, 30).map((s) => (
+                    <li
+                      key={`${s.window_label}:${s.uid}`}
+                      className="px-3 py-1.5 flex items-baseline gap-2"
+                    >
+                      <span className="truncate flex-1" dir="auto">
+                        {s.title}
+                      </span>
+                      <span
+                        className="text-[10px] text-gray-400 whitespace-nowrap"
+                        dir="ltr"
+                      >
+                        {s.window_label === 'main' ? t('accounts.windowMain') : t('accounts.windowPopout')}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => void requestCloseOne(s.window_label, s.uid)}
+                        className="w-5 h-5 flex items-center justify-center rounded text-gray-400 hover:text-red-600 hover:bg-red-50"
+                        title={t('accounts.closeOne')}
+                        aria-label={t('accounts.closeOne')}
+                      >
+                        ×
+                      </button>
+                    </li>
                   ))}
-                  {remove.in_use.session_uids.length > 20 && (
-                    <li>+ {remove.in_use.session_uids.length - 20} more…</li>
+                  {remove.in_use.sessions.length > 30 && (
+                    <li className="px-3 py-1.5 text-xs text-gray-500">
+                      + {remove.in_use.sessions.length - 30} {t('accounts.moreSessions')}
+                    </li>
                   )}
                 </ul>
+                {remove.in_use.archived_count > 0 && (
+                  <p className="text-xs text-gray-500">
+                    {t('accounts.archivedNote', { count: remove.in_use.archived_count })}
+                  </p>
+                )}
               </>
             ) : (
               <p className="text-sm text-gray-700">{t('accounts.removeConfirmBodyEmpty')}</p>
             )}
             <div className="flex items-center justify-end gap-2 mt-2">
+              {remove.in_use && remove.in_use.sessions.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => void requestCloseAll()}
+                  className="px-3 py-1.5 text-sm rounded text-red-600 hover:bg-red-50 me-auto"
+                >
+                  {t('accounts.closeAll')}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setRemove(null)}

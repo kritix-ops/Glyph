@@ -642,10 +642,36 @@ async fn load_sessions(webview: tauri::WebviewWindow) -> Result<Value, String> {
 #[tauri::command]
 async fn save_sessions(
     webview: tauri::WebviewWindow,
-    sessions: Value,
+    mut sessions: Value,
 ) -> Result<(), String> {
     let label = webview.label().to_string();
-    let path = state_file_path_for(webview.app_handle(), &label)?;
+    let app = webview.app_handle();
+    let path = state_file_path_for(app, &label)?;
+
+    // Phase 0.5 PR3 backstop: the frontend's Session shape doesn't yet
+    // carry `accountId` (that's PR4 work). Without this defensive
+    // stamping, every save_sessions call wipes the `accountId` field my
+    // startup stamping pass + ensure_first_account / glyph_add_account
+    // wrote — and removing the default account would silently orphan
+    // every session, the exact bug the PR3 step 16 smoke test caught.
+    //
+    // Cheap server-side fix: before persisting, walk both `sessions`
+    // and `archivedSessions` arrays and inject `accountId =
+    // defaultAccountId` on any session lacking one. Idempotent (already-
+    // stamped sessions keep their value, even if it differs from the
+    // current default — that's PR4's per-window-account binding job).
+    //
+    // If accounts.json isn't loadable or has no default, we skip
+    // stamping silently — preserves v0.3-style behavior for the
+    // pre-first-account-add window.
+    let default_account_id = match load_accounts(app) {
+        Ok(f) => f.default_account_id,
+        Err(_) => None,
+    };
+    if let Some(default_id) = default_account_id.as_deref() {
+        inject_account_id_into_sessions_value(&mut sessions, default_id);
+    }
+
     let serialized =
         serde_json::to_string(&sessions).map_err(|e| format!("serialize failed: {}", e))?;
     let mut tmp = path.clone();
@@ -653,6 +679,37 @@ async fn save_sessions(
     std::fs::write(&tmp, serialized).map_err(|e| format!("write failed: {}", e))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("rename failed: {}", e))?;
     Ok(())
+}
+
+// Shared helper used by save_sessions to ensure every Session object in
+// the payload (in either the `sessions` or `archivedSessions` arrays)
+// has an `accountId`. Only sets it when missing — preserves any
+// explicit value the (future PR4) frontend may already have written.
+//
+// Tolerates the bare-array root shape that older Glyph versions wrote,
+// matching the same shape branches as stamp_account_id_on_legacy_state.
+fn inject_account_id_into_sessions_value(value: &mut Value, account_id: &str) {
+    let stamp_arr = |arr: &mut Vec<Value>, account_id: &str| {
+        for session in arr.iter_mut() {
+            if let Some(obj) = session.as_object_mut() {
+                if !obj.contains_key("accountId") {
+                    obj.insert(
+                        "accountId".to_string(),
+                        Value::String(account_id.to_string()),
+                    );
+                }
+            }
+        }
+    };
+    if let Some(obj) = value.as_object_mut() {
+        for key in ["sessions", "archivedSessions"] {
+            if let Some(arr) = obj.get_mut(key).and_then(|x| x.as_array_mut()) {
+                stamp_arr(arr, account_id);
+            }
+        }
+    } else if let Some(arr) = value.as_array_mut() {
+        stamp_arr(arr, account_id);
+    }
 }
 
 // Composer history persistence. Single JSON file at
@@ -3230,6 +3287,25 @@ fn save_accounts(app: &AppHandle, file: &AccountsFile) -> Result<(), String> {
 fn ensure_v05_migrated(app: &AppHandle) -> Result<(), String> {
     let accounts_path = accounts_file_path(app)?;
     if accounts_path.exists() {
+        // Already initialized — but still run a stamping pass on the
+        // current default account. Adopts any orphan sessions that
+        // escaped earlier code paths (e.g. the buggy original PR2
+        // stamping that mis-parsed the state file shape — it assumed
+        // a bare array root but real files are objects with
+        // `sessions`/`archivedSessions` arrays). Idempotent: the
+        // stamping function only inserts when `accountId` is missing,
+        // so subsequent launches are a fast no-op once everything is
+        // stamped.
+        let file = load_accounts(app)?;
+        if let Some(default_id) = file.default_account_id.clone() {
+            let app_local = app
+                .path()
+                .app_local_data_dir()
+                .map_err(|e| format!("app_local_data_dir: {}", e))?;
+            if let Err(e) = stamp_account_id_on_legacy_state(&app_local, &default_id) {
+                log::warn!("[glyph account] startup stamping pass failed: {}", e);
+            }
+        }
         log::info!("[glyph account] migration skipped: accounts.json already exists");
         return Ok(());
     }
@@ -3317,19 +3393,41 @@ fn stamp_account_id_on_legacy_state(app_local: &std::path::Path, account_id: &st
                 continue;
             }
         };
-        let arr = match v.as_array_mut() {
-            Some(a) => a,
-            None => continue,
-        };
+        // CRITICAL: state*.json files have an OBJECT root with `sessions`
+        // / `archivedSessions` arrays (verified 2026-05-17 from a real
+        // install). The original PR2 code assumed a bare array, walked
+        // `v.as_array_mut()`, found None on every real file, and silently
+        // no-op'd — letting orphan sessions slip through (the cause of
+        // the PR3 step 16 "remove default succeeded" bug). Walk both
+        // arrays in the object; fall back to the bare-array shape for
+        // any older file we might still encounter.
         let mut changed = 0usize;
-        for session in arr.iter_mut() {
-            if let Some(obj) = session.as_object_mut() {
-                if !obj.contains_key("accountId") {
-                    obj.insert(
-                        "accountId".to_string(),
-                        Value::String(account_id.to_string()),
-                    );
-                    changed += 1;
+        if let Some(obj) = v.as_object_mut() {
+            for key in ["sessions", "archivedSessions"] {
+                if let Some(arr) = obj.get_mut(key).and_then(|x| x.as_array_mut()) {
+                    for session in arr.iter_mut() {
+                        if let Some(o) = session.as_object_mut() {
+                            if !o.contains_key("accountId") {
+                                o.insert(
+                                    "accountId".to_string(),
+                                    Value::String(account_id.to_string()),
+                                );
+                                changed += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if let Some(arr) = v.as_array_mut() {
+            for session in arr.iter_mut() {
+                if let Some(o) = session.as_object_mut() {
+                    if !o.contains_key("accountId") {
+                        o.insert(
+                            "accountId".to_string(),
+                            Value::String(account_id.to_string()),
+                        );
+                        changed += 1;
+                    }
                 }
             }
         }
@@ -3430,6 +3528,21 @@ fn ensure_first_account(app: &AppHandle) -> Result<String, String> {
     file.per_window_account
         .insert("main".to_string(), new_id.clone());
     save_accounts(app, &file)?;
+
+    // Adopt any orphan sessions (pre-PR2 sessions with no `accountId`
+    // field, or sessions whose previous account was removed). Without
+    // this, removing this account later would NOT recognize those
+    // sessions as in-use and would silently orphan them — the bug
+    // 2026-05-17 PR3 smoke test step 16 found. Stamp now, fail-quiet on
+    // any individual file (load_sessions handles its own corruption).
+    let app_local = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("app_local_data_dir: {}", e))?;
+    if let Err(e) = stamp_account_id_on_legacy_state(&app_local, &new_id) {
+        log::warn!("[glyph account] ensure_first_account: stamp failed: {}", e);
+    }
+
     log::info!(
         "[glyph account] ensure_first_account created id={}",
         new_id
@@ -3575,31 +3688,70 @@ fn glyph_add_account(
     // set it as default + main-window default. Subsequent adds do NOT
     // steal the default — the user can change it explicitly via
     // `glyph_set_default_account` or the window-chrome switcher.
-    if file.default_account_id.is_none() {
+    let became_default = file.default_account_id.is_none();
+    if became_default {
         file.default_account_id = Some(new_id.clone());
         file.per_window_account
             .insert("main".to_string(), new_id.clone());
     }
 
     save_accounts(&app, &file)?;
+
+    // If this add just established the default (first account on a
+    // fresh install, or first re-add after the user accidentally
+    // removed their only account), adopt any orphan sessions. Same
+    // reasoning as ensure_first_account — closes the PR3 step 16 bug
+    // for both code paths into account creation.
+    if became_default {
+        let app_local = app
+            .path()
+            .app_local_data_dir()
+            .map_err(|e| format!("app_local_data_dir: {}", e))?;
+        if let Err(e) = stamp_account_id_on_legacy_state(&app_local, &new_id) {
+            log::warn!("[glyph account] add_account: stamp failed: {}", e);
+        }
+    }
+
     log::info!(
-        "[glyph account] add_account id={} label={:?} color={} total={}",
+        "[glyph account] add_account id={} label={:?} color={} total={} became_default={}",
         new_id,
         resolved_label,
         resolved_color,
-        file.accounts.len()
+        file.accounts.len(),
+        became_default
     );
     Ok(new_id)
 }
 
-// Result of remove_account: either Removed (clean) or InUse with the list
-// of session uids that block removal. Frontend distinguishes these to
-// either close the modal (Removed) or show the bulk-close list (InUse).
+// One open conversation that prevents removal. `title` is the user-
+// visible label the Session has in the frontend ("Untitled" if blank);
+// `uid` is for keying; `window_label` is "main" for the main window or
+// the popout's tauri label, so the UI can group / focus the right
+// window when surfacing the list.
+#[derive(Serialize, Clone, Debug)]
+struct OpenSessionRef {
+    uid: String,
+    title: String,
+    window_label: String,
+}
+
+// Result of remove_account: either Removed (clean) or InUse with the
+// list of open sessions that block removal. Per the plan's Q-D
+// resolution: only CURRENTLY-OPEN tabs block; archived sessions become
+// read-only (do NOT block). And we enumerate via Tauri's open-window
+// list so closed-popout state files don't pollute the count.
 #[derive(Serialize, Clone, Debug)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum RemoveAccountResult {
-    Removed { remaining: usize, new_default: Option<String> },
-    InUse { session_uids: Vec<String>, window_labels: Vec<String> },
+    Removed {
+        remaining: usize,
+        new_default: Option<String>,
+    },
+    InUse {
+        sessions: Vec<OpenSessionRef>,
+        archived_count: usize,
+        window_labels: Vec<String>,
+    },
 }
 
 #[tauri::command]
@@ -3611,30 +3763,40 @@ fn glyph_remove_account(
     if !file.accounts.iter().any(|a| a.id == account_id) {
         return Err(format!("account not found: {}", account_id));
     }
+    let removing_default =
+        file.default_account_id.as_deref() == Some(account_id.as_str());
 
-    // Scan all state*.json files for sessions that carry this accountId.
-    // Per the plan (Q-D resolution): block removal until the user closes
-    // those tabs explicitly — never auto-orphan a live conversation.
-    let app_local = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|e| format!("app_local_data_dir: {}", e))?;
-    let in_use_session_uids = collect_session_uids_using_account(&app_local, &account_id);
+    // Scan currently-open windows' state files for sessions that carry
+    // this accountId. Per the plan's Q-D resolution: ONLY currently-
+    // open tabs block removal. Archived sessions in those files become
+    // read-only on removal (counted separately for the user's
+    // information but don't block). Closed-popout state files
+    // (state-session-XXXX.json for popouts the user closed long ago)
+    // are NOT counted — they're effectively archived too.
+    //
+    // CRITICAL: sessions created BEFORE PR2's stamping fix may have no
+    // `accountId` field. They belong implicitly to whoever the default
+    // account is. So when removing the CURRENT DEFAULT, unstamped
+    // sessions count as "in use" — otherwise we'd silently orphan them.
+    let (open_sessions, archived_count) =
+        collect_open_sessions_using_account(&app, &account_id, removing_default);
     let in_use_window_labels: Vec<String> = file
         .per_window_account
         .iter()
         .filter_map(|(label, id)| if id == &account_id { Some(label.clone()) } else { None })
         .collect();
 
-    if !in_use_session_uids.is_empty() {
+    if !open_sessions.is_empty() {
         log::info!(
-            "[glyph account] remove_account blocked id={} sessions={} windows={}",
+            "[glyph account] remove_account blocked id={} open_sessions={} archived={} windows={}",
             account_id,
-            in_use_session_uids.len(),
+            open_sessions.len(),
+            archived_count,
             in_use_window_labels.len()
         );
         return Ok(RemoveAccountResult::InUse {
-            session_uids: in_use_session_uids,
+            sessions: open_sessions,
+            archived_count,
             window_labels: in_use_window_labels,
         });
     }
@@ -3680,43 +3842,135 @@ fn glyph_remove_account(
     })
 }
 
-// Walks every `state*.json` and collects session uids whose `accountId`
-// matches. Used by remove_account to decide if removal should be blocked.
-// Quiet on parse errors (a corrupt state file isn't this code path's
-// problem; load_sessions surfaces it elsewhere).
-fn collect_session_uids_using_account(
-    app_local: &std::path::Path,
+// Collects OPEN sessions (in currently-open windows' `sessions` array)
+// that belong to the given account, plus a COUNT of archived sessions
+// that belong to the account (informational only — archived doesn't
+// block removal per the plan's Q-D resolution).
+//
+// `account_is_default` controls how unstamped sessions are treated:
+//   * true  -> sessions with no/null/empty `accountId` count as belonging
+//              to this account (they belong implicitly to "whoever is
+//              default"). Critical so removing the default doesn't
+//              silently orphan pre-PR2 sessions.
+//   * false -> only sessions with explicit `accountId == account_id`
+//              match.
+//
+// We enumerate via `app.webview_windows()` instead of globbing every
+// `state*.json` on disk because old popout windows leave stale state
+// files indefinitely (the v0.1 dev install accumulated 127 of them on
+// Yoav's machine). Those files don't represent open tabs; counting them
+// would inflate the "in use" list with conversations the user can't
+// even see. By iterating ONLY currently-open windows, the user gets a
+// list that matches what they actually have on screen.
+//
+// State file naming: main window -> `state.json`; popouts ->
+// `state-<label>.json`. Matches `state_file_path_for` above.
+fn collect_open_sessions_using_account(
+    app: &AppHandle,
     account_id: &str,
-) -> Vec<String> {
-    let mut out = Vec::new();
-    let entries = match std::fs::read_dir(app_local) {
-        Ok(e) => e,
-        Err(_) => return out,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !(name.starts_with("state") && name.ends_with(".json")) {
-            continue;
+    account_is_default: bool,
+) -> (Vec<OpenSessionRef>, usize) {
+    let mut open: Vec<OpenSessionRef> = Vec::new();
+    let mut archived_count: usize = 0;
+
+    let matches_session = |obj: &serde_json::Map<String, Value>| -> bool {
+        let stamped = obj.get("accountId").and_then(|v| v.as_str());
+        match stamped {
+            Some(s) if !s.is_empty() => s == account_id,
+            _ => account_is_default,
         }
+    };
+
+    // Mirrors handleCloseSession's archive predicate in App.tsx:
+    // a session is "real" iff it has a claudeSessionId OR at least one
+    // message. Empty placeholders (the auto-created "שיחה 1" that fires
+    // whenever the tab list goes to zero) are NOT real and must NOT
+    // block account removal — otherwise Close All loops forever because
+    // closing the last tab spawns a new empty one (the
+    // 2026-05-17 PR3 follow-up loop bug).
+    let is_real_session = |obj: &serde_json::Map<String, Value>| -> bool {
+        let has_claude_id = obj
+            .get("claudeSessionId")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        let has_messages = obj
+            .get("messages")
+            .and_then(|v| v.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        has_claude_id || has_messages
+    };
+
+    let session_summary = |obj: &serde_json::Map<String, Value>,
+                           window_label: &str|
+     -> Option<OpenSessionRef> {
+        let uid = obj.get("uid").and_then(|v| v.as_str())?.to_string();
+        let title = obj
+            .get("title")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Untitled")
+            .to_string();
+        Some(OpenSessionRef {
+            uid,
+            title,
+            window_label: window_label.to_string(),
+        })
+    };
+
+    // Iterate ALL currently-open windows. For each, derive the state
+    // file path that window owns and walk its `sessions` (block) and
+    // `archivedSessions` (count for info, don't block).
+    for (label, _window) in app.webview_windows() {
+        let path = match state_file_path_for(app, &label) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
         let Ok(content) = std::fs::read_to_string(&path) else { continue };
         let Ok(v) = serde_json::from_str::<Value>(&content) else { continue };
-        let Some(arr) = v.as_array() else { continue };
-        for session in arr {
-            let Some(obj) = session.as_object() else { continue };
-            let matches = obj
-                .get("accountId")
-                .and_then(|v| v.as_str())
-                .map(|s| s == account_id)
-                .unwrap_or(false);
-            if matches {
-                if let Some(uid) = obj.get("uid").and_then(|v| v.as_str()) {
-                    out.push(uid.to_string());
+
+        let walk_array =
+            |arr: &Vec<Value>,
+             label: &str,
+             open: &mut Vec<OpenSessionRef>,
+             matches: bool| {
+                for session in arr {
+                    if let Some(sobj) = session.as_object() {
+                        if matches_session(sobj) && is_real_session(sobj) && matches {
+                            if let Some(s) = session_summary(sobj, label) {
+                                open.push(s);
+                            }
+                        }
+                    }
+                }
+            };
+
+        if let Some(obj) = v.as_object() {
+            if let Some(arr) = obj.get("sessions").and_then(|x| x.as_array()) {
+                walk_array(arr, &label, &mut open, true);
+            }
+            if let Some(arr) = obj.get("archivedSessions").and_then(|x| x.as_array()) {
+                for session in arr {
+                    if let Some(sobj) = session.as_object() {
+                        // Archived sessions ARE always "real" by
+                        // definition (the frontend wouldn't archive a
+                        // placeholder), but apply the predicate
+                        // defensively in case some future code path
+                        // archives empty stubs.
+                        if matches_session(sobj) && is_real_session(sobj) {
+                            archived_count += 1;
+                        }
+                    }
                 }
             }
+        } else if let Some(arr) = v.as_array() {
+            // Older bare-array shape — treat as `sessions`.
+            walk_array(arr, &label, &mut open, true);
         }
     }
-    out
+
+    (open, archived_count)
 }
 
 // Spawns `claude auth status --json` against this account's configDir,
@@ -3900,6 +4154,35 @@ fn glyph_set_account_color(
         color
     );
     Ok(())
+}
+
+// Asks the target window to close a specific session by uid. The actual
+// archive + state save happens in the frontend (handleCloseSession owns
+// the React state). This command is just the cross-window dispatcher so
+// the Settings → Accounts pane can close sessions in popout windows the
+// user doesn't have focused.
+//
+// If the target window is closed, the event is silently dropped (Tauri's
+// emit_to no-ops on missing labels). The caller (Settings UI) should
+// re-call glyph_remove_account after a short delay to re-check whether
+// the requested closes actually landed.
+#[tauri::command]
+fn glyph_request_close_session(
+    app: AppHandle,
+    window_label: String,
+    uid: String,
+) -> Result<(), String> {
+    log::info!(
+        "[glyph account] request_close_session window={} uid={}",
+        window_label,
+        uid
+    );
+    app.emit_to(
+        window_label.as_str(),
+        "glyph:close-session-request",
+        serde_json::json!({ "uid": uid }),
+    )
+    .map_err(|e| format!("emit_to {}: {}", window_label, e))
 }
 
 #[tauri::command]
@@ -5311,7 +5594,8 @@ pub fn run() {
             glyph_set_account_label,
             glyph_set_account_color,
             glyph_ack_multi_account_tos,
-            glyph_login_account
+            glyph_login_account,
+            glyph_request_close_session
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

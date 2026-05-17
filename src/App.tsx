@@ -15697,6 +15697,22 @@ function App() {
             setArchivedSessions((arch) => arch.filter((a) => a.uid !== uid))
           })
         )
+        // Phase 0.5 PR3 follow-up: Settings > Accounts > Remove sends
+        // this event (via glyph_request_close_session in lib.rs) when
+        // the user clicks the inline × on an in-use conversation or
+        // "Close all". This window's handleCloseSession owns the React
+        // state for its own tabs, so it's the right place to perform
+        // the close (archive + drop + re-pick active). Cross-window
+        // closes work via Tauri's emit_to targeting the popout's label.
+        unlistens.push(
+          await listen<{ uid: string }>('glyph:close-session-request', (event) => {
+            const uid = event.payload?.uid
+            if (!uid) return
+            console.info('[glyph account] close-session-request received', { uid })
+            const fn = handleCloseSessionRef.current
+            if (fn) fn(uid)
+          })
+        )
         unlistens.push(
           await listen<unknown>('glyph:archive-update', (event) => {
             try {
