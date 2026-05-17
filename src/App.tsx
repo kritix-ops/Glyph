@@ -5660,6 +5660,13 @@ interface TabStripProps {
   onCancelRename: () => void
   onDragOut: (uid: string, screenPos: { x: number; y: number }) => void
   onReorder: (sourceUid: string, targetUid: string) => void
+  // Phase 0.5 PR4: accountId -> color map for the per-tab indicator
+  // (3px top stripe + 6px dot before the title). Both visuals key off
+  // the SAME entry in this map so they can never disagree — the plan
+  // explicitly called out "stripe and dot must never read different
+  // colors" as a UX requirement. Empty map = no indicator (single-
+  // account or pre-load), tab renders as v0.3.
+  accountColorById: Record<string, string>
 }
 
 function TabStrip({
@@ -5675,6 +5682,7 @@ function TabStrip({
   onCancelRename,
   onDragOut,
   onReorder,
+  accountColorById,
 }: TabStripProps) {
   const { t: tr } = useTranslation('chrome')
   // Chrome-style tab tear-off:
@@ -5739,6 +5747,15 @@ function TabStrip({
         const isActive = s.uid === activeUid
         const isBypass = s.permissionMode === 'bypassPermissions'
         const isRenaming = renamingUid === s.uid
+        // PR4: per-account indicator color. Account color takes
+        // precedence over per-tab user accent (s.color) for the top
+        // stripe because account identity is more load-bearing than
+        // a vanity accent. If neither is set, no stripe (existing
+        // behavior). Same value drives the small dot before the title
+        // so the two cannot drift — the requirement from the
+        // 2026-05-17 council pass.
+        const accountColor = s.accountId ? accountColorById[s.accountId] : undefined
+        const stripeColor = accountColor ?? s.color ?? undefined
         return (
           <div
             key={s.uid}
@@ -5919,17 +5936,18 @@ function TabStrip({
               draggingTabUidRef.current = null
               draggingScreenPosRef.current = null
             }}
-            // Per-tab accent: a thin color stripe at the top of the tab.
-            // When unset, the bypass-mode red stripe still shows; when both
-            // are set the user's color wins (it's a deliberate choice).
-            // The active tab also gets a bottom underline keyed to
-            // var(--glyph-accent) so the user-customizable accent color
-            // (PR-1 of the Settings system) has a visible surface. The
-            // underline is 2px to read clearly without crowding the title
-            // and stays subtle on inactive tabs (no underline).
+            // Per-tab top stripe: account color (PR4) takes precedence;
+            // falls back to per-tab user accent (s.color). 3px for the
+            // account stripe vs 2px for the legacy accent — slightly
+            // thicker because account identity is the dominant signal.
+            // The active tab still gets a bottom underline keyed to
+            // var(--glyph-accent) for the user-customizable accent.
             style={{
-              ...(s.color
-                ? { borderTopColor: s.color, borderTopWidth: 2 }
+              ...(stripeColor
+                ? {
+                    borderTopColor: stripeColor,
+                    borderTopWidth: accountColor ? 3 : 2,
+                  }
                 : null),
               ...(isActive
                 ? {
@@ -5941,12 +5959,25 @@ function TabStrip({
               isActive
                 ? 'bg-white text-gray-900'
                 : 'text-gray-600 hover:bg-gray-50'
-            } ${!s.color && isBypass ? 'border-t-2 border-t-red-500' : ''} ${
-              s.color ? 'border-t-2 border-t-solid' : ''
+            } ${!stripeColor && isBypass ? 'border-t-2 border-t-red-500' : ''} ${
+              stripeColor ? 'border-t-solid' : ''
             } ${
               dropTargetUid === s.uid ? 'bg-blue-50 dark:bg-blue-900/40' : ''
             }`}
           >
+            {accountColor && (
+              <span
+                // PR4 per-tab account dot. Same color as the stripe (both
+                // read from `accountColor`) so the two can never disagree.
+                // Tooltip surfaces the account id since the chrome doesn't
+                // yet show account labels — PR4 chunk 3 (window-chrome
+                // switcher) will add label affordances.
+                title={`Account ${s.accountId ?? ''}`}
+                className="inline-block w-1.5 h-1.5 rounded-full shrink-0"
+                style={{ backgroundColor: accountColor }}
+                aria-hidden
+              />
+            )}
             {s.isStreaming && (
               <span className="inline-block w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse shrink-0" />
             )}
@@ -11041,6 +11072,48 @@ function App() {
   }, [])
 
   const [sessions, setSessions] = useState<Session[]>(() => [newSession(1)])
+  // Phase 0.5 PR4: accountId -> color map for the per-tab stripe + dot
+  // indicator. Loaded once on mount via glyph_list_accounts and refreshed
+  // when the Settings > Accounts pane emits glyph:accounts-changed (after
+  // add/remove/recolor). Indexed by id for O(1) lookup in the TabStrip
+  // render hot path. Empty until accounts.json is loaded; tabs render
+  // with no account indicator in that window.
+  const [accountColorById, setAccountColorById] = useState<Record<string, string>>({})
+  useEffect(() => {
+    let cancelled = false
+    const load = async () => {
+      try {
+        const f = await invoke<{
+          accounts: Array<{ id: string; color: string }>
+        }>('glyph_list_accounts')
+        if (cancelled) return
+        const map: Record<string, string> = {}
+        for (const a of f.accounts) map[a.id] = a.color
+        setAccountColorById(map)
+        console.info('[glyph account] tab indicator color map loaded', {
+          count: f.accounts.length,
+        })
+      } catch (e) {
+        console.warn('[glyph account] color map load failed', e)
+      }
+    }
+    void load()
+    // Refresh on the cross-pane event the Settings AccountsSection will
+    // emit after add/remove/recolor. For now we just listen for the same
+    // event glyph:accounts-changed; AccountsSection can be wired to emit
+    // it in a follow-up (today it just re-renders Settings locally).
+    let un: UnlistenFn | null = null
+    void listen<unknown>('glyph:accounts-changed', () => {
+      void load()
+    }).then((u) => {
+      if (cancelled) u()
+      else un = u
+    })
+    return () => {
+      cancelled = true
+      un?.()
+    }
+  }, [])
   // Composer history per workspace. Loaded once on mount from history.json
   // (handled by the effect below), then mutated locally on every submit and
   // saved back debounced. Read by Composer's Up/Down nav and by
@@ -16732,6 +16805,7 @@ function App() {
         onSelect={setActiveUid}
         onNew={handleNewSession}
         onClose={handleCloseSession}
+        accountColorById={accountColorById}
         onContextMenu={(uid, e) => {
           const target = sessions.find((s) => s.uid === uid)
           if (!target) return

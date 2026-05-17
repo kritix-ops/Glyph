@@ -28,7 +28,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
-import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { useTranslation } from 'react-i18next'
 
@@ -1627,6 +1627,11 @@ function AccountsSection() {
         count: f.accounts.length,
         defaultId: f.defaultAccountId,
       })
+      // PR4: tell every window's App.tsx to refresh its accountColorById
+      // map so the per-tab stripe + dot indicator picks up new accounts
+      // and color changes immediately. Fire-and-forget; listeners no-op
+      // if no accounts.json content changed.
+      void emit('glyph:accounts-changed', {})
     } catch (e) {
       console.error('[glyph account] list failed', e)
       setLoadError(String(e))
