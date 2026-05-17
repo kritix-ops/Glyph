@@ -2172,6 +2172,27 @@ function AccountsSection() {
                   </button>
                   <button
                     type="button"
+                    onClick={async () => {
+                      try {
+                        const path = await invoke<string>(
+                          'glyph_open_account_settings_file',
+                          { accountId: acct.id },
+                        )
+                        console.info('[glyph account] open_settings_file ok', {
+                          id: acct.id,
+                          path,
+                        })
+                      } catch (e) {
+                        console.error('[glyph account] open_settings_file failed', e)
+                      }
+                    }}
+                    className="text-xs px-2 py-1 rounded text-gray-700 hover:bg-gray-100 whitespace-nowrap"
+                    title={t('accounts.editSettingsTitle')}
+                  >
+                    {t('accounts.editSettings')}
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => void startRemove(acct)}
                     className="text-xs px-2 py-1 rounded text-red-600 hover:bg-red-50 whitespace-nowrap"
                     title={t('accounts.remove')}

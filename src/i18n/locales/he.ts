@@ -312,7 +312,9 @@ const he = {
     accounts: {
       title: 'חשבונות Claude',
       subtitle:
-        'כל חשבון רץ עם CLAUDE_CONFIG_DIR משלו — סשנים, היסטוריה והרשאות מבודדים. רק קובץ ההגדרות הגלובלי (~/.claude/settings.json) משותף בין כולם.',
+        'כל חשבון רץ מבודד — אישורים, סשנים, היסטוריה והגדרות (כולל hooks ו-MCP). כל חשבון משתמש בקובץ settings.json משלו תחת accounts/<id>/. ~/.claude/settings.json של המערכת לא נקרא יותר על ידי Glyph.',
+      editSettings: 'ערוך settings.json',
+      editSettingsTitle: 'פותח את קובץ ההגדרות של חשבון זה בעורך ברירת המחדל שלך',
       empty: 'עדיין לא הוספת חשבון. לחץ על "הוסף חשבון" כדי להתחיל.',
       addButton: 'הוסף חשבון',
       addTitle: 'הוסף חשבון Claude חדש',

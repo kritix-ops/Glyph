@@ -3247,6 +3247,15 @@ struct AccountsFile {
     // when consent was captured. None = not yet shown / not yet acked.
     #[serde(rename = "multiAccountToSAcknowledgedAt", default)]
     multi_account_tos_acknowledged_at: Option<u64>,
+    // Phase 0.6: per-account settings.json seeding flag. Set true after
+    // the first launch that ran the seed pass (copying
+    // ~/.claude/settings.json into each account's settings.json).
+    // Subsequent launches see the flag and skip the seed — they only
+    // seed new accounts at add-time. Lets the user delete a per-account
+    // settings.json deliberately without us silently re-creating it
+    // from the global file on next launch.
+    #[serde(rename = "perAccountSettingsSeededAt", default)]
+    per_account_settings_seeded_at: Option<u64>,
 }
 
 impl Default for AccountsFile {
@@ -3257,6 +3266,7 @@ impl Default for AccountsFile {
             default_account_id: None,
             per_window_account: HashMap::new(),
             multi_account_tos_acknowledged_at: None,
+            per_account_settings_seeded_at: None,
         }
     }
 }
@@ -3343,7 +3353,7 @@ fn ensure_v05_migrated(app: &AppHandle) -> Result<(), String> {
         // stamping function only inserts when `accountId` is missing,
         // so subsequent launches are a fast no-op once everything is
         // stamped.
-        let file = load_accounts(app)?;
+        let mut file = load_accounts(app)?;
         if let Some(default_id) = file.default_account_id.clone() {
             let app_local = app
                 .path()
@@ -3352,6 +3362,34 @@ fn ensure_v05_migrated(app: &AppHandle) -> Result<(), String> {
             if let Err(e) = stamp_account_id_on_legacy_state(&app_local, &default_id) {
                 log::warn!("[glyph account] startup stamping pass failed: {}", e);
             }
+        }
+        // Phase 0.6: one-time per-account settings.json seed. Copies
+        // ~/.claude/settings.json into each account's settings.json so
+        // every account inherits the user's existing hooks/MCP/etc.
+        // config as a starting point. Subsequent launches see the flag
+        // set and skip. Per-account settings then diverge — edits to
+        // ~/.claude/settings.json no longer reach Glyph spawns.
+        if file.per_account_settings_seeded_at.is_none() && !file.accounts.is_empty() {
+            log::info!(
+                "[glyph account] seed_settings start accounts={}",
+                file.accounts.len()
+            );
+            let to_seed: Vec<String> =
+                file.accounts.iter().map(|a| a.id.clone()).collect();
+            for acct_id in &to_seed {
+                if let Ok(dir) = account_dir_for(app, acct_id) {
+                    let _ = std::fs::create_dir_all(&dir);
+                    seed_account_settings_file(app, &dir.join("settings.json"), acct_id);
+                }
+            }
+            file.per_account_settings_seeded_at = Some(now_unix_ms());
+            if let Err(e) = save_accounts(app, &file) {
+                log::warn!(
+                    "[glyph account] seed_settings flag persist failed: {}",
+                    e
+                );
+            }
+            log::info!("[glyph account] seed_settings done");
         }
         log::info!("[glyph account] migration skipped: accounts.json already exists");
         return Ok(());
@@ -3395,6 +3433,7 @@ fn ensure_v05_migrated(app: &AppHandle) -> Result<(), String> {
             default_account_id: Some(new_id.clone()),
             per_window_account: HashMap::from([("main".to_string(), new_id.clone())]),
             multi_account_tos_acknowledged_at: None,
+            per_account_settings_seeded_at: None,
         };
         save_accounts(app, &file)?;
         stamp_account_id_on_legacy_state(&app_local, &new_id)?;
@@ -3508,9 +3547,20 @@ fn now_unix_ms() -> u64 {
 // is the v0.5 replacement for v0.3's `glyph_claude_command(app)`. Every
 // spawn site that operates on a specific account (start_session,
 // glyph_oneshot_prompt, glyph_auth_login, glyph_auth_logout, status
-// checks) calls THIS function. The default-account variant below is a
-// thin wrapper used by legacy call sites until they're migrated to
-// pass an explicit account_id in PR3.
+// checks) calls THIS function.
+//
+// Phase 0.6: also adds `--settings <accounts/<uuid>/settings.json>` and
+// `--setting-sources project,local` to every spawn. The settings flag
+// forces claude to load THIS account's per-account settings file (with
+// its hooks / apiKeyHelper / env / mcpServers). The setting-sources
+// flag explicitly OMITS `user`, so the global ~/.claude/settings.json
+// is never read for this spawn — closing the last cross-account leak
+// the v0.5 council flagged.
+//
+// project + local sources are kept so codebase-scoped settings
+// (.claude/settings.json + .claude/settings.local.json under the
+// active workspace) still apply. Those are project-level intent, not
+// per-user, so honoring them is the correct behavior.
 fn glyph_claude_command_for(
     app: &AppHandle,
     account_id: &str,
@@ -3519,12 +3569,21 @@ fn glyph_claude_command_for(
     std::fs::create_dir_all(&dir).map_err(|e| {
         format!("mkdir accounts/{}: {}", account_id, e)
     })?;
+    // Seed the per-account settings.json on first reference if the user
+    // has a ~/.claude/settings.json to copy. Idempotent: no-op if the
+    // file already exists. Logs at info level so the field can see
+    // "seeded vs already-present" without DEBUG.
+    let settings_path = dir.join("settings.json");
+    seed_account_settings_file(app, &settings_path, account_id);
     let mut cmd = Command::new("claude");
     cmd.env("CLAUDE_CONFIG_DIR", &dir);
+    cmd.arg("--settings").arg(&settings_path);
+    cmd.arg("--setting-sources").arg("project,local");
     log::info!(
-        "[glyph auth] using config dir={} account={}",
+        "[glyph auth] using config dir={} account={} settings={} sources=project,local",
         dir.display(),
-        account_id
+        account_id,
+        settings_path.display()
     );
     Ok(cmd)
 }
@@ -3532,11 +3591,65 @@ fn glyph_claude_command_for(
 // Build a `claude` Command WITHOUT pinning `CLAUDE_CONFIG_DIR`. Used by
 // preflight (`--version`, `auth status --json` shim-sanity check) where
 // the goal is to verify the binary is responsive, not to read any
-// account's credential. Letting the CLI fall back to its default makes
-// the preflight independent of whether accounts.json has been written
-// yet. Returns an unconfigured `Command` — caller adds the args.
+// account's credential.
+//
+// Phase 0.6 also adds `--setting-sources project,local` here so even
+// preflight doesn't trigger user-level hooks. An apiKeyHelper script
+// firing during `claude --version` would be a real surprise.
 fn glyph_claude_command_unauth() -> Command {
-    Command::new("claude")
+    let mut cmd = Command::new("claude");
+    cmd.arg("--setting-sources").arg("project,local");
+    cmd
+}
+
+// Copies ~/.claude/settings.json into accounts/<uuid>/settings.json if
+// the per-account file doesn't exist. Idempotent — subsequent calls
+// see the file present and no-op. Called lazily from
+// glyph_claude_command_for AND eagerly from the migration / add-account
+// paths so the file is present before the first spawn for the account.
+//
+// Failure to read the global file (missing or unreadable) is treated
+// as "user has no settings to inherit" — we just leave the per-account
+// file absent, and claude treats it as empty. NOT an error.
+fn seed_account_settings_file(
+    app: &AppHandle,
+    per_account_settings_path: &std::path::Path,
+    account_id: &str,
+) {
+    if per_account_settings_path.exists() {
+        return;
+    }
+    let home = match app.path().home_dir() {
+        Ok(h) => h,
+        Err(e) => {
+            log::warn!(
+                "[glyph account] seed_settings home_dir err account={} err={}",
+                account_id,
+                e
+            );
+            return;
+        }
+    };
+    let global = home.join(".claude").join("settings.json");
+    if !global.exists() {
+        log::info!(
+            "[glyph account] seed_settings skipped account={} reason=no_global",
+            account_id
+        );
+        return;
+    }
+    match std::fs::copy(&global, per_account_settings_path) {
+        Ok(bytes) => log::info!(
+            "[glyph account] seed_settings copied account={} bytes={}",
+            account_id,
+            bytes
+        ),
+        Err(e) => log::warn!(
+            "[glyph account] seed_settings copy_err account={} err={}",
+            account_id,
+            e
+        ),
+    }
 }
 
 // Idempotent helper used by `glyph_auth_login` to handle the fresh-install
@@ -4230,6 +4343,70 @@ fn glyph_request_close_session(
         serde_json::json!({ "uid": uid }),
     )
     .map_err(|e| format!("emit_to {}: {}", window_label, e))
+}
+
+// Phase 0.6: opens (or reveals) the per-account settings.json in the
+// user's default editor / file manager. Seeds the file first if it
+// doesn't exist so the user always lands on a real file rather than a
+// "no such file" toast. The frontend (Settings > Accounts > Edit
+// settings.json link) calls this.
+#[tauri::command]
+fn glyph_open_account_settings_file(
+    app: AppHandle,
+    account_id: String,
+) -> Result<String, String> {
+    let dir = account_dir_for(&app, &account_id)?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        format!("mkdir accounts/{}: {}", account_id, e)
+    })?;
+    let path = dir.join("settings.json");
+    if !path.exists() {
+        // Seed first so the user opens a real file. If ~/.claude/
+        // settings.json is missing too, write an empty `{}` placeholder
+        // so the OS launcher doesn't refuse to open a zero-byte file
+        // on some platforms.
+        seed_account_settings_file(&app, &path, &account_id);
+        if !path.exists() {
+            std::fs::write(&path, "{\n}\n")
+                .map_err(|e| format!("write placeholder settings.json: {}", e))?;
+            log::info!(
+                "[glyph account] open_settings_file wrote empty placeholder account={}",
+                account_id
+            );
+        }
+    }
+    let path_str = path.to_string_lossy().to_string();
+    log::info!(
+        "[glyph account] open_settings_file account={} path={}",
+        account_id,
+        path_str
+    );
+    // Hand off to the existing OS default-app launcher used by the
+    // file tree's "Open with default app" action. Same code path on
+    // Windows: `cmd /c start "" "<path>"` — detached so the spawned
+    // editor doesn't tie its lifetime to Glyph.
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/c", "start", "", &path_str])
+            .spawn()
+            .map_err(|e| format!("start failed: {}", e))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&path_str)
+            .spawn()
+            .map_err(|e| format!("open failed: {}", e))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path_str)
+            .spawn()
+            .map_err(|e| format!("xdg-open failed: {}", e))?;
+    }
+    Ok(path_str)
 }
 
 #[tauri::command]
@@ -5711,7 +5888,8 @@ pub fn run() {
             glyph_set_account_color,
             glyph_ack_multi_account_tos,
             glyph_login_account,
-            glyph_request_close_session
+            glyph_request_close_session,
+            glyph_open_account_settings_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

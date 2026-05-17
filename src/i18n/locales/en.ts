@@ -302,7 +302,9 @@ const en: HeResources = {
     accounts: {
       title: 'Claude accounts',
       subtitle:
-        'Each account runs with its own CLAUDE_CONFIG_DIR — sessions, history and permissions are isolated. Only the global settings file (~/.claude/settings.json) is shared across all accounts.',
+        'Each account runs fully isolated — credentials, sessions, history, and settings (including hooks and MCP). Each account uses its own settings.json under accounts/<id>/. The system’s ~/.claude/settings.json is no longer read by Glyph.',
+      editSettings: 'Edit settings.json',
+      editSettingsTitle: 'Open this account’s settings file in your default editor',
       empty: 'No accounts yet. Click "Add account" to start.',
       addButton: 'Add account',
       addTitle: 'Add a new Claude account',
