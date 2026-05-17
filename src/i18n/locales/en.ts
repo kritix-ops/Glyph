@@ -218,9 +218,9 @@ const en: HeResources = {
       accountTitle: 'Account: {{label}} — click to switch',
       accountTitleEmpty: 'Pick an account for this window',
       manageAccounts: 'Manage accounts…',
-      windowAccountLabel: 'New tabs',
+      windowAccountLabel: 'Default',
       windowAccountTitle:
-        'The account that new tabs in this window will open under. Currently: {{label}}. Click to change.',
+        'Default account for this window. New tabs open under it; this chat keeps its own (see "This chat"). Currently: {{label}}. Click to change.',
       sessionAccountLabel: 'This chat',
       sessionAccountTitle:
         'The account paying for this conversation. Currently: {{label}}. Click to switch, right-click to branch into a new tab.',

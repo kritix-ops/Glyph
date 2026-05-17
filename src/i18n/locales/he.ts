@@ -217,9 +217,9 @@ const he = {
       accountTitle: 'חשבון: {{label}} — לחץ להחלפה',
       accountTitleEmpty: 'בחר חשבון לחלון זה',
       manageAccounts: 'ניהול חשבונות…',
-      windowAccountLabel: 'טאבים חדשים',
+      windowAccountLabel: 'ברירת מחדל',
       windowAccountTitle:
-        'החשבון שטאבים חדשים בחלון הזה ייפתחו תחתיו. כרגע: {{label}}. לחץ להחלפה.',
+        'חשבון ברירת המחדל של החלון. טאבים חדשים נפתחים תחתיו; השיחה הנוכחית שומרת על שלה (ראה "השיחה הזו"). כרגע: {{label}}. לחץ להחלפה.',
       sessionAccountLabel: 'השיחה הזו',
       sessionAccountTitle:
         'החשבון שמשלם על התשובות בשיחה הזו. כרגע: {{label}}. לחץ להחלפה, לחיצה ימנית לפיצול לטאב חדש.',
