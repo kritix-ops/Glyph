@@ -237,6 +237,16 @@ const he = {
       clearAgent: 'נקה סוכן',
       usageTitle: 'שימוש בשיחה עד כה (טוקנים · עלות)',
     },
+    pill: {
+      account: 'חשבון',
+      unknown: 'לא ידוע',
+      title: 'השיחה הזו רצה תחת {{label}}. לחץ להחלפה או לחיצה ימנית כדי לפצל לטאב חדש.',
+      titleNone: 'אין חשבון משויך — לחץ כדי לבחור.',
+      switchHeader: 'החלף חשבון לשיחה הזו',
+      newTabHeader: 'פתח טאב חדש עם חשבון…',
+      switchTo: 'החלף ל-{{label}}',
+      newTabWith: 'פתח טאב חדש עם {{label}}',
+    },
   },
 
   settings: {

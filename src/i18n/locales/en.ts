@@ -226,6 +226,16 @@ const en: HeResources = {
       clearAgent: 'Clear agent',
       usageTitle: 'Session usage so far (tokens · cost)',
     },
+    pill: {
+      account: 'Account',
+      unknown: 'Unknown',
+      title: 'This conversation runs under {{label}}. Click to switch, right-click to branch into a new tab.',
+      titleNone: 'No account bound — click to pick one.',
+      switchHeader: 'Switch account for this conversation',
+      newTabHeader: 'Open new tab with account…',
+      switchTo: 'Switch to {{label}}',
+      newTabWith: 'Open new tab with {{label}}',
+    },
   },
 
   settings: {

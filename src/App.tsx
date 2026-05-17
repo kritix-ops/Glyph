@@ -8131,6 +8131,98 @@ function TransientPtyModal({
   )
 }
 
+// PR4 chunk 4: pill above the composer showing the session's CURRENT
+// account. Always clickable — selecting a different account switches
+// the session in-place (drops claudeSessionId so the next claude turn
+// starts fresh under the new credential; React-side chat history stays
+// visible). Right-click opens "open new tab with this account" so a
+// user can BRANCH instead of switching, preserving the original
+// session AND copying the composer draft to the new tab.
+//
+// Why no lock-at-SEND: Yoav's explicit ask — "like in VS Code, if I
+// re-authorize a different subscription I can continue this session".
+// The honest version: same React state, fresh claude side. Future PR
+// can make this smarter (e.g. inject prior history as context on the
+// next turn) if it becomes a pain point.
+interface SessionAccountPillProps {
+  session: Session
+  accounts: Array<{ id: string; label: string; color: string }>
+  onSwitchSessionAccount: (accountId: string) => void
+  onOpenNewTabWithAccount: (accountId: string) => void
+  onOpenContextMenu: (
+    e: React.MouseEvent,
+    items: ContextMenuItem[],
+    source: string,
+  ) => void
+}
+function SessionAccountPill({
+  session,
+  accounts,
+  onSwitchSessionAccount,
+  onOpenNewTabWithAccount,
+  onOpenContextMenu,
+}: SessionAccountPillProps) {
+  const { t: tr } = useTranslation('chat')
+  const current = session.accountId
+    ? accounts.find((a) => a.id === session.accountId) ?? null
+    : null
+  const buildSwitchMenu = (): ContextMenuItem[] => {
+    const items: ContextMenuItem[] = []
+    // Section 1: switch THIS session's account in place.
+    for (const a of accounts) {
+      const isActive = a.id === session.accountId
+      items.push({
+        id: `pill-switch-${a.id}`,
+        label: isActive
+          ? `✓ ${a.label}`
+          : tr('pill.switchTo', { label: a.label }),
+        action: isActive ? () => {} : () => onSwitchSessionAccount(a.id),
+        enabled: !isActive,
+      })
+    }
+    items.push({ kind: 'separator' })
+    // Section 2: BRANCH into a new tab on a chosen account (preserves
+    // the current session AND copies the composer draft).
+    for (const a of accounts) {
+      items.push({
+        id: `pill-newtab-${a.id}`,
+        label: tr('pill.newTabWith', { label: a.label }),
+        action: () => onOpenNewTabWithAccount(a.id),
+      })
+    }
+    return items
+  }
+  return (
+    <div className="px-4 pt-2 pb-1 flex items-center gap-2 text-xs">
+      <button
+        type="button"
+        onClick={(e) => onOpenContextMenu(e, buildSwitchMenu(), 'session-account-pill')}
+        onContextMenu={(e) => onOpenContextMenu(e, buildSwitchMenu(), 'session-account-pill-rc')}
+        className="inline-flex items-center gap-1.5 rounded-full border border-gray-300 hover:border-gray-500 px-2 py-0.5 text-gray-600 hover:text-gray-900 hover:bg-white"
+        title={
+          current
+            ? tr('pill.title', { label: current.label })
+            : tr('pill.titleNone')
+        }
+      >
+        <span className="text-[10px] uppercase tracking-wider opacity-60">
+          {tr('pill.account')}
+        </span>
+        <span
+          className="inline-block w-2 h-2 rounded-full shrink-0"
+          style={{
+            backgroundColor: current?.color ?? '#9ca3af',
+            boxShadow: '0 0 0 1px rgba(255,255,255,0.25)',
+          }}
+          aria-hidden
+        />
+        <span dir="auto">{current?.label ?? tr('pill.unknown')}</span>
+        <span className="text-[10px] opacity-50">▾</span>
+      </button>
+    </div>
+  )
+}
+
 interface ToolbarProps {
   session: Session
   onModelChange: (value: string | null) => void
@@ -17402,6 +17494,61 @@ function App() {
               )
             }}
           />
+          {active && (accountsFile?.accounts.length ?? 0) > 0 && (
+            <SessionAccountPill
+              session={active}
+              accounts={accountsFile?.accounts ?? []}
+              onSwitchSessionAccount={(accountId) => {
+                if (!active || active.accountId === accountId) return
+                console.info('[glyph account] switch session account', {
+                  uid: active.uid,
+                  from: active.accountId,
+                  to: accountId,
+                  hadClaudeSession: !!active.claudeSessionId,
+                })
+                // Drop claudeSessionId on switch: --resume is tied to
+                // the credential that created the session, so the next
+                // turn cannot resume under the new account. Starting
+                // fresh under the new account is the honest behavior;
+                // the chat history stays visible (React + disk state)
+                // but claude's context window resets.
+                const targetUid = active.uid
+                setSessions((prev) =>
+                  prev.map((s) =>
+                    s.uid === targetUid
+                      ? { ...s, accountId, claudeSessionId: null }
+                      : s,
+                  ),
+                )
+              }}
+              onOpenNewTabWithAccount={(accountId) => {
+                if (!active) return
+                console.info('[glyph account] new-tab-with-account', {
+                  fromUid: active.uid,
+                  accountId,
+                  hasDraft: (active.composerDraft ?? '').length > 0,
+                })
+                sessionCounter.current += 1
+                const fresh: Session = {
+                  ...newSession(sessionCounter.current),
+                  accountId,
+                  // Preserve the composer draft so the user doesn't
+                  // lose what they were typing when branching to a
+                  // new tab on a different account.
+                  composerDraft: active.composerDraft ?? '',
+                  // Inherit the original session's model / mode /
+                  // effort so the branch feels like a continuation,
+                  // not a brand-new tab with surprise defaults.
+                  selectedModel: active.selectedModel,
+                  permissionMode: active.permissionMode,
+                  effort: active.effort,
+                }
+                setSessions((prev) => [...prev, fresh])
+                setActiveUid(fresh.uid)
+              }}
+              onOpenContextMenu={openContextMenu}
+            />
+          )}
           <Composer
             onSend={handleSend}
             onInterruptSend={handleInterruptSend}
