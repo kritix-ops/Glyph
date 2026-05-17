@@ -1,9 +1,85 @@
 @import url('https://fonts.googleapis.com/css2?family=Heebo:wght@300..900&family=JetBrains+Mono:wght@400;600&display=swap');
 @import "tailwindcss";
 
+/* Bind Tailwind v4's `dark:` variant to our `.dark` class on <html> instead
+ * of the default `prefers-color-scheme` media query. Combined with the
+ * CSS-variable override below this gives us two complementary tools:
+ *   1) The variable override auto-flips every existing bg-white / bg-gray-X
+ *      / text-gray-X utility - covers ~95% of the UI for free.
+ *   2) The `dark:` variant lets us surgically fix the few spots where a
+ *      light *accent* background (e.g. bg-blue-50 used as a selection
+ *      highlight) collides with text that the variable override already
+ *      flipped to near-white. Accent palettes are NOT overridden globally
+ *      because they read fine on both light and dark surfaces; the
+ *      collisions only happen at accent-bg + gray-text pairs. */
+@custom-variant dark (&:where(.dark, .dark *));
+
 @theme {
   --font-sans: "Heebo", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+}
+
+/* ──────────────────────────────────────────────────────────────────
+ * Glyph user-customization layer (PR-1 of the Settings system - see
+ * _plans/2026-05-16-glyph-settings.md).
+ *
+ * Deliberately SEPARATE from Tailwind v4's `@theme` block above:
+ *   - `@theme` is compile-time; Tailwind owns it and rebinds at build.
+ *   - This layer is runtime; the React app patches each --glyph-* var
+ *     via document.documentElement.style.setProperty(...) whenever the
+ *     user changes a knob. Crossing the streams would force a full
+ *     rebuild on every change.
+ *
+ * The :root[data-glyph-settings] selector activates the moment App.tsx
+ * sets that attribute on <html> at mount, so the default values below
+ * are visible before the load completes - no flash of the wrong
+ * underline color while settings JSON is being parsed.
+ *
+ * PR-1 wires only --glyph-accent. PR-2 will add typography/density vars;
+ * PR-3 will add code-viewer vars. Keep new vars in this layer, not in
+ * @theme.
+ * ──────────────────────────────────────────────────────────────────*/
+:root[data-glyph-settings] {
+  --glyph-accent: #3b82f6;
+  /* PR-2: typography defaults. These get overridden at runtime by
+   * applyTypography(). Keeping defaults here so the FOUC-window
+   * (before the load effect resolves) renders the right text shape. */
+  --glyph-font-size-chat: 15px;
+  --glyph-font-size-mono: 13px;
+  --glyph-line-height: 1.6;
+  /* PR-2: layout defaults. --glyph-density-gap is consumed by the
+   * message-list container's `gap`, --glyph-composer-min by the
+   * composer wrapper's min-height. Both are runtime-overridable via
+   * applyLayout(). */
+  --glyph-density-gap: 12px;
+  --glyph-composer-min: 56px;
+}
+
+/* PR-2: opt-in utility class for chat message bubbles. Both the user
+ * and assistant bubble renderers tag themselves with this class so the
+ * user's typography choices (size, line-height) take effect without
+ * touching every other `text-[15px]` site in the codebase. Code blocks
+ * inside the bubble independently use `.glyph-chat-mono` for mono
+ * size; both compose cleanly because they target different elements. */
+.glyph-chat-bubble {
+  font-size: var(--glyph-font-size-chat, 15px);
+  line-height: var(--glyph-line-height, 1.6);
+}
+.glyph-chat-mono {
+  font-size: var(--glyph-font-size-mono, 13px);
+}
+/* PR-2: message-list container reads density from the runtime var.
+ * Existing markup uses `space-y-3` (Tailwind = 12px); the rule below
+ * tag-overrides that on the specific container by setting `gap` via
+ * the var when the container is flagged with `.glyph-chat-list`. */
+.glyph-chat-list {
+  gap: var(--glyph-density-gap, 12px);
+}
+/* PR-2: composer wrapper min-height. Used by the textarea wrapper so
+ * the input area always shows at least N pixels of vertical space at
+ * idle, even with no draft content. */
+.glyph-composer-min {
+  min-height: var(--glyph-composer-min, 56px);
 }
 
 html,
@@ -16,10 +92,105 @@ body,
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  /* Explicit body bg so the rendered page color at the chat's right margin
+   * exactly matches the OS window class brush (set via glyph_set_window_class_bg).
+   * Without this, Chromium falls back to its own default body color
+   * (~#1b1b1b in dark mode) which differs from our --color-white (#0e0e12)
+   * - visible as a sharp vertical edge during the sidebar's window resize. */
+  background-color: var(--color-white);
+}
+
+/* ──────────────────────────────────────────────────────────────────
+ * Dark mode (Phase 2.5 / option B)
+ *
+ * Strategy: redefine Tailwind v4's neutral-color CSS variables under
+ * the `.dark` class. Every existing `bg-white` / `text-gray-900` /
+ * `border-gray-200` class auto-flips - no JSX changes required.
+ *
+ * Accent palettes (blue/red/green/amber/emerald/purple/rose) are NOT
+ * overridden because they read fine on both light and dark backgrounds.
+ *
+ * Theme is toggled by setting `class="dark"` on `<html>` from React.
+ * The system pref is applied as the default via the auto branch in
+ * the theme switcher.
+ * ──────────────────────────────────────────────────────────────────*/
+
+.dark {
+  color-scheme: dark;
+
+  /* Background / surface - flipped from near-white to near-black */
+  --color-white: #0e0e12;
+  --color-gray-50: #16161b;
+  --color-gray-100: #1c1c22;
+  --color-gray-200: #27272e;
+  --color-gray-300: #36363f;
+  /* Mid-grays stay roughly mid (visible on both backgrounds) */
+  --color-gray-400: #6b6b78;
+  --color-gray-500: #9090a0;
+  /* Text - flipped from near-black to near-white */
+  --color-gray-600: #c5c5d2;
+  --color-gray-700: #d9d9e1;
+  --color-gray-800: #ececf1;
+  --color-gray-900: #f5f5f7;
 }
 
 @media (prefers-color-scheme: dark) {
   html {
     color-scheme: dark;
   }
+}
+
+/* ──────────────────────────────────────────────────────────────────
+ * Scrollbar styling.
+ *
+ * WebView2 (Chromium-based) defaults to light-gray scrollbars even with
+ * `color-scheme: dark` set, and crucially during a fast window resize
+ * (the per-frame SetWindowPos animation that runs when the sidebar
+ * toggles) it briefly re-paints the scrollbar with stale/default
+ * styling - visible as a ~14-17px white-ish vertical strip at the
+ * window's right edge for one frame.
+ *
+ * Fixes layered together:
+ *   1. Explicit `scrollbar-color` (standard property) so the thumb is
+ *      always dark and the track is always transparent - no white
+ *      track regardless of paint timing.
+ *   2. `scrollbar-gutter: stable` on overflow-y-auto containers so
+ *      the scrollbar's reserved space doesn't toggle when content
+ *      reflows mid-animation (preventing a "scrollbar pops in/out"
+ *      flicker on the right edge).
+ *   3. Explicit ::-webkit-scrollbar styles for WebView2 specifically
+ *      (the standard scrollbar-color is supported but the browser
+ *      sometimes ignores it during transitions).
+ * ──────────────────────────────────────────────────────────────────*/
+
+* {
+  scrollbar-color: var(--color-gray-400, #cbd5e1) transparent;
+  scrollbar-width: thin;
+}
+
+.dark * {
+  scrollbar-color: var(--color-gray-300) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+  background: transparent;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--color-gray-400, #cbd5e1);
+  border-radius: 5px;
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: var(--color-gray-300);
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
 }

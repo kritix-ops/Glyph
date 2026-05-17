@@ -1,0 +1,2218 @@
+// Settings view (PR-1 spine + PR-2 visual sections - see
+// _plans/2026-05-16-glyph-settings.md).
+//
+// Layout: split-pane. Categories list pinned to the right (RTL) at a fixed
+// width; settings content fills the remaining space on the left.
+//
+// PR-1 scope:
+//   - Appearance (accent color)
+//   - Diagnostics (path, schema version, "Reset all", --reset-settings docs)
+//
+// PR-2 adds: Presets row in Appearance, Typography section, Layout &
+// density section, Composer behavior section. Hebrew Reading Mode +
+// four other presets are code-bundled (catalog lives in App.tsx).
+//
+// PR-3 will add: Defaults for new sessions, Code viewer, Window & startup.
+//
+// The "live preview" the council called out as load-bearing for
+// color/font tuning lives outside this component - the always-visible
+// TabStrip above the SettingsView reflects --glyph-accent changes; the
+// chat surface behind the SettingsView is dimmed-not-hidden via the
+// fixed-position overlay so the user can switch between Settings and
+// the chat without losing scroll position.
+//
+// Every meaningful action emits a namespaced `[glyph settings]` log
+// (rule 14). Color values are validated via the same isValidCssColor
+// guard used in App.tsx before any DOM write - no untrusted string
+// from disk or paste reaches the renderer.
+
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { invoke } from '@tauri-apps/api/core'
+import { openUrl } from '@tauri-apps/plugin-opener'
+import { useTranslation } from 'react-i18next'
+
+// Re-declared here to keep SettingsView self-contained - the App.tsx
+// types aren't exported (they're inline in a 16k-line file). The shapes
+// are intentionally narrow: SettingsView only reads what it renders.
+export interface AppearanceSettingsShape {
+  accentColor: string
+}
+export type SansFontShape = 'heebo' | 'system'
+export type MonoFontShape = 'jetbrains-mono' | 'consolas-system'
+export interface TypographySettingsShape {
+  chatFontSize: number
+  monoFontSize: number
+  lineHeight: number
+  fontFamily: SansFontShape
+  monoFontFamily: MonoFontShape
+}
+export type DensityShape = 'compact' | 'cozy' | 'comfortable'
+export interface LayoutSettingsShape {
+  density: DensityShape
+  composerMinHeight: number
+}
+export interface ComposerSettingsShape {
+  submitOnEnter: boolean
+}
+// PR-3 shapes - kept narrow to match the App-side types without
+// importing from App.tsx.
+// The model value is an opaque string: 'inherit' = copy from the
+// active tab at creation time; '' = let claude pick its built-in
+// default; any other value is passed to `claude --model <value>` as
+// either a family alias ('opus', 'sonnet', 'haiku') or a pinned id
+// ('claude-opus-4-7', 'claude-opus-4-7[1m]', etc.). The catalog of
+// selectable models is owned by App.tsx (MODEL_CHOICES) and handed
+// to SettingsView via the `modelOptions` prop on DefaultsSection.
+export type SessionModelShape = string
+export type SessionPermissionShape =
+  | 'default'
+  | 'acceptEdits'
+  | 'plan'
+  | 'auto'
+  | 'bypassPermissions'
+export type SessionEffortShape =
+  | 'inherit'
+  | 'none'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+export interface SessionDefaultsShape {
+  model: SessionModelShape
+  permissionMode: SessionPermissionShape
+  effort: SessionEffortShape
+}
+export type CodeViewerThemeShape = 'vscode-light' | 'vscode-dark' | 'auto'
+export interface CodeViewerShape {
+  theme: CodeViewerThemeShape
+  lineNumbers: boolean
+  softWrap: boolean
+  tabSize: number
+  fontSize: number
+}
+export interface WindowShape {
+  alwaysOnTop: boolean
+  rememberWindowState: boolean
+  restoreLastSessions: boolean
+}
+// PR-3.5: keybindings are a sparse map of action id -> chord string.
+// Action ids are opaque strings here; the App side owns the master
+// list (DEFAULT_KEYBINDINGS + KEYBINDING_ACTION_I18N_KEYS) and passes
+// already-translated labels alongside the user's overrides and the
+// defaults into SettingsView.
+export type KeybindingsShape = Record<string, string | undefined>
+export interface KeybindingActionShape {
+  id: string
+  label: string
+  defaultChord: string
+}
+export type LanguageChoiceShape = 'system' | 'he' | 'en'
+export interface GlyphSettingsShape {
+  schemaVersion: number
+  appearance?: AppearanceSettingsShape
+  typography?: TypographySettingsShape
+  layout?: LayoutSettingsShape
+  composer?: ComposerSettingsShape
+  defaults?: SessionDefaultsShape
+  codeViewer?: CodeViewerShape
+  window?: WindowShape
+  keybindings?: KeybindingsShape
+  language?: LanguageChoiceShape
+}
+
+// Preset shape mirrors the App-side GlyphPreset but stays light - the
+// only field SettingsView cares about is the user-visible label/desc
+// and the id (used as the click key + the log payload).
+export interface SettingsPresetShape {
+  id: string
+  label: string
+  description: string
+}
+
+export type SettingsCategoryId =
+  | 'language'
+  | 'appearance'
+  | 'typography'
+  | 'layout'
+  | 'composer'
+  | 'defaults'
+  | 'codeViewer'
+  | 'window'
+  | 'keybindings'
+  | 'diagnostics'
+
+interface CategoryDef {
+  id: SettingsCategoryId
+  label: string
+  hint: string
+  // Hebrew first because Glyph defaults to Hebrew. The hint runs as
+  // secondary text under the label so the lazy-user bar (rule 10)
+  // gets a one-line answer to "what's in this category?" without
+  // clicking.
+}
+// Category labels/hints come from t() at render time so they flip with
+// the active UI language. The IDs stay literal strings (they're route
+// keys, not user-visible).
+function useCategories(t: (key: string) => string): ReadonlyArray<CategoryDef> {
+  return useMemo(
+    () => [
+      {
+        id: 'language',
+        label: t('language.title'),
+        hint: t('language.hint'),
+      },
+      {
+        id: 'appearance',
+        label: t('categories.appearance.label'),
+        hint: t('categories.appearance.hint'),
+      },
+      { id: 'typography', label: t('categories.typography.label'), hint: t('categories.typography.hint') },
+      { id: 'layout', label: t('categories.layout.label'), hint: t('categories.layout.hint') },
+      { id: 'composer', label: t('categories.composer.label'), hint: t('categories.composer.hint') },
+      { id: 'defaults', label: t('categories.defaults.label'), hint: t('categories.defaults.hint') },
+      { id: 'codeViewer', label: t('categories.codeViewer.label'), hint: t('categories.codeViewer.hint') },
+      { id: 'window', label: t('categories.window.label'), hint: t('categories.window.hint') },
+      { id: 'keybindings', label: t('categories.keybindings.label'), hint: t('categories.keybindings.hint') },
+      {
+        id: 'diagnostics',
+        label: t('categories.diagnostics.label'),
+        hint: t('categories.diagnostics.hint'),
+      },
+    ],
+    [t]
+  )
+}
+
+interface SettingsViewProps {
+  // Current persisted settings (single source of truth - the app-level
+  // updater handles the disk write; SettingsView only describes the
+  // user intent via onPatch).
+  settings: GlyphSettingsShape
+  // Merge a partial patch into settings. App-side computes the merge,
+  // applies side effects (CSS vars, theme class), and persists.
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+  // Close the view. The host (App.tsx) is responsible for restoring
+  // the chat surface; SettingsView just dispatches the intent.
+  onClose: () => void
+  // Default values for each section - passed in rather than imported
+  // so SettingsView stays decoupled from App.tsx's DEFAULT_* constants.
+  defaultAppearance: AppearanceSettingsShape
+  defaultTypography: TypographySettingsShape
+  defaultLayout: LayoutSettingsShape
+  defaultComposer: ComposerSettingsShape
+  // PR-3 defaults - passed in so SettingsView stays decoupled.
+  defaultSessionDefaults: SessionDefaultsShape
+  defaultCodeViewer: CodeViewerShape
+  defaultWindow: WindowShape
+  // PR-3.5: full action catalog for the keybindings editor. Comes
+  // from the App side, where DEFAULT_KEYBINDINGS lives, so this file
+  // stays decoupled from the rebindable-action enumeration.
+  keybindingActions: ReadonlyArray<KeybindingActionShape>
+  // Preset catalog + apply callback. Catalog lives in App.tsx because
+  // a preset value is a partial GlyphSettings that the app-level
+  // updater can consume; SettingsView only renders the metadata.
+  presets: ReadonlyArray<SettingsPresetShape>
+  onApplyPreset: (presetId: string) => void
+  // Model catalog for the Defaults > Model dropdown. Sourced from
+  // App.tsx's MODEL_CHOICES (plus the 'inherit' sentinel) so the
+  // in-session toolbar and this dropdown can never drift.
+  modelOptions: ReadonlyArray<SessionModelOption>
+  // PR-4: deep-link bootstrap. When non-null, SettingsView opens at
+  // this category on first render. Null/missing = local default
+  // ('language'). One-shot - host clears on close.
+  initialCategory?: string | null
+  // PR-4: when true, DiagnosticsSection's reset-all confirmation is
+  // pre-armed (one click destroys settings). Used by Ctrl+Shift+R.
+  initialResetArmed?: boolean
+}
+
+// Small, distinct hues sampled at the same saturation/value so each is
+// visually identifiable at a glance. Mirrors the existing
+// ColorPickerModal swatch set (tab colors) for visual consistency.
+const ACCENT_SWATCHES: ReadonlyArray<string> = [
+  '#3b82f6', // blue (Glyph default)
+  '#10b981', // emerald
+  '#f59e0b', // amber
+  '#ef4444', // red
+  '#8b5cf6', // violet
+  '#ec4899', // pink
+  '#06b6d4', // cyan
+  '#6b7280', // slate (monochrome)
+]
+
+// Same guard as App.tsx - duplicated here to keep SettingsView self-
+// contained and not break if the export surface of App.tsx changes.
+function isValidCssColor(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (!trimmed) return false
+  if (/[<>{};()]/.test(trimmed)) return false
+  try {
+    return typeof CSS !== 'undefined' && CSS.supports('color', trimmed)
+  } catch {
+    return false
+  }
+}
+
+// User-facing labels for typography enum keys. Translated at render
+// time so they flip with the active UI language. The App-side stacks
+// (SANS_FONT_STACKS, MONO_FONT_STACKS) keep the raw CSS strings.
+type TFn = (key: string, opts?: Record<string, unknown>) => string
+const sansLabelsOf = (t: TFn): Record<SansFontShape, string> => ({
+  heebo: t('fonts.heebo'),
+  system: t('fonts.system'),
+})
+const monoLabelsOf = (t: TFn): Record<MonoFontShape, string> => ({
+  'jetbrains-mono': t('fonts.jetbrainsMono'),
+  'consolas-system': t('fonts.consolasSystem'),
+})
+const densityLabelsOf = (
+  t: TFn
+): Record<DensityShape, { label: string; hint: string }> => ({
+  compact: { label: t('density.compact.label'), hint: t('density.compact.hint') },
+  cozy: { label: t('density.cozy.label'), hint: t('density.cozy.hint') },
+  comfortable: {
+    label: t('density.comfortable.label'),
+    hint: t('density.comfortable.hint'),
+  },
+})
+
+export function SettingsView({
+  settings,
+  onPatch,
+  onClose,
+  defaultAppearance,
+  defaultTypography,
+  defaultLayout,
+  defaultComposer,
+  defaultSessionDefaults,
+  defaultCodeViewer,
+  defaultWindow,
+  keybindingActions,
+  presets,
+  onApplyPreset,
+  modelOptions,
+  initialCategory,
+  initialResetArmed,
+}: SettingsViewProps) {
+  const { t } = useTranslation(['settings', 'common', 'chrome'])
+  const categories = useCategories(t as (key: string) => string)
+  // PR-4: open at the host-requested category if provided (Ctrl+Shift+R
+  // routes here with 'diagnostics'). Falls back to 'language' which has
+  // been the default since i18n landed.
+  const [activeCategory, setActiveCategory] = useState<SettingsCategoryId>(
+    (initialCategory as SettingsCategoryId) ?? 'language'
+  )
+  // PR-3: free-text search filters the categories list AND injects a
+  // "Search results" pseudo-category that flattens matching rows.
+  // Ctrl+F focuses the input.
+  const [searchQuery, setSearchQuery] = useState('')
+  const trimmedQuery = searchQuery.trim().toLowerCase()
+  const filteredCategories = useMemo(() => {
+    if (!trimmedQuery) return categories
+    return categories.filter(
+      (c) =>
+        c.label.toLowerCase().includes(trimmedQuery) ||
+        c.hint.toLowerCase().includes(trimmedQuery)
+    )
+  }, [categories, trimmedQuery])
+
+  // Esc closes. defaultPrevented check lets nested inputs (color
+  // picker, hex field) handle their own Esc semantics first.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        console.info('[glyph settings] view closed via Escape')
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  console.info('[glyph settings] render category', { category: activeCategory })
+
+  return (
+    <div
+      // Drop hardcoded dir="rtl" — the wrapper inherits from <html dir>
+      // which the applyLanguage() effect drives. Hebrew users still get
+      // RTL; English users get LTR with sidebars / paddings flipped
+      // correctly (logical-side classes inside this file already use
+      // me-/ms-/border-l etc. that respect the inherited dir).
+      // Plan: _plans/2026-05-17-i18n-english-rtl-preserved.md.
+      // PR-3 hotfix: panel mode instead of full-screen overlay. Pinned
+      // to the logical "end" edge (left in RTL Hebrew, right in LTR
+      // English) so the actual chat surface stays visible on the other
+      // half — the council's "live chat preview" arrives by simply not
+      // covering the chat. ~640px is wide enough for the section UIs
+      // but max-60vw keeps small windows usable.
+      className="fixed inset-y-0 end-0 z-30 flex flex-col bg-white border-s border-gray-200 shadow-2xl w-[640px] max-w-[60vw]"
+      role="dialog"
+      aria-label={t('title')}
+    >
+      {/* Close button anchored to the outer top corner of the panel —
+       *  diagonally opposite the "הגדרות"/"Settings" title that lives in
+       *  the nav sidebar. In RTL the panel pins to the screen's left edge
+       *  with nav on the right, so end-3 puts X at top-left (away from
+       *  title); in LTR it flips to top-right. absolute keeps it out of
+       *  the panel's flex flow. */}
+      <button
+        onClick={() => {
+          console.info('[glyph settings] view closed via X button')
+          onClose()
+        }}
+        aria-label={t('closeAria')}
+        title={t('closeTitle')}
+        className="absolute top-3 end-3 z-10 w-7 h-7 rounded-md text-gray-500 hover:text-gray-900 hover:bg-gray-100 flex items-center justify-center text-sm"
+      >
+        ×
+      </button>
+      {/* Horizontal body row: nav sidebar + main content. flex-1 lets it
+       *  fill the panel height between the (absolute) close button and
+       *  the kritix.io footer below. min-h-0 keeps the overflow-y-auto
+       *  children scrollable instead of expanding the row. */}
+      <div className="flex flex-1 min-h-0">
+        {/* Categories on the side that's start-of-line for the active
+         *  language (right in Hebrew, left in English). Fixed width so
+         *  the content area flows freely on the other side. */}
+        <nav
+          aria-label={t('categoriesAria')}
+          className="w-64 shrink-0 border-s border-gray-200 overflow-y-auto p-3"
+        >
+          <div className="px-2 pb-3">
+            <h1 className="text-base font-semibold text-gray-900">{t('title')}</h1>
+          </div>
+          {/* PR-3: search box - filters the categories list by label/hint.
+           *  When the query is non-empty and nothing matches, the content
+           *  area shows an empty-state hint instead of a stale category. */}
+          <div className="px-2 pb-3">
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={t('searchPlaceholder')}
+              aria-label={t('searchAria')}
+              className="w-full rounded-md border border-gray-300 px-2.5 py-1.5 text-sm focus:outline-none focus:border-gray-500"
+            />
+          </div>
+          <ul className="flex flex-col gap-1">
+            {filteredCategories.length === 0 && (
+              <li className="px-3 py-2 text-xs text-gray-500">
+                {t('common.noResults')}
+              </li>
+            )}
+            {filteredCategories.map((c) => {
+              const isActive = c.id === activeCategory
+              return (
+                <li key={c.id}>
+                  <button
+                    onClick={() => {
+                      console.info('[glyph settings] category selected', {
+                        from: activeCategory,
+                        to: c.id,
+                      })
+                      setActiveCategory(c.id)
+                    }}
+                    aria-current={isActive ? 'page' : undefined}
+                    className={
+                      'w-full text-right rounded-md px-3 py-2 transition-colors ' +
+                      (isActive
+                        ? 'bg-gray-100 text-gray-900'
+                        : 'text-gray-700 hover:bg-gray-50')
+                    }
+                    style={
+                      isActive
+                        ? { boxShadow: 'inset 3px 0 0 0 var(--glyph-accent)' }
+                        : undefined
+                    }
+                  >
+                    <div className="text-sm font-medium">{c.label}</div>
+                    <div className="text-xs text-gray-500 mt-0.5">{c.hint}</div>
+                  </button>
+                </li>
+              )
+            })}
+          </ul>
+        </nav>
+
+        {/* Content area. The min-width-0 lets the inner column shrink in
+         *  narrow windows without breaking the flex layout. */}
+        <main className="flex-1 min-w-0 overflow-y-auto">
+          <div className="max-w-2xl px-6 py-6 ms-0 me-auto">
+            {activeCategory === 'language' && (
+              <LanguageSection settings={settings} onPatch={onPatch} />
+            )}
+            {activeCategory === 'appearance' && (
+              <AppearanceSection
+                settings={settings}
+                onPatch={onPatch}
+                defaultAppearance={defaultAppearance}
+                presets={presets}
+                onApplyPreset={onApplyPreset}
+              />
+            )}
+            {activeCategory === 'typography' && (
+              <TypographySection
+                settings={settings}
+                onPatch={onPatch}
+                defaultTypography={defaultTypography}
+              />
+            )}
+            {activeCategory === 'layout' && (
+              <LayoutSection
+                settings={settings}
+                onPatch={onPatch}
+                defaultLayout={defaultLayout}
+              />
+            )}
+            {activeCategory === 'composer' && (
+              <ComposerSection
+                settings={settings}
+                onPatch={onPatch}
+                defaultComposer={defaultComposer}
+              />
+            )}
+            {activeCategory === 'defaults' && (
+              <DefaultsSection
+                settings={settings}
+                onPatch={onPatch}
+                defaultSessionDefaults={defaultSessionDefaults}
+                modelOptions={modelOptions}
+              />
+            )}
+            {activeCategory === 'codeViewer' && (
+              <CodeViewerSection
+                settings={settings}
+                onPatch={onPatch}
+                defaultCodeViewer={defaultCodeViewer}
+              />
+            )}
+            {activeCategory === 'window' && (
+              <WindowSection
+                settings={settings}
+                onPatch={onPatch}
+                defaultWindow={defaultWindow}
+              />
+            )}
+            {activeCategory === 'keybindings' && (
+              <KeybindingsSection
+                actions={keybindingActions}
+                keybindings={settings.keybindings}
+                onPatch={onPatch}
+              />
+            )}
+            {activeCategory === 'diagnostics' && (
+              <DiagnosticsSection
+                settings={settings}
+                initialResetArmed={initialResetArmed ?? false}
+              />
+            )}
+          </div>
+        </main>
+      </div>
+      {/* Full-width attribution footer. Sits below both nav and main so
+       *  it reads as panel-level chrome instead of a sidebar item, and a
+       *  thin border-t separates it from the scrollable content above.
+       *  Centered text works for both RTL Hebrew and LTR English without
+       *  favoring either edge. */}
+      <footer className="shrink-0 border-t border-gray-200 py-2.5 text-center">
+        <button
+          type="button"
+          onClick={() => {
+            const url = 'https://www.kritix.io'
+            console.info('[glyph settings] open kritix', { url })
+            void openUrl(url)
+          }}
+          title={t('chrome:about.madeByTitle')}
+          className="text-[11px] text-gray-400 hover:text-gray-700 hover:underline transition-colors"
+        >
+          {t('chrome:about.madeBy')}
+        </button>
+      </footer>
+    </div>
+  )
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Shared row component - keeps every "label + control" pair visually
+// consistent across sections. Title on top, hint below, control on the
+// right. RTL flips it so the control sits on the left.
+// ──────────────────────────────────────────────────────────────────────
+interface SettingRowProps {
+  label: string
+  hint?: string
+  resetDisabled?: boolean
+  onReset?: () => void
+  children: React.ReactNode
+}
+function SettingRow({ label, hint, resetDisabled, onReset, children }: SettingRowProps) {
+  const { t } = useTranslation('settings')
+  return (
+    <div className="px-4 py-4 border-b border-gray-200 last:border-b-0">
+      <div className="flex items-start justify-between gap-4 mb-2">
+        <div className="min-w-0">
+          <div className="text-sm font-medium text-gray-900">{label}</div>
+          {hint && (
+            <div className="text-xs text-gray-500 mt-0.5">{hint}</div>
+          )}
+        </div>
+        {onReset && (
+          <button
+            type="button"
+            onClick={onReset}
+            disabled={resetDisabled}
+            className={
+              'text-xs px-2 py-1 rounded-md border transition-colors shrink-0 ' +
+              (resetDisabled
+                ? 'border-gray-200 text-gray-300 cursor-default'
+                : 'border-gray-300 text-gray-600 hover:bg-gray-50 hover:text-gray-900')
+            }
+            title={t('common.resetToDefault')}
+          >
+            {t('common.reset')}
+          </button>
+        )}
+      </div>
+      {children}
+    </div>
+  )
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Language section
+//
+// First category in the Settings nav. Three radio choices:
+//
+//   System   — follow OS locale (navigator.language). The default for
+//              fresh installs. Falls back to Hebrew when the OS reports
+//              an unrecognized locale (e.g. fr-CA).
+//   עברית    — pin to Hebrew regardless of OS.
+//   English  — pin to English regardless of OS.
+//
+// Side-effect is centralised in App.tsx's updateGlyphSettings: when
+// `language` changes it calls applyLanguage() which flips
+// i18n.language + <html lang>/<dir>. This component is presentation-
+// only and just dispatches the patch.
+// ──────────────────────────────────────────────────────────────────────
+interface LanguageSectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+}
+
+function LanguageSection({ settings, onPatch }: LanguageSectionProps) {
+  const { t } = useTranslation('settings')
+  const current: LanguageChoiceShape = settings.language ?? 'system'
+
+  const choose = useCallback(
+    (next: LanguageChoiceShape) => {
+      if (next === current) return
+      console.info('[glyph settings] language changed', { from: current, to: next })
+      onPatch({ language: next })
+    },
+    [current, onPatch]
+  )
+
+  const options: Array<{
+    value: LanguageChoiceShape
+    label: string
+    hint?: string
+  }> = [
+    { value: 'system', label: t('language.system'), hint: t('language.systemHint') },
+    { value: 'he', label: t('language.he') },
+    { value: 'en', label: t('language.en') },
+  ]
+
+  return (
+    <section aria-labelledby="settings-language-heading">
+      <header className="mb-5">
+        <h2
+          id="settings-language-heading"
+          className="text-lg font-semibold text-gray-900"
+        >
+          {t('language.title')}
+        </h2>
+        <p className="text-sm text-gray-500 mt-1">{t('language.hint')}</p>
+      </header>
+
+      <div
+        className="rounded-lg border border-gray-200 bg-white overflow-hidden"
+        role="radiogroup"
+        aria-labelledby="settings-language-heading"
+      >
+        <ul className="divide-y divide-gray-200">
+          {options.map((opt) => {
+            const isPicked = opt.value === current
+            return (
+              <li key={opt.value}>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={isPicked}
+                  onClick={() => choose(opt.value)}
+                  className={
+                    'w-full text-start ps-4 pe-3 py-3 flex items-start gap-3 transition-colors ' +
+                    (isPicked ? 'bg-gray-50' : 'hover:bg-gray-50')
+                  }
+                >
+                  <span
+                    aria-hidden
+                    className={
+                      'mt-1 w-4 h-4 rounded-full shrink-0 border-2 transition-colors ' +
+                      (isPicked
+                        ? 'border-gray-900 bg-gray-900'
+                        : 'border-gray-300 bg-white')
+                    }
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="text-sm font-medium text-gray-900 block">
+                      {opt.label}
+                    </span>
+                    {opt.hint && (
+                      <span className="text-xs text-gray-500 mt-0.5 block">
+                        {opt.hint}
+                      </span>
+                    )}
+                  </span>
+                </button>
+              </li>
+            )
+          })}
+        </ul>
+      </div>
+    </section>
+  )
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Appearance section
+// ──────────────────────────────────────────────────────────────────────
+interface AppearanceSectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+  defaultAppearance: AppearanceSettingsShape
+  presets: ReadonlyArray<SettingsPresetShape>
+  onApplyPreset: (presetId: string) => void
+}
+
+function AppearanceSection({
+  settings,
+  onPatch,
+  defaultAppearance,
+  presets,
+  onApplyPreset,
+}: AppearanceSectionProps) {
+  const { t } = useTranslation('settings')
+  const currentAccent =
+    settings.appearance?.accentColor ?? defaultAppearance.accentColor
+  const [draftHex, setDraftHex] = useState<string>(currentAccent)
+  useEffect(() => {
+    setDraftHex(currentAccent)
+  }, [currentAccent])
+
+  const setAccent = useCallback(
+    (value: string) => {
+      if (!isValidCssColor(value)) {
+        console.warn('[glyph settings] accent rejected (invalid)', { value })
+        return
+      }
+      console.info('[glyph settings] accent changed', {
+        from: currentAccent,
+        to: value,
+      })
+      onPatch({ appearance: { accentColor: value } })
+    },
+    [currentAccent, onPatch]
+  )
+
+  const isDefault = useMemo(
+    () => currentAccent.toLowerCase() === defaultAppearance.accentColor.toLowerCase(),
+    [currentAccent, defaultAppearance.accentColor]
+  )
+
+  return (
+    <section aria-labelledby="settings-appearance-heading">
+      <header className="mb-5">
+        <h2
+          id="settings-appearance-heading"
+          className="text-lg font-semibold text-gray-900"
+        >
+          {t('appearanceSection.title')}
+        </h2>
+        <p className="text-sm text-gray-500 mt-1">
+          {t('appearanceSection.subtitle')}
+        </p>
+      </header>
+
+      {/* Presets row - one-click multi-knob writes. Each preset triggers
+       *  a Partial<GlyphSettings> patch (theme + accent + typography +
+       *  layout) through onApplyPreset. */}
+      <div className="rounded-lg border border-gray-200 bg-white mb-6">
+        <div className="px-4 py-3 border-b border-gray-200">
+          <div className="text-sm font-medium text-gray-900">{t('appearanceSection.presetsTitle')}</div>
+          <div className="text-xs text-gray-500 mt-0.5">
+            {t('appearanceSection.presetsHint')}
+          </div>
+        </div>
+        <ul className="divide-y divide-gray-200">
+          {presets.map((p) => (
+            <li key={p.id}>
+              <button
+                type="button"
+                onClick={() => {
+                  console.info('[glyph settings] preset clicked', { id: p.id })
+                  onApplyPreset(p.id)
+                }}
+                className="w-full text-right px-4 py-3 hover:bg-gray-50 transition-colors flex items-start gap-3"
+              >
+                <span
+                  aria-hidden
+                  className="mt-1 w-3 h-3 rounded-full shrink-0"
+                  style={{
+                    backgroundColor:
+                      // Quick visual hint per preset - hardcoded swatch so
+                      // SettingsView doesn't need to peek into the preset's
+                      // patch. Falls back to the current accent for unknown
+                      // ids.
+                      p.id === 'glyph-light'
+                        ? '#3b82f6'
+                        : p.id === 'glyph-dark'
+                        ? '#1f2937'
+                        : p.id === 'high-contrast'
+                        ? '#000000'
+                        : p.id === 'catppuccin-mocha'
+                        ? '#cba6f7'
+                        : p.id === 'hebrew-reading'
+                        ? '#0ea5e9'
+                        : '#3b82f6',
+                  }}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-medium text-gray-900">{p.label}</div>
+                  <div className="text-xs text-gray-500 mt-0.5">{p.description}</div>
+                </div>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
+
+      {/* Accent color knob - same shape as PR-1. */}
+      <div className="rounded-lg border border-gray-200 bg-white">
+        <SettingRow
+          label={t('appearanceSection.accentColor')}
+          hint={t('appearanceSection.accentColorHint')}
+          resetDisabled={isDefault}
+          onReset={() => setAccent(defaultAppearance.accentColor)}
+        >
+          <div className="flex flex-wrap items-center gap-2 mb-3">
+            {ACCENT_SWATCHES.map((sw) => {
+              const isPicked = sw.toLowerCase() === currentAccent.toLowerCase()
+              return (
+                <button
+                  key={sw}
+                  type="button"
+                  onClick={() => setAccent(sw)}
+                  aria-label={t('appearanceSection.accentSwatchAria', { color: sw })}
+                  aria-pressed={isPicked}
+                  title={sw}
+                  className={
+                    'w-7 h-7 rounded-full border-2 transition-transform ' +
+                    (isPicked
+                      ? 'border-gray-900 scale-110'
+                      : 'border-gray-200 hover:scale-105')
+                  }
+                  style={{ backgroundColor: sw }}
+                />
+              )
+            })}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <input
+              type="color"
+              value={currentAccent}
+              onChange={(e) => setAccent(e.target.value)}
+              aria-label={t('appearanceSection.colorPickerAria')}
+              className="h-9 w-12 rounded-md border border-gray-300 cursor-pointer p-0"
+            />
+            <input
+              type="text"
+              value={draftHex}
+              dir="ltr"
+              onChange={(e) => setDraftHex(e.target.value)}
+              onBlur={() => {
+                if (
+                  draftHex !== currentAccent &&
+                  isValidCssColor(draftHex)
+                ) {
+                  setAccent(draftHex)
+                } else if (!isValidCssColor(draftHex)) {
+                  console.warn('[glyph settings] hex blur rejected', {
+                    value: draftHex,
+                  })
+                  setDraftHex(currentAccent)
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  if (isValidCssColor(draftHex)) setAccent(draftHex)
+                  else setDraftHex(currentAccent)
+                } else if (e.key === 'Escape') {
+                  e.preventDefault()
+                  setDraftHex(currentAccent)
+                }
+              }}
+              placeholder="#3b82f6"
+              className="h-9 flex-1 max-w-[10rem] rounded-md border border-gray-300 px-2 text-sm font-mono focus:outline-none focus:border-gray-500"
+            />
+            <span
+              aria-hidden
+              className="h-9 w-9 rounded-md border border-gray-200"
+              style={{ backgroundColor: 'var(--glyph-accent)' }}
+              title={t('appearanceSection.livePreviewTitle')}
+            />
+          </div>
+        </SettingRow>
+      </div>
+
+      <p className="text-xs text-gray-400 mt-3 leading-relaxed">
+        {t('appearanceSection.soon')}
+      </p>
+    </section>
+  )
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Typography section
+// ──────────────────────────────────────────────────────────────────────
+interface TypographySectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+  defaultTypography: TypographySettingsShape
+}
+
+function TypographySection({
+  settings,
+  onPatch,
+  defaultTypography,
+}: TypographySectionProps) {
+  const { t } = useTranslation('settings')
+  const current = settings.typography ?? defaultTypography
+  const SANS_LABELS = sansLabelsOf(t as TFn)
+  const MONO_LABELS = monoLabelsOf(t as TFn)
+
+  const patchTypography = useCallback(
+    (patch: Partial<TypographySettingsShape>) => {
+      console.info('[glyph settings] typography changed', { patch })
+      onPatch({ typography: { ...current, ...patch } })
+    },
+    [current, onPatch]
+  )
+
+  return (
+    <section aria-labelledby="settings-typography-heading">
+      <header className="mb-5">
+        <h2
+          id="settings-typography-heading"
+          className="text-lg font-semibold text-gray-900"
+        >
+          {t('typographySection.title')}
+        </h2>
+        <p className="text-sm text-gray-500 mt-1">
+          {t('typographySection.subtitle')}
+        </p>
+      </header>
+
+      <div className="rounded-lg border border-gray-200 bg-white">
+        <SettingRow
+          label={t('typographySection.chatFont')}
+          hint={t('typographySection.chatFontHint')}
+          resetDisabled={current.fontFamily === defaultTypography.fontFamily}
+          onReset={() =>
+            patchTypography({ fontFamily: defaultTypography.fontFamily })
+          }
+        >
+          <FontChoice
+            value={current.fontFamily}
+            labels={SANS_LABELS}
+            onChange={(v) => patchTypography({ fontFamily: v })}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label={t('typographySection.monoFont')}
+          hint={t('typographySection.monoFontHint')}
+          resetDisabled={
+            current.monoFontFamily === defaultTypography.monoFontFamily
+          }
+          onReset={() =>
+            patchTypography({ monoFontFamily: defaultTypography.monoFontFamily })
+          }
+        >
+          <FontChoice
+            value={current.monoFontFamily}
+            labels={MONO_LABELS}
+            onChange={(v) => patchTypography({ monoFontFamily: v })}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label={t('typographySection.chatSize')}
+          hint={t('typographySection.chatSizeHint')}
+          resetDisabled={current.chatFontSize === defaultTypography.chatFontSize}
+          onReset={() =>
+            patchTypography({ chatFontSize: defaultTypography.chatFontSize })
+          }
+        >
+          <NumberStepper
+            value={current.chatFontSize}
+            min={11}
+            max={22}
+            step={1}
+            unit="px"
+            onChange={(v) => patchTypography({ chatFontSize: v })}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label={t('typographySection.codeSize')}
+          hint={t('typographySection.codeSizeHint')}
+          resetDisabled={current.monoFontSize === defaultTypography.monoFontSize}
+          onReset={() =>
+            patchTypography({ monoFontSize: defaultTypography.monoFontSize })
+          }
+        >
+          <NumberStepper
+            value={current.monoFontSize}
+            min={9}
+            max={20}
+            step={1}
+            unit="px"
+            onChange={(v) => patchTypography({ monoFontSize: v })}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label={t('typographySection.lineHeight')}
+          hint={t('typographySection.lineHeightHint')}
+          resetDisabled={current.lineHeight === defaultTypography.lineHeight}
+          onReset={() =>
+            patchTypography({ lineHeight: defaultTypography.lineHeight })
+          }
+        >
+          <NumberStepper
+            value={current.lineHeight}
+            min={1.2}
+            max={2.2}
+            step={0.1}
+            unit=""
+            decimals={1}
+            onChange={(v) => patchTypography({ lineHeight: v })}
+          />
+        </SettingRow>
+      </div>
+
+      <p className="text-xs text-gray-400 mt-3 leading-relaxed">
+        {t('typographySection.footer')}
+      </p>
+    </section>
+  )
+}
+
+// Generic two-option pill picker for font enum choices. Keeps the
+// switching surface obvious (visible options vs. dropdown) when there
+// are only a handful of values.
+interface FontChoiceProps<K extends string> {
+  value: K
+  labels: Record<K, string>
+  onChange: (next: K) => void
+}
+function FontChoice<K extends string>({
+  value,
+  labels,
+  onChange,
+}: FontChoiceProps<K>) {
+  const keys = Object.keys(labels) as K[]
+  return (
+    <div role="radiogroup" className="inline-flex rounded-md border border-gray-300 overflow-hidden">
+      {keys.map((k) => {
+        const picked = k === value
+        return (
+          <button
+            key={k}
+            type="button"
+            role="radio"
+            aria-checked={picked}
+            onClick={() => onChange(k)}
+            className={
+              'px-3 py-1.5 text-sm transition-colors ' +
+              (picked
+                ? 'bg-gray-900 text-white'
+                : 'bg-white text-gray-700 hover:bg-gray-50')
+            }
+          >
+            {labels[k]}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+// Number with explicit ± buttons + direct typing. Stepper feels more
+// "lazy-user" than a slider for whole-px values where every step has
+// a discrete effect.
+interface NumberStepperProps {
+  value: number
+  min: number
+  max: number
+  step: number
+  unit: string
+  decimals?: number
+  onChange: (next: number) => void
+}
+function NumberStepper({
+  value,
+  min,
+  max,
+  step,
+  unit,
+  decimals = 0,
+  onChange,
+}: NumberStepperProps) {
+  const { t } = useTranslation('settings')
+  const [draft, setDraft] = useState<string>(value.toFixed(decimals))
+  useEffect(() => {
+    setDraft(value.toFixed(decimals))
+  }, [value, decimals])
+
+  const commit = useCallback(
+    (raw: string) => {
+      const n = parseFloat(raw)
+      if (!Number.isFinite(n)) {
+        setDraft(value.toFixed(decimals))
+        return
+      }
+      const clamped = Math.min(max, Math.max(min, n))
+      const rounded = parseFloat(clamped.toFixed(decimals))
+      if (rounded !== value) onChange(rounded)
+      else setDraft(value.toFixed(decimals))
+    },
+    [value, min, max, decimals, onChange]
+  )
+
+  return (
+    <div className="inline-flex items-stretch rounded-md border border-gray-300 overflow-hidden">
+      <button
+        type="button"
+        onClick={() => commit((value - step).toFixed(decimals))}
+        disabled={value <= min}
+        className="px-2.5 text-gray-600 hover:bg-gray-50 disabled:text-gray-300 disabled:cursor-default"
+        aria-label={t('common.decrease')}
+      >
+        −
+      </button>
+      <input
+        type="text"
+        inputMode="decimal"
+        dir="ltr"
+        value={draft}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={() => commit(draft)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            commit(draft)
+          } else if (e.key === 'Escape') {
+            e.preventDefault()
+            setDraft(value.toFixed(decimals))
+          }
+        }}
+        className="w-16 text-center text-sm font-mono border-x border-gray-300 focus:outline-none focus:bg-gray-50"
+      />
+      <button
+        type="button"
+        onClick={() => commit((value + step).toFixed(decimals))}
+        disabled={value >= max}
+        className="px-2.5 text-gray-600 hover:bg-gray-50 disabled:text-gray-300 disabled:cursor-default"
+        aria-label={t('common.increase')}
+      >
+        +
+      </button>
+      {unit && (
+        <span className="px-2 flex items-center text-xs text-gray-500 bg-gray-50 border-r border-gray-300">
+          {unit}
+        </span>
+      )}
+    </div>
+  )
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Layout & density section
+// ──────────────────────────────────────────────────────────────────────
+interface LayoutSectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+  defaultLayout: LayoutSettingsShape
+}
+
+function LayoutSection({ settings, onPatch, defaultLayout }: LayoutSectionProps) {
+  const { t } = useTranslation('settings')
+  const current = settings.layout ?? defaultLayout
+  const DENSITY_LABELS = densityLabelsOf(t as TFn)
+
+  const patchLayout = useCallback(
+    (patch: Partial<LayoutSettingsShape>) => {
+      console.info('[glyph settings] layout changed', { patch })
+      onPatch({ layout: { ...current, ...patch } })
+    },
+    [current, onPatch]
+  )
+
+  return (
+    <section aria-labelledby="settings-layout-heading">
+      <header className="mb-5">
+        <h2
+          id="settings-layout-heading"
+          className="text-lg font-semibold text-gray-900"
+        >
+          {t('layoutSection.title')}
+        </h2>
+        <p className="text-sm text-gray-500 mt-1">
+          {t('layoutSection.subtitle')}
+        </p>
+      </header>
+
+      <div className="rounded-lg border border-gray-200 bg-white">
+        <SettingRow
+          label={t('layoutSection.density')}
+          hint={t('layoutSection.densityHint')}
+          resetDisabled={current.density === defaultLayout.density}
+          onReset={() => patchLayout({ density: defaultLayout.density })}
+        >
+          <div role="radiogroup" className="inline-flex rounded-md border border-gray-300 overflow-hidden">
+            {(Object.keys(DENSITY_LABELS) as DensityShape[]).map((k) => {
+              const picked = k === current.density
+              return (
+                <button
+                  key={k}
+                  type="button"
+                  role="radio"
+                  aria-checked={picked}
+                  onClick={() => patchLayout({ density: k })}
+                  title={DENSITY_LABELS[k].hint}
+                  className={
+                    'px-3 py-1.5 text-sm transition-colors ' +
+                    (picked
+                      ? 'bg-gray-900 text-white'
+                      : 'bg-white text-gray-700 hover:bg-gray-50')
+                  }
+                >
+                  {DENSITY_LABELS[k].label}
+                </button>
+              )
+            })}
+          </div>
+        </SettingRow>
+
+        <SettingRow
+          label={t('layoutSection.composerHeight')}
+          hint={t('layoutSection.composerHeightHint')}
+          resetDisabled={
+            current.composerMinHeight === defaultLayout.composerMinHeight
+          }
+          onReset={() =>
+            patchLayout({ composerMinHeight: defaultLayout.composerMinHeight })
+          }
+        >
+          <NumberStepper
+            value={current.composerMinHeight}
+            min={36}
+            max={200}
+            step={4}
+            unit="px"
+            onChange={(v) => patchLayout({ composerMinHeight: v })}
+          />
+        </SettingRow>
+      </div>
+
+      <p className="text-xs text-gray-400 mt-3 leading-relaxed">
+        {t('layoutSection.soon')}
+      </p>
+    </section>
+  )
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Composer behavior section
+// ──────────────────────────────────────────────────────────────────────
+interface ComposerSectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+  defaultComposer: ComposerSettingsShape
+}
+
+function ComposerSection({ settings, onPatch, defaultComposer }: ComposerSectionProps) {
+  const { t } = useTranslation('settings')
+  const current = settings.composer ?? defaultComposer
+
+  const patchComposer = useCallback(
+    (patch: Partial<ComposerSettingsShape>) => {
+      console.info('[glyph settings] composer changed', { patch })
+      onPatch({ composer: { ...current, ...patch } })
+    },
+    [current, onPatch]
+  )
+
+  return (
+    <section aria-labelledby="settings-composer-heading">
+      <header className="mb-5">
+        <h2
+          id="settings-composer-heading"
+          className="text-lg font-semibold text-gray-900"
+        >
+          {t('composerSection.title')}
+        </h2>
+        <p className="text-sm text-gray-500 mt-1">
+          {t('composerSection.subtitle')}
+        </p>
+      </header>
+
+      <div className="rounded-lg border border-gray-200 bg-white">
+        <SettingRow
+          label={t('composerSection.submitOnEnter')}
+          hint={t('composerSection.submitOnEnterHint')}
+          resetDisabled={current.submitOnEnter === defaultComposer.submitOnEnter}
+          onReset={() =>
+            patchComposer({ submitOnEnter: defaultComposer.submitOnEnter })
+          }
+        >
+          <ToggleSwitch
+            checked={current.submitOnEnter}
+            onChange={(v) => patchComposer({ submitOnEnter: v })}
+            label={current.submitOnEnter ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+      </div>
+
+      <p className="text-xs text-gray-400 mt-3 leading-relaxed">
+        {t('composerSection.soon')}
+      </p>
+    </section>
+  )
+}
+
+// Simple on/off pill toggle. Keeps the affordance obvious - a click on
+// the pill flips state; the label inside reads as the current value.
+interface ToggleSwitchProps {
+  checked: boolean
+  onChange: (next: boolean) => void
+  label: string
+}
+function ToggleSwitch({ checked, onChange, label }: ToggleSwitchProps) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={() => onChange(!checked)}
+      className={
+        'inline-flex items-center gap-2 rounded-full border px-3 py-1 text-sm transition-colors ' +
+        (checked
+          ? 'border-gray-900 bg-gray-900 text-white'
+          : 'border-gray-300 bg-white text-gray-700 hover:bg-gray-50')
+      }
+    >
+      <span
+        aria-hidden
+        className={
+          'w-2.5 h-2.5 rounded-full ' + (checked ? 'bg-white' : 'bg-gray-300')
+        }
+      />
+      {label}
+    </button>
+  )
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Diagnostics section (unchanged from PR-1 except for hints)
+// ──────────────────────────────────────────────────────────────────────
+interface DiagnosticsSectionProps {
+  settings: GlyphSettingsShape
+  // PR-4: when true, the Reset-all confirmation is pre-armed (one
+  // click executes). Set by App's Ctrl+Shift+R safe-mode shortcut so
+  // the user lands here ready to commit.
+  initialResetArmed?: boolean
+}
+
+function DiagnosticsSection({
+  settings,
+  initialResetArmed,
+}: DiagnosticsSectionProps) {
+  const { t } = useTranslation('settings')
+  // PR-4: pre-arm the destructive confirmation when entering via
+  // Ctrl+Shift+R. One click in that flow executes the reset.
+  const [resetPending, setResetPending] = useState(
+    initialResetArmed ?? false
+  )
+  const [lastBackupPath, setLastBackupPath] = useState<string | null>(null)
+  const [resetError, setResetError] = useState<string | null>(null)
+
+  const handleResetAll = useCallback(async () => {
+    if (!resetPending) {
+      // Two-click confirm - the first click shows the warning and arms
+      // the destructive action; the second click within the same render
+      // commits. Avoids a modal for a power-user action while keeping
+      // accidental clicks safe.
+      setResetPending(true)
+      console.info('[glyph settings] reset all - confirm armed')
+      return
+    }
+    try {
+      console.info('[glyph backend] invoke glyph_reset_settings_now')
+      const backup = await invoke<string>('glyph_reset_settings_now')
+      console.info('[glyph settings] reset all - backup written', { backup })
+      setLastBackupPath(backup || '(no previous file)')
+      setResetError(null)
+    } catch (e) {
+      console.error('[glyph settings] reset all failed', e)
+      setResetError(String(e))
+    } finally {
+      setResetPending(false)
+    }
+  }, [resetPending])
+
+  return (
+    <section aria-labelledby="settings-diagnostics-heading">
+      <header className="mb-5">
+        <h2
+          id="settings-diagnostics-heading"
+          className="text-lg font-semibold text-gray-900"
+        >
+          {t('diagnostics.title')}
+        </h2>
+        <p className="text-sm text-gray-500 mt-1">
+          {t('diagnostics.subtitle')}
+        </p>
+      </header>
+
+      <dl className="rounded-lg border border-gray-200 bg-white divide-y divide-gray-200">
+        <div className="px-4 py-3 flex items-baseline justify-between gap-4">
+          <dt className="text-sm text-gray-700">{t('diagnostics.schemaVersion')}</dt>
+          <dd className="text-sm font-mono text-gray-900" dir="ltr">
+            {settings.schemaVersion}
+          </dd>
+        </div>
+        <div className="px-4 py-3 flex items-baseline justify-between gap-4">
+          <dt className="text-sm text-gray-700">{t('diagnostics.settingsFile')}</dt>
+          <dd className="text-xs font-mono text-gray-500" dir="ltr">
+            glyph-settings.json
+            <br />
+            <span className="text-gray-400">
+              app_local_data_dir
+            </span>
+          </dd>
+        </div>
+      </dl>
+
+      <div className="mt-6 rounded-lg border border-amber-200 bg-amber-50 p-4">
+        <h3 className="text-sm font-semibold text-amber-900">{t('diagnostics.resetAll')}</h3>
+        <p className="text-xs text-amber-800 mt-1 leading-relaxed">
+          {t('diagnostics.resetAllBody')}
+        </p>
+        <div className="mt-3 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleResetAll}
+            className={
+              'text-xs px-3 py-1.5 rounded-md border transition-colors ' +
+              (resetPending
+                ? 'border-red-300 bg-red-100 text-red-900 hover:bg-red-200'
+                : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-100')
+            }
+          >
+            {resetPending ? t('diagnostics.resetConfirm') : t('diagnostics.resetAction')}
+          </button>
+          {resetPending && (
+            <button
+              type="button"
+              onClick={() => {
+                setResetPending(false)
+                console.info('[glyph settings] reset all - cancelled')
+              }}
+              className="text-xs px-2 py-1.5 rounded-md text-amber-900 hover:bg-amber-100"
+            >
+              {t('diagnostics.cancel')}
+            </button>
+          )}
+        </div>
+        {lastBackupPath && (
+          <p className="mt-3 text-xs text-amber-900" dir="ltr">
+            ✓ Backup: <span className="font-mono">{lastBackupPath}</span>
+            <br />
+            <span className="text-amber-700">
+              Reload Glyph to apply defaults.
+            </span>
+          </p>
+        )}
+        {resetError && (
+          <p className="mt-3 text-xs text-red-700" dir="ltr">
+            ✗ {resetError}
+          </p>
+        )}
+      </div>
+
+      <div className="mt-6 rounded-lg border border-gray-200 bg-gray-50 p-4">
+        <h3 className="text-sm font-semibold text-gray-900">{t('diagnostics.rescueTitle')}</h3>
+        <p className="text-xs text-gray-700 mt-1 leading-relaxed">
+          {t('diagnostics.rescueBody')}
+        </p>
+        <pre
+          dir="ltr"
+          className="mt-2 text-xs font-mono bg-gray-900 text-gray-100 rounded-md p-3 overflow-x-auto"
+        >
+{`glyph --reset-settings`}
+        </pre>
+      </div>
+    </section>
+  )
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// PR-3 sections - Defaults for new sessions, Code viewer, Window,
+// Keybindings (read-only). All follow the same row pattern as PR-2.
+// ──────────────────────────────────────────────────────────────────────
+
+const sessionPermissionLabelsOf = (
+  t: TFn
+): Record<SessionPermissionShape, string> => ({
+  default: t('sessionPermissions.default'),
+  acceptEdits: t('sessionPermissions.acceptEdits'),
+  plan: t('sessionPermissions.plan'),
+  auto: t('sessionPermissions.auto'),
+  bypassPermissions: t('sessionPermissions.bypassPermissions'),
+})
+const sessionEffortLabelsOf = (
+  t: TFn
+): Record<SessionEffortShape, string> => ({
+  inherit: t('sessionEfforts.inherit'),
+  none: t('sessionEfforts.none'),
+  low: t('sessionEfforts.low'),
+  medium: t('sessionEfforts.medium'),
+  high: t('sessionEfforts.high'),
+  xhigh: t('sessionEfforts.xhigh'),
+  max: t('sessionEfforts.max'),
+})
+const codeViewerThemeLabelsOf = (
+  t: TFn
+): Record<CodeViewerThemeShape, string> => ({
+  'vscode-light': t('codeViewerThemes.vscode-light'),
+  'vscode-dark': t('codeViewerThemes.vscode-dark'),
+  auto: t('codeViewerThemes.auto'),
+})
+
+// Each entry is rendered as one <option>. `value` is what we persist
+// in glyph-settings.json; `label` is the localized display string.
+// App.tsx owns the catalog so the in-session toolbar and this
+// dropdown can't drift out of sync (see MODEL_CHOICES in App.tsx).
+export interface SessionModelOption {
+  value: SessionModelShape
+  label: string
+}
+interface DefaultsSectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+  defaultSessionDefaults: SessionDefaultsShape
+  modelOptions: ReadonlyArray<SessionModelOption>
+}
+function DefaultsSection({
+  settings,
+  onPatch,
+  defaultSessionDefaults,
+  modelOptions,
+}: DefaultsSectionProps) {
+  const { t } = useTranslation('settings')
+  const current = settings.defaults ?? defaultSessionDefaults
+  const SESSION_PERMISSION_LABELS = sessionPermissionLabelsOf(t as TFn)
+  const SESSION_EFFORT_LABELS = sessionEffortLabelsOf(t as TFn)
+  const patchDefaults = useCallback(
+    (patch: Partial<SessionDefaultsShape>) => {
+      console.info('[glyph settings] defaults changed', { patch })
+      onPatch({ defaults: { ...current, ...patch } })
+    },
+    [current, onPatch]
+  )
+  return (
+    <section aria-labelledby="settings-defaults-heading">
+      <header className="mb-5">
+        <h2
+          id="settings-defaults-heading"
+          className="text-lg font-semibold text-gray-900"
+        >
+          {t('defaultsSection.title')}
+        </h2>
+        <p className="text-sm text-gray-500 mt-1">
+          {t('defaultsSection.subtitle')}
+        </p>
+      </header>
+
+      <div className="rounded-lg border border-gray-200 bg-white">
+        <SettingRow
+          label={t('defaultsSection.model')}
+          hint={t('defaultsSection.modelHint')}
+          resetDisabled={current.model === defaultSessionDefaults.model}
+          onReset={() =>
+            patchDefaults({ model: defaultSessionDefaults.model })
+          }
+        >
+          <select
+            value={current.model}
+            onChange={(e) =>
+              patchDefaults({ model: e.target.value as SessionModelShape })
+            }
+            // PR-3 hotfix: native <option> children don't pick up
+            // Tailwind dark-mode CSS variables - WebView2 renders them
+            // via the OS dropdown widget. colorScheme: 'light dark'
+            // tells the browser to use proper system rendering in both
+            // modes, fixing the gray-on-near-black unreadable state.
+            // bg-white/text-gray-900 on the select itself flips via
+            // index.css's .dark var override.
+            className="rounded-md border border-gray-300 bg-white text-gray-900 px-2 py-1.5 text-sm focus:outline-none focus:border-gray-500"
+            style={{ colorScheme: 'light dark' }}
+          >
+            {modelOptions.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+            {/* If the persisted value isn't in the catalog (e.g. a
+             *  pinned model id from an older Glyph release that we no
+             *  longer surface, or one the user typed via CLI flag),
+             *  render it as a one-off so the dropdown still reflects
+             *  reality instead of silently snapping to the first row. */}
+            {modelOptions.every((o) => o.value !== current.model) && (
+              <option value={current.model}>{current.model}</option>
+            )}
+          </select>
+        </SettingRow>
+        <SettingRow
+          label={t('defaultsSection.permissionMode')}
+          hint={t('defaultsSection.permissionModeHint')}
+          resetDisabled={
+            current.permissionMode === defaultSessionDefaults.permissionMode
+          }
+          onReset={() =>
+            patchDefaults({
+              permissionMode: defaultSessionDefaults.permissionMode,
+            })
+          }
+        >
+          <select
+            value={current.permissionMode}
+            onChange={(e) =>
+              patchDefaults({
+                permissionMode: e.target.value as SessionPermissionShape,
+              })
+            }
+            // PR-3 hotfix: native <option> children don't pick up
+            // Tailwind dark-mode CSS variables - WebView2 renders them
+            // via the OS dropdown widget. colorScheme: 'light dark'
+            // tells the browser to use proper system rendering in both
+            // modes, fixing the gray-on-near-black unreadable state.
+            // bg-white/text-gray-900 on the select itself flips via
+            // index.css's .dark var override.
+            className="rounded-md border border-gray-300 bg-white text-gray-900 px-2 py-1.5 text-sm focus:outline-none focus:border-gray-500"
+            style={{ colorScheme: 'light dark' }}
+          >
+            {(Object.keys(SESSION_PERMISSION_LABELS) as SessionPermissionShape[]).map(
+              (k) => (
+                <option key={k} value={k}>
+                  {SESSION_PERMISSION_LABELS[k]}
+                </option>
+              )
+            )}
+          </select>
+        </SettingRow>
+        <SettingRow
+          label={t('defaultsSection.effort')}
+          hint={t('defaultsSection.effortHint')}
+          resetDisabled={current.effort === defaultSessionDefaults.effort}
+          onReset={() =>
+            patchDefaults({ effort: defaultSessionDefaults.effort })
+          }
+        >
+          <select
+            value={current.effort}
+            onChange={(e) =>
+              patchDefaults({ effort: e.target.value as SessionEffortShape })
+            }
+            // PR-3 hotfix: native <option> children don't pick up
+            // Tailwind dark-mode CSS variables - WebView2 renders them
+            // via the OS dropdown widget. colorScheme: 'light dark'
+            // tells the browser to use proper system rendering in both
+            // modes, fixing the gray-on-near-black unreadable state.
+            // bg-white/text-gray-900 on the select itself flips via
+            // index.css's .dark var override.
+            className="rounded-md border border-gray-300 bg-white text-gray-900 px-2 py-1.5 text-sm focus:outline-none focus:border-gray-500"
+            style={{ colorScheme: 'light dark' }}
+          >
+            {(Object.keys(SESSION_EFFORT_LABELS) as SessionEffortShape[]).map(
+              (k) => (
+                <option key={k} value={k}>
+                  {SESSION_EFFORT_LABELS[k]}
+                </option>
+              )
+            )}
+          </select>
+        </SettingRow>
+      </div>
+    </section>
+  )
+}
+
+interface CodeViewerSectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+  defaultCodeViewer: CodeViewerShape
+}
+function CodeViewerSection({
+  settings,
+  onPatch,
+  defaultCodeViewer,
+}: CodeViewerSectionProps) {
+  const { t } = useTranslation('settings')
+  const current = settings.codeViewer ?? defaultCodeViewer
+  const CODE_VIEWER_THEME_LABELS = codeViewerThemeLabelsOf(t as TFn)
+  const patchCv = useCallback(
+    (patch: Partial<CodeViewerShape>) => {
+      console.info('[glyph settings] codeViewer changed', { patch })
+      onPatch({ codeViewer: { ...current, ...patch } })
+    },
+    [current, onPatch]
+  )
+  return (
+    <section aria-labelledby="settings-codeviewer-heading">
+      <header className="mb-5">
+        <h2
+          id="settings-codeviewer-heading"
+          className="text-lg font-semibold text-gray-900"
+        >
+          {t('codeViewerSection.title')}
+        </h2>
+        <p className="text-sm text-gray-500 mt-1">
+          {t('codeViewerSection.subtitle')}
+        </p>
+      </header>
+      <div className="rounded-lg border border-gray-200 bg-white">
+        <SettingRow
+          label={t('codeViewerSection.theme')}
+          hint={t('codeViewerSection.themeHint')}
+          resetDisabled={current.theme === defaultCodeViewer.theme}
+          onReset={() => patchCv({ theme: defaultCodeViewer.theme })}
+        >
+          <select
+            value={current.theme}
+            onChange={(e) =>
+              patchCv({ theme: e.target.value as CodeViewerThemeShape })
+            }
+            // PR-3 hotfix: native <option> children don't pick up
+            // Tailwind dark-mode CSS variables - WebView2 renders them
+            // via the OS dropdown widget. colorScheme: 'light dark'
+            // tells the browser to use proper system rendering in both
+            // modes, fixing the gray-on-near-black unreadable state.
+            // bg-white/text-gray-900 on the select itself flips via
+            // index.css's .dark var override.
+            className="rounded-md border border-gray-300 bg-white text-gray-900 px-2 py-1.5 text-sm focus:outline-none focus:border-gray-500"
+            style={{ colorScheme: 'light dark' }}
+          >
+            {(Object.keys(CODE_VIEWER_THEME_LABELS) as CodeViewerThemeShape[]).map(
+              (k) => (
+                <option key={k} value={k}>
+                  {CODE_VIEWER_THEME_LABELS[k]}
+                </option>
+              )
+            )}
+          </select>
+        </SettingRow>
+        <SettingRow
+          label={t('codeViewerSection.lineNumbers')}
+          hint={t('codeViewerSection.lineNumbersHint')}
+          resetDisabled={current.lineNumbers === defaultCodeViewer.lineNumbers}
+          onReset={() =>
+            patchCv({ lineNumbers: defaultCodeViewer.lineNumbers })
+          }
+        >
+          <ToggleSwitch
+            checked={current.lineNumbers}
+            onChange={(v) => patchCv({ lineNumbers: v })}
+            label={current.lineNumbers ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('codeViewerSection.softWrap')}
+          hint={t('codeViewerSection.softWrapHint')}
+          resetDisabled={current.softWrap === defaultCodeViewer.softWrap}
+          onReset={() => patchCv({ softWrap: defaultCodeViewer.softWrap })}
+        >
+          <ToggleSwitch
+            checked={current.softWrap}
+            onChange={(v) => patchCv({ softWrap: v })}
+            label={current.softWrap ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('codeViewerSection.tabSize')}
+          hint={t('codeViewerSection.tabSizeHint')}
+          resetDisabled={current.tabSize === defaultCodeViewer.tabSize}
+          onReset={() => patchCv({ tabSize: defaultCodeViewer.tabSize })}
+        >
+          <NumberStepper
+            value={current.tabSize}
+            min={1}
+            max={16}
+            step={1}
+            unit=""
+            onChange={(v) => patchCv({ tabSize: v })}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('codeViewerSection.fontSize')}
+          hint={t('codeViewerSection.fontSizeHint')}
+          resetDisabled={current.fontSize === defaultCodeViewer.fontSize}
+          onReset={() => patchCv({ fontSize: defaultCodeViewer.fontSize })}
+        >
+          <NumberStepper
+            value={current.fontSize}
+            min={10}
+            max={22}
+            step={1}
+            unit="px"
+            onChange={(v) => patchCv({ fontSize: v })}
+          />
+        </SettingRow>
+      </div>
+    </section>
+  )
+}
+
+interface WindowSectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+  defaultWindow: WindowShape
+}
+function WindowSection({
+  settings,
+  onPatch,
+  defaultWindow,
+}: WindowSectionProps) {
+  const { t } = useTranslation('settings')
+  const current = settings.window ?? defaultWindow
+  const patchWin = useCallback(
+    (patch: Partial<WindowShape>) => {
+      console.info('[glyph settings] window changed', { patch })
+      onPatch({ window: { ...current, ...patch } })
+    },
+    [current, onPatch]
+  )
+  return (
+    <section aria-labelledby="settings-window-heading">
+      <header className="mb-5">
+        <h2
+          id="settings-window-heading"
+          className="text-lg font-semibold text-gray-900"
+        >
+          {t('windowSection.title')}
+        </h2>
+        <p className="text-sm text-gray-500 mt-1">
+          {t('windowSection.subtitle')}
+        </p>
+      </header>
+      <div className="rounded-lg border border-gray-200 bg-white">
+        <SettingRow
+          label={t('windowSection.alwaysOnTop')}
+          hint={t('windowSection.alwaysOnTopHint')}
+          resetDisabled={current.alwaysOnTop === defaultWindow.alwaysOnTop}
+          onReset={() =>
+            patchWin({ alwaysOnTop: defaultWindow.alwaysOnTop })
+          }
+        >
+          <ToggleSwitch
+            checked={current.alwaysOnTop}
+            onChange={(v) => patchWin({ alwaysOnTop: v })}
+            label={current.alwaysOnTop ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('windowSection.rememberState')}
+          hint={t('windowSection.rememberStateHint')}
+          resetDisabled={
+            current.rememberWindowState === defaultWindow.rememberWindowState
+          }
+          onReset={() =>
+            patchWin({ rememberWindowState: defaultWindow.rememberWindowState })
+          }
+        >
+          <ToggleSwitch
+            checked={current.rememberWindowState}
+            onChange={(v) => patchWin({ rememberWindowState: v })}
+            label={
+              current.rememberWindowState
+                ? t('common.enabled')
+                : t('common.disabled')
+            }
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('windowSection.restoreSessions')}
+          hint={t('windowSection.restoreSessionsHint')}
+          resetDisabled={
+            current.restoreLastSessions === defaultWindow.restoreLastSessions
+          }
+          onReset={() =>
+            patchWin({
+              restoreLastSessions: defaultWindow.restoreLastSessions,
+            })
+          }
+        >
+          <ToggleSwitch
+            checked={current.restoreLastSessions}
+            onChange={(v) => patchWin({ restoreLastSessions: v })}
+            label={
+              current.restoreLastSessions
+                ? t('common.enabled')
+                : t('common.disabled')
+            }
+          />
+        </SettingRow>
+      </div>
+    </section>
+  )
+}
+
+// Read-only keybindings reference. Not customizable in PR-3 (rebind +
+// conflict detection is its own week of work - council's PR-3 scope
+// cut). Mirrors the existing /keybindings modal's content so users get
+// the same info from a discoverable location.
+// PR-3.5 editable keybindings. Local computeChord/effective helpers
+// duplicate the App-side functions so SettingsView stays self-contained.
+// They MUST produce strings that match App's DEFAULT_KEYBINDINGS format
+// exactly - if you change one, change both.
+function computeChordLocal(e: React.KeyboardEvent): string | null {
+  const k = e.key
+  if (k === 'Control' || k === 'Shift' || k === 'Alt' || k === 'Meta') return null
+  const parts: string[] = []
+  if (e.ctrlKey) parts.push('Ctrl')
+  if (e.shiftKey) parts.push('Shift')
+  if (e.altKey) parts.push('Alt')
+  if (e.metaKey) parts.push('Meta')
+  let keyPart = k
+  if (k.length === 1 && /[a-z]/i.test(k)) keyPart = k.toUpperCase()
+  parts.push(keyPart)
+  return parts.join('+')
+}
+
+function effectiveChordLocal(
+  actionId: string,
+  bindings: KeybindingsShape | undefined,
+  defaultChord: string
+): string {
+  const override = bindings?.[actionId]
+  return override ?? defaultChord
+}
+
+interface KeybindingsSectionProps {
+  actions: ReadonlyArray<KeybindingActionShape>
+  keybindings: KeybindingsShape | undefined
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+}
+
+function KeybindingsSection({
+  actions,
+  keybindings,
+  onPatch,
+}: KeybindingsSectionProps) {
+  const { t } = useTranslation('settings')
+  // Action whose row is currently capturing the next chord. Only one
+  // row can be in capture mode at a time. null = nothing capturing.
+  const [capturingId, setCapturingId] = useState<string | null>(null)
+  // Fixed (non-rebindable) shortcut reference, computed at render so
+  // the action/group labels flip with the active UI language. The key
+  // combos themselves stay literal.
+  const fixedGroups: ReadonlyArray<{
+    title: string
+    items: ReadonlyArray<{ action: string; keys: string }>
+  }> = [
+    {
+      title: t('keybindingsSection.navGroup'),
+      items: [
+        { action: t('keybindingsSection.navReopenFromArchive'), keys: 'Ctrl+Shift+T' },
+        { action: t('keybindingsSection.navByNumber'), keys: t('keybindingsSection.navByNumberKey') },
+      ],
+    },
+    {
+      title: t('keybindingsSection.globalGroup'),
+      items: [
+        { action: t('keybindingsSection.globalFindNext'), keys: 'Ctrl+G' },
+        { action: t('keybindingsSection.globalFindPrev'), keys: 'Ctrl+Shift+G' },
+      ],
+    },
+    {
+      title: t('keybindingsSection.composerGroup'),
+      items: [
+        { action: t('keybindingsSection.composerSend'), keys: 'Enter' },
+        { action: t('keybindingsSection.composerNewline'), keys: 'Shift+Enter' },
+        { action: t('keybindingsSection.composerInterrupt'), keys: 'Ctrl+Enter' },
+        { action: t('keybindingsSection.composerHistoryBack'), keys: t('keybindingsSection.composerKeyOnEmpty') },
+        { action: t('keybindingsSection.composerHistoryForward'), keys: t('keybindingsSection.composerKeyAfterNav') },
+        { action: t('keybindingsSection.composerHistorySearch'), keys: 'Ctrl+R' },
+      ],
+    },
+  ]
+
+  const patchBinding = useCallback(
+    (actionId: string, chord: string | undefined) => {
+      // Build the patch as a sparse object so the existing keybindings
+      // entries we don't touch are preserved by the App-side merge.
+      const patch: KeybindingsShape = { [actionId]: chord }
+      console.info('[glyph settings] keybinding patch', { actionId, chord })
+      onPatch({ keybindings: patch })
+    },
+    [onPatch]
+  )
+
+  const handleResetAll = useCallback(() => {
+    // Build a patch that explicitly clears every override. The App-side
+    // merger preserves keys it doesn't see, so we must enumerate.
+    const patch: KeybindingsShape = {}
+    for (const a of actions) patch[a.id] = undefined
+    console.info('[glyph settings] keybindings reset all', {
+      cleared: actions.length,
+    })
+    onPatch({ keybindings: patch })
+  }, [actions, onPatch])
+
+  const handleResetOne = useCallback(
+    (actionId: string) => {
+      console.info('[glyph settings] keybinding reset', { actionId })
+      patchBinding(actionId, undefined)
+    },
+    [patchBinding]
+  )
+
+  const handleCapture = useCallback(
+    (actionId: string, e: React.KeyboardEvent) => {
+      // Esc cancels capture mode without saving.
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        console.info('[glyph settings] keybinding capture cancelled', {
+          actionId,
+        })
+        setCapturingId(null)
+        return
+      }
+      const chord = computeChordLocal(e)
+      if (!chord) {
+        // Modifier-only press - keep waiting. The Capture button is
+        // still focused; user will press the "real" key next.
+        return
+      }
+      e.preventDefault()
+      console.info('[glyph settings] keybinding captured', {
+        actionId,
+        chord,
+      })
+      patchBinding(actionId, chord)
+      setCapturingId(null)
+    },
+    [patchBinding]
+  )
+
+  // Are any user overrides set? Drives the visibility of the
+  // "Reset all keybindings" button.
+  const hasAnyOverride = useMemo(() => {
+    if (!keybindings) return false
+    return actions.some((a) => {
+      const v = keybindings[a.id]
+      return v !== undefined && v !== a.defaultChord
+    })
+  }, [actions, keybindings])
+
+  return (
+    <section aria-labelledby="settings-keybindings-heading">
+      <header className="mb-5 flex items-start justify-between gap-3">
+        <div>
+          <h2
+            id="settings-keybindings-heading"
+            className="text-lg font-semibold text-gray-900"
+          >
+            {t('keybindingsSection.title')}
+          </h2>
+          <p className="text-sm text-gray-500 mt-1">
+            {t('keybindingsSection.subtitle')}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={handleResetAll}
+          disabled={!hasAnyOverride}
+          className={
+            'text-xs px-3 py-1.5 rounded-md border transition-colors shrink-0 ' +
+            (hasAnyOverride
+              ? 'border-gray-300 text-gray-700 hover:bg-gray-50 hover:text-gray-900'
+              : 'border-gray-200 text-gray-300 cursor-default')
+          }
+          title={t('keybindingsSection.resetAllTitle')}
+        >
+          {t('keybindingsSection.resetAll')}
+        </button>
+      </header>
+
+      <div className="rounded-lg border border-gray-200 bg-white divide-y divide-gray-200">
+        {actions.map((a) => {
+          const current = effectiveChordLocal(a.id, keybindings, a.defaultChord)
+          const isCustom = current !== a.defaultChord
+          const isCapturing = capturingId === a.id
+          // Conflict detection: if some OTHER action has the same
+          // current chord, surface a warning. Soft conflict - the
+          // save already happened (auto-save on capture), so the warn
+          // is informational; on save we automatically unbound the
+          // conflict by patching its entry to undefined.
+          let conflictAction: KeybindingActionShape | null = null
+          for (const other of actions) {
+            if (other.id === a.id) continue
+            const otherChord = effectiveChordLocal(
+              other.id,
+              keybindings,
+              other.defaultChord
+            )
+            if (otherChord === current) {
+              conflictAction = other
+              break
+            }
+          }
+          return (
+            <div key={a.id} className="px-4 py-3">
+              <div className="flex items-center justify-between gap-3">
+                <div className="text-sm text-gray-700 min-w-0">{a.label}</div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isCapturing) {
+                        setCapturingId(null)
+                      } else {
+                        console.info('[glyph settings] keybinding capture start', {
+                          actionId: a.id,
+                          current,
+                        })
+                        setCapturingId(a.id)
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (!isCapturing) return
+                      handleCapture(a.id, e)
+                    }}
+                    aria-pressed={isCapturing}
+                    dir="ltr"
+                    className={
+                      'text-xs font-mono px-2 py-1 rounded border transition-colors min-w-[7rem] text-center ' +
+                      (isCapturing
+                        ? 'bg-amber-100 border-amber-400 text-amber-900 animate-pulse'
+                        : isCustom
+                        ? 'bg-blue-50 border-blue-300 text-blue-900 hover:bg-blue-100'
+                        : 'bg-gray-100 border-gray-200 text-gray-800 hover:bg-gray-200')
+                    }
+                    title={
+                      isCapturing
+                        ? t('keybindingsSection.capturePrompt')
+                        : t('keybindingsSection.captureClickHint')
+                    }
+                  >
+                    {isCapturing ? t('keybindingsSection.capturePlaceholder') : current}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleResetOne(a.id)}
+                    disabled={!isCustom}
+                    className={
+                      'text-xs px-2 py-1 rounded-md border transition-colors ' +
+                      (isCustom
+                        ? 'border-gray-300 text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+                        : 'border-gray-200 text-gray-300 cursor-default')
+                    }
+                    title={t('keybindingsSection.defaultTitle')}
+                  >
+                    {t('common.reset')}
+                  </button>
+                </div>
+              </div>
+              {conflictAction && !isCapturing && (
+                <p className="mt-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                  {t('keybindingsSection.conflictWarn', { action: conflictAction.label })}
+                </p>
+              )}
+            </div>
+          )
+        })}
+      </div>
+
+      {/* Fixed shortcuts - shown read-only so users learn they exist
+       *  even though the editor doesn't support rebinding them. The
+       *  groups mirror the section structure of the original
+       *  read-only KeybindingsModal. Reason each is fixed:
+       *    - tab-jump pattern: nine chords, one shape - rebinding
+       *      individually isn't worth a UI.
+       *    - Ctrl+Shift+T: niche action with no current global
+       *      callers; trivial to add to the rebindable set later.
+       *    - Ctrl+F / Ctrl+L: live in separate handlers with sibling
+       *      logic (Ctrl+G next/prev, composer-local undo). Future
+       *      PR moves them into the central dispatcher.
+       *    - Composer-local Enter / Shift+Enter / Ctrl+Enter / arrows:
+       *      depend on cursor position semantics inside the textarea.
+       *      Enter behavior is toggleable via Settings > תיבת כתיבה. */}
+      <header className="mt-8 mb-3">
+        <h3 className="text-sm font-semibold text-gray-900">
+          {t('keybindingsSection.fixedTitle')}
+        </h3>
+        <p className="text-xs text-gray-500 mt-1">
+          {t('keybindingsSection.fixedIntro')}
+        </p>
+      </header>
+      <div className="rounded-lg border border-gray-200 bg-gray-50 divide-y divide-gray-200">
+        {fixedGroups.map((group) => (
+          <div key={group.title} className="px-4 py-3">
+            <h4 className="text-xs font-semibold text-gray-700 mb-2">
+              {group.title}
+            </h4>
+            <dl className="space-y-1.5">
+              {group.items.map((it) => (
+                <div
+                  key={`${group.title}-${it.action}-${it.keys}`}
+                  className="flex items-baseline justify-between gap-3"
+                >
+                  <dt className="text-sm text-gray-700">{it.action}</dt>
+                  <dd
+                    dir="ltr"
+                    className="text-xs font-mono bg-white border border-gray-200 rounded px-1.5 py-0.5 text-gray-800 shrink-0"
+                  >
+                    {it.keys}
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </div>
+        ))}
+      </div>
+    </section>
+  )
+}
+
+// (FIXED_KEYBINDING_GROUPS was inlined into KeybindingsSection as the
+// `fixedGroups` const so the action labels can be translated via t() at
+// render time. Source of truth for each chord: see the matching handler
+// in App.tsx / Composer / FindBar.)

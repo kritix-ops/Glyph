@@ -19,7 +19,46 @@ tauri-build = { version = "2.6.1", features = [] }
 serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 log = "0.4"
-tauri = { version = "2.11.1", features = ["protocol-asset"] }
+tauri = { version = "2.11.1", features = ["protocol-asset", "tray-icon", "image-png"] }
 tauri-plugin-log = "2"
 tauri-plugin-dialog = "2"
+# Opens external URLs in the system default browser. Tauri 2's webview drops
+# plain `<a target="_blank">` clicks, so every "open in browser" link in the
+# UI routes through this plugin's `openUrl` instead. The `opener:default`
+# capability permission covers http/https/mailto/tel without per-domain scope.
+tauri-plugin-opener = "2"
+# Routes duplicate launches to focus the existing window instead of opening a
+# second one. Most useful in production after a user clicks the shortcut
+# twice; also smooths over the dev-mode rebuild flicker on Windows where the
+# old process can briefly outlive the new one.
+tauri-plugin-single-instance = "2"
+# Pseudoterminal plugin powering Phase 2.2's Raw CLI escape hatch. Lets us
+# spawn `claude` interactively (no --print) inside an embedded xterm.js so
+# every REPL feature works — interactive slash commands, OAuth login flows,
+# /init/compact/diff/etc. The npm-side counterpart is `tauri-pty`.
+tauri-plugin-pty = "0.2"
+# Persists window size and position across launches. First launch uses the
+# width/height defaults in tauri.conf.json; subsequent launches restore the
+# user's last resize automatically (no JS calls required — the plugin listens
+# to window events on the Rust side).
+tauri-plugin-window-state = "2"
 tokio = { version = "1", features = ["full"] }
+# Multi-account (Phase 0.5): each Glyph account gets its own
+# `CLAUDE_CONFIG_DIR` keyed by a v4 UUID under `accounts/<uuid>/`. The
+# UUID is never user-visible — labels and colors are stored separately
+# in `accounts.json`. `serde` feature lets the type derive into the
+# AccountsFile struct directly.
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Raw Win32 API for the atomic window resize used by the sidebar toggle.
+# Tauri's set_position + set_size are two separate `SetWindowPos` calls;
+# WebView2 paints between them, producing a visible "jump." Calling
+# `SetWindowPos` once with both new x/y AND new w/h coalesces it into a
+# single WM_WINDOWPOSCHANGED message and one paint frame.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+] }

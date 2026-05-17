@@ -1,10 +1,17 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::process::Stdio;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent,
+};
+use tauri_plugin_window_state::{AppHandleExt as _, StateFlags};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -12,6 +19,53 @@ use tokio::process::{Child, Command};
 // command can call start_kill() to terminate the spawned `claude` process.
 #[derive(Default)]
 struct ChildRegistry(Mutex<HashMap<String, Child>>);
+
+// In-memory hand-off slot for sessions being dragged/popped into a new
+// window (Option A: disjoint sessions per window). When the source window
+// invokes glyph_spawn_session_window, the session JSON is parked here
+// keyed by the new window's label; the new window's React side fetches it
+// once via glyph_take_pending_session on first mount and the entry is
+// dropped. We don't persist this — the source window has already removed
+// the session from its own state, so a crash mid-handoff loses the tab,
+// but the underlying claudeSessionId is preserved (and /resume Option A
+// can surface it back).
+#[derive(Default)]
+struct PendingSessions(Mutex<HashMap<String, Value>>);
+
+// Shared cancellation token for the sidebar resize animation. Each new
+// invocation of glyph_animate_sidebar_resize bumps the generation counter;
+// the in-flight tokio task captures its own generation at spawn time and
+// aborts as soon as the counter changes underneath it. Lets the user
+// rapid-click the toggle without two animations fighting over SetWindowPos
+// (which would visually jitter as competing target frames clash).
+#[derive(Clone, Default)]
+struct SidebarAnim {
+    generation: Arc<AtomicU32>,
+}
+
+// Pre-warmed spare window. WebView2 process startup is the dominant cost
+// in tab tear-off (~1-2s); by keeping one hidden window already mounted
+// in the background, we can CLAIM it on tear-off and the user sees the
+// window appear immediately. After claiming, we spawn a new spare async
+// so the next tear-off is also instant. Slack and Discord use this
+// pattern for sub-100ms window creation.
+//
+// Holds the label of the currently-ready spare, or None if no spare is
+// available (just consumed, or initial spawn hasn't completed yet).
+#[derive(Default)]
+struct SpareWindow(Mutex<Option<String>>);
+
+// Phase 0.3 step 3: holds the in-flight `claude auth login` child process so
+// glyph_auth_cancel_login can kill it. Only one login can be in flight at a
+// time — starting a second one cancels the first (matches every other
+// "sign-in" UX in the world). Cleared on process exit OR cancel OR the 5min
+// hard timeout. We hold a Child (not just a pid) so start_kill() works on
+// Windows where pid-based kills are racy.
+//
+// Wrapped in Arc so the supervisor task (a tokio::spawn'd future) can hold
+// its own handle to the same slot the cancel command lock-races against.
+#[derive(Default, Clone)]
+struct AuthLoginChild(Arc<Mutex<Option<Child>>>);
 
 #[derive(Serialize, Clone)]
 struct AssistantPayload {
@@ -66,6 +120,15 @@ struct ResultPayload {
     output_tokens: Option<u64>,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    // Rolling-window usage published in `result` messages on Pro/Max
+    // subscriptions (claude v2.1.80+). `used_percentage` is 0..100 within
+    // the named window; `resets_at` is a Unix epoch seconds timestamp at
+    // which the window rolls over. Absent for non-subscription accounts —
+    // the frontend hides the corresponding statusline segment when None.
+    rate_limit_five_hour_used: Option<f64>,
+    rate_limit_five_hour_resets_at: Option<i64>,
+    rate_limit_seven_day_used: Option<f64>,
+    rate_limit_seven_day_resets_at: Option<i64>,
 }
 
 #[derive(Serialize, Clone)]
@@ -84,9 +147,27 @@ async fn start_session(
     permission_mode: Option<String>,
     effort: Option<String>,
     cwd: Option<String>,
+    agent: Option<String>,
+    added_dirs: Option<Vec<String>>,
 ) -> Result<(), String> {
     tokio::spawn(async move {
-        let mut cmd = Command::new("claude");
+        // Phase 0.3 step 2: route every claude spawn through glyph_claude_command
+        // so CLAUDE_CONFIG_DIR is set to Glyph's isolated auth dir. Without this
+        // the assistant stream would use the user's global terminal credential
+        // instead of Glyph's, defeating the whole isolation goal.
+        let mut cmd = match glyph_claude_command(&app) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = app.emit(
+                    "sdk:error",
+                    ErrorPayload {
+                        session_uid: session_uid.clone(),
+                        message: format!("Failed to prepare claude command: {}", e),
+                    },
+                );
+                return;
+            }
+        };
         cmd.arg("--print")
             .arg("--output-format")
             .arg("stream-json")
@@ -107,6 +188,19 @@ async fn start_session(
             cmd.arg("--add-dir").arg(&adir);
         }
 
+        // Per-session extra directories the user added via /add-dir. Each one
+        // becomes a separate --add-dir flag so claude can read files inside
+        // them without the per-call permission prompt that --print mode can't
+        // surface. Empty/whitespace entries are skipped defensively.
+        if let Some(dirs) = added_dirs.as_ref() {
+            for d in dirs {
+                let trimmed = d.trim();
+                if !trimmed.is_empty() {
+                    cmd.arg("--add-dir").arg(trimmed);
+                }
+            }
+        }
+
         if let Some(m) = model.as_deref() {
             if !m.is_empty() {
                 cmd.arg("--model").arg(m);
@@ -120,6 +214,14 @@ async fn start_session(
         if let Some(eff) = effort.as_deref() {
             if !eff.is_empty() {
                 cmd.arg("--effort").arg(eff);
+            }
+        }
+        // Route the turn through a named subagent when the user has one
+        // selected from the palette. The frontend surfaces this as a small
+        // pill in the toolbar; clearing the pill drops the flag again.
+        if let Some(a) = agent.as_deref() {
+            if !a.is_empty() {
+                cmd.arg("--agent").arg(a);
             }
         }
         if let Some(sid) = resume_id.as_deref() {
@@ -402,6 +504,22 @@ async fn start_session(
                     let cache_creation_input_tokens = usage
                         .and_then(|u| u.get("cache_creation_input_tokens"))
                         .and_then(|v| v.as_u64());
+                    // rate_limits: Pro/Max-only; the field is absent for API-key
+                    // users, in which case every Option below ends up None and the
+                    // statusline hides the segment.
+                    let rate_limits = json.pointer("/rate_limits");
+                    let rate_limit_five_hour_used = rate_limits
+                        .and_then(|r| r.pointer("/five_hour/used_percentage"))
+                        .and_then(|v| v.as_f64());
+                    let rate_limit_five_hour_resets_at = rate_limits
+                        .and_then(|r| r.pointer("/five_hour/resets_at"))
+                        .and_then(|v| v.as_i64());
+                    let rate_limit_seven_day_used = rate_limits
+                        .and_then(|r| r.pointer("/seven_day/used_percentage"))
+                        .and_then(|v| v.as_f64());
+                    let rate_limit_seven_day_resets_at = rate_limits
+                        .and_then(|r| r.pointer("/seven_day/resets_at"))
+                        .and_then(|v| v.as_i64());
                     let _ = app.emit(
                         "sdk:result",
                         ResultPayload {
@@ -414,6 +532,10 @@ async fn start_session(
                             output_tokens,
                             cache_read_input_tokens,
                             cache_creation_input_tokens,
+                            rate_limit_five_hour_used,
+                            rate_limit_five_hour_resets_at,
+                            rate_limit_seven_day_used,
+                            rate_limit_seven_day_resets_at,
                         },
                     );
                 }
@@ -476,19 +598,40 @@ async fn save_pasted_image(
 // Persist the React `sessions` array as JSON in app-local-data so tabs and
 // message history survive an app restart. Atomic write via temp + rename so a
 // crash during write doesn't leave a corrupt file.
-fn state_file_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+//
+// Per-window scoping (Option A — disjoint sessions per Glyph window): the
+// caller's window label namespaces the file. The first window keeps using
+// the legacy `state.json` path so existing user data isn't orphaned;
+// additional windows write to `state-<label>.json`. Tauri injects the
+// `webview` argument automatically — JS doesn't pass anything new.
+fn state_file_path_for(
+    app: &tauri::AppHandle,
+    label: &str,
+) -> Result<std::path::PathBuf, String> {
     let mut dir = app
         .path()
         .app_local_data_dir()
         .map_err(|e| format!("no app data dir: {}", e))?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {}", e))?;
-    dir.push("state.json");
+    if label == "main" {
+        dir.push("state.json");
+    } else {
+        // Sanitize the label so it can't escape the directory. Labels are
+        // generated server-side (timestamp-based) so this is belt-and-
+        // suspenders, not the primary defense.
+        let safe: String = label
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        dir.push(format!("state-{}.json", safe));
+    }
     Ok(dir)
 }
 
 #[tauri::command]
-async fn load_sessions(app: tauri::AppHandle) -> Result<Value, String> {
-    let path = state_file_path(&app)?;
+async fn load_sessions(webview: tauri::WebviewWindow) -> Result<Value, String> {
+    let label = webview.label().to_string();
+    let path = state_file_path_for(webview.app_handle(), &label)?;
     if !path.exists() {
         return Ok(Value::Array(vec![]));
     }
@@ -497,8 +640,12 @@ async fn load_sessions(app: tauri::AppHandle) -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn save_sessions(app: tauri::AppHandle, sessions: Value) -> Result<(), String> {
-    let path = state_file_path(&app)?;
+async fn save_sessions(
+    webview: tauri::WebviewWindow,
+    sessions: Value,
+) -> Result<(), String> {
+    let label = webview.label().to_string();
+    let path = state_file_path_for(webview.app_handle(), &label)?;
     let serialized =
         serde_json::to_string(&sessions).map_err(|e| format!("serialize failed: {}", e))?;
     let mut tmp = path.clone();
@@ -506,6 +653,419 @@ async fn save_sessions(app: tauri::AppHandle, sessions: Value) -> Result<(), Str
     std::fs::write(&tmp, serialized).map_err(|e| format!("write failed: {}", e))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("rename failed: {}", e))?;
     Ok(())
+}
+
+// Composer history persistence. Single JSON file at
+// `app_local_data_dir/history.json` keyed by workspace path:
+//
+//   {
+//     "version": 1,
+//     "workspaces": {
+//       "C:\\Projects\\foo": [
+//         { "text": "!ls", "at": 1734000000000 },
+//         { "text": "explain this code", "at": 1734000005000 }
+//       ]
+//     }
+//   }
+//
+// The frontend owns the schema. Backend just round-trips the value with
+// atomic temp+rename so a crash mid-write can't corrupt history. Read
+// returns null when the file doesn't exist (first launch); the frontend
+// hydrates an empty map. We do NOT shard per-workspace because the total
+// expected size (a few hundred KB at saturation) is fine for one file and
+// keeps the failure surface (read errors, parse errors) consolidated.
+fn history_file_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let mut dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("no app data dir: {}", e))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {}", e))?;
+    dir.push("history.json");
+    Ok(dir)
+}
+
+#[tauri::command]
+async fn load_history(app: tauri::AppHandle) -> Result<Option<Value>, String> {
+    let path = history_file_path(&app)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let s = std::fs::read_to_string(&path).map_err(|e| format!("read failed: {}", e))?;
+    if s.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_str::<Value>(&s)
+        .map(Some)
+        .map_err(|e| format!("parse failed: {}", e))
+}
+
+#[tauri::command]
+async fn save_history(app: tauri::AppHandle, history: Value) -> Result<(), String> {
+    let path = history_file_path(&app)?;
+    let serialized =
+        serde_json::to_string(&history).map_err(|e| format!("serialize failed: {}", e))?;
+    let mut tmp = path.clone();
+    tmp.set_extension("json.tmp");
+    std::fs::write(&tmp, serialized).map_err(|e| format!("write failed: {}", e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("rename failed: {}", e))?;
+    Ok(())
+}
+
+// Warm a hidden spare WebviewWindow that we can CLAIM instantly on the
+// next tab tear-off. Called from setup (initial spare) and from
+// glyph_spawn_session_window (replacement spare after claiming).
+//
+// The spare is built hidden — `visible(false)` — so it doesn't flicker
+// onto the user's screen at startup or after a tear-off. The label is a
+// session-* timestamp so the existing capability matchers (which already
+// allow `session-*`) cover it. We stash the label in SpareWindow state
+// for the spawn command to read.
+fn warm_spare_window(app: &AppHandle) -> Result<String, String> {
+    let label = format!("session-{}", timestamp_ms());
+    eprintln!("[glyph spare] warming new spare window with label {}", label);
+    let w = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("index.html".into()))
+        .title("Glyph")
+        .inner_size(900.0, 700.0)
+        .resizable(true)
+        .visible(false)
+        .build()
+        .map_err(|e| format!("warm_spare_window: build failed: {}", e))?;
+    // Belt-and-braces: explicit hide() after build, in case some plugin
+    // (e.g. window-state) ever restores visibility from a saved state
+    // for this label. Costs nothing if the window is already hidden.
+    let _ = w.hide();
+    let spare: tauri::State<SpareWindow> = app.state();
+    *spare
+        .0
+        .lock()
+        .map_err(|e| format!("spare lock poisoned: {}", e))? = Some(label.clone());
+    Ok(label)
+}
+
+// Pop a Glyph window with a single session (Option A drag-out behavior).
+// Reuses a pre-warmed spare when available for instant appearance;
+// otherwise builds a fresh window (~1-2s WebView2 cold-start). Either
+// path positions the window so the cursor lands over its tab strip and
+// hands the OS the WM_NCLBUTTONDOWN drag handoff so the window follows
+// the user's still-pressed mouse button until release.
+//
+// Session handoff: payload is stashed in PendingSessions keyed by the
+// window's label. Fresh windows pick it up via glyph_take_pending_session
+// on mount. Claimed spares are already mounted — they get a
+// `glyph:reload-session` event so their React listener inflates the
+// payload into the existing sessions array.
+//
+// We DON'T touch the source window's state here. The frontend is expected
+// to remove the dragged session from its own sessions array immediately so
+// the user sees the tab vanish; if the spawn fails, the frontend reports
+// the error and can put the session back.
+// `size` is the source window's CURRENT inner size in physical pixels,
+// read from JS via `getCurrentWebviewWindow().innerSize()`. Passing it
+// per-spawn (rather than baking a default into the spare) is how we
+// honor the "new window should match the size of the one I tore it
+// from" UX — without it the spare's build-time 900x700 leaks through
+// and the popped window appears at the wrong size.
+#[tauri::command]
+async fn glyph_spawn_session_window(
+    app: AppHandle,
+    payload: Value,
+    position: Option<(f64, f64)>,
+    size: Option<(u32, u32)>,
+) -> Result<String, String> {
+    let _ = position; // JS-passed coords are stale; OS cursor read used below.
+    eprintln!(
+        "[glyph window] glyph_spawn_session_window ENTRY — size={:?}",
+        size
+    );
+
+    // Phase 1 — pick a label. Reuse the spare if one's warm; else fall back
+    // to creating one fresh.
+    let spare: tauri::State<SpareWindow> = app.state();
+    let claimed_label: Option<String> = spare
+        .0
+        .lock()
+        .map_err(|e| format!("spare lock poisoned: {}", e))?
+        .take();
+    let is_claim = claimed_label.is_some();
+    let label = match claimed_label {
+        Some(l) => {
+            eprintln!("[glyph spare] CLAIMING pre-warmed spare {}", l);
+            l
+        }
+        None => {
+            let l = format!("session-{}", timestamp_ms());
+            eprintln!("[glyph spare] no spare ready — slow path, building fresh {}", l);
+            l
+        }
+    };
+
+    // Phase 2 — stash the session payload so the destination window can
+    // pull it in via glyph_take_pending_session.
+    let pending: tauri::State<PendingSessions> = app.state();
+    pending
+        .0
+        .lock()
+        .map_err(|e| format!("pending lock poisoned: {}", e))?
+        .insert(label.clone(), payload);
+
+    // Phase 3 — get a handle to the destination window. Both paths
+    // (claimed spare or fresh build) come out with the spare's 900x700
+    // build-time default; Phase 3b resizes both uniformly via set_size
+    // with a PhysicalSize, which is the only DPI-correct path. We
+    // deliberately do NOT pass `target_size` into the builder's
+    // `inner_size()` because that helper takes LOGICAL pixels — passing
+    // physical values would render the window at scale^2 of the right
+    // size on any >1.0x DPI monitor.
+    let fallback_size = (900u32, 700u32);
+    let target_size = size.unwrap_or(fallback_size);
+    let new_window = if is_claim {
+        match app.get_webview_window(&label) {
+            Some(w) => w,
+            None => {
+                // Spare was supposed to be there but isn't — fall through
+                // to building fresh to keep the user's tear-off working.
+                eprintln!("[glyph spare] CLAIMED label {} not found — rebuilding fresh", label);
+                WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
+                    .title("Glyph")
+                    .inner_size(900.0, 700.0)
+                    .resizable(true)
+                    .visible(false)
+                    .build()
+                    .map_err(|e| {
+                        if let Ok(mut p) = pending.0.lock() {
+                            p.remove(&label);
+                        }
+                        format!("WebviewWindowBuilder failed: {}", e)
+                    })?
+            }
+        }
+    } else {
+        WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
+            .title("Glyph")
+            .inner_size(900.0, 700.0)
+            .resizable(true)
+            .visible(false)
+            .build()
+            .map_err(|e| {
+                if let Ok(mut p) = pending.0.lock() {
+                    p.remove(&label);
+                }
+                format!("WebviewWindowBuilder failed: {}", e)
+            })?
+    };
+
+    // Phase 3b — uniform resize to the source window's physical inner
+    // size, BEFORE show(), so the user never sees the build-time 900x700
+    // intermediate state. PhysicalSize is DPI-correct on any scale.
+    {
+        use tauri::PhysicalSize;
+        let want = PhysicalSize::new(target_size.0, target_size.1);
+        if let Err(e) = new_window.set_size(want) {
+            eprintln!("[glyph window] set_size failed: {}", e);
+        } else {
+            eprintln!(
+                "[glyph window] resized to {}x{} (source-matched)",
+                target_size.0, target_size.1
+            );
+        }
+    }
+
+    // Phase 4 — position. Pop-out fires on the source window's `dragend`
+    // (mouse released outside the window), so by the time we get here
+    // the cursor is at the user's release point. Anchor the window so
+    // the cursor lands in the title-bar area (15 logical px in from
+    // top-left) — small enough that the window still appears "right
+    // where I released" but big enough that the user has a visible
+    // grab handle. Then clamp to the primary monitor so a release near
+    // the right or bottom edge of the screen doesn't push most of the
+    // window off-screen and make it look like nothing happened.
+    match app.cursor_position() {
+        Ok(cursor) => {
+            let scale = new_window.scale_factor().unwrap_or(1.0);
+            let anchor = (15.0 * scale) as i32;
+            let mut x = (cursor.x as i32) - anchor;
+            let mut y = (cursor.y as i32) - anchor;
+            let pre_clamp = (x, y);
+            if let Ok(Some(mon)) = app.primary_monitor() {
+                let mp = mon.position();
+                let ms = mon.size();
+                // Right/bottom clamp: don't let the window extend past
+                // the monitor. .max(mp.x/y) guards the rare case where
+                // target_size > monitor size — we'd rather clip the
+                // bottom-right than wrap to negative coords.
+                let max_x = mp.x + (ms.width as i32) - (target_size.0 as i32);
+                let max_y = mp.y + (ms.height as i32) - (target_size.1 as i32);
+                x = x.clamp(mp.x, max_x.max(mp.x));
+                y = y.clamp(mp.y, max_y.max(mp.y));
+            }
+            let pos = PhysicalPosition::new(x, y);
+            eprintln!(
+                "[glyph window] positioning at release — cursor=({:.0},{:.0}) anchor={} pre_clamp={:?} final={:?}",
+                cursor.x, cursor.y, anchor, pre_clamp, pos
+            );
+            if let Err(e) = new_window.set_position(pos) {
+                eprintln!("[glyph window] set_position failed: {}", e);
+            }
+        }
+        Err(e) => {
+            eprintln!("[glyph window] cursor_position failed: {} — using default position", e);
+        }
+    }
+
+    // Phase 5 — for claimed spares, tell the running React to reload
+    // its session from the pending bucket BEFORE we show the window, so
+    // the user doesn't see an empty placeholder flash. The spare's React
+    // mount-effect already set up a listener for glyph:reload-session.
+    if is_claim {
+        if let Err(e) = new_window.emit("glyph:reload-session", &label) {
+            eprintln!("[glyph spare] emit reload-session failed: {}", e);
+        }
+    }
+
+    // Phase 6 — show and focus.
+    if let Err(e) = new_window.show() {
+        eprintln!("[glyph window] show failed: {}", e);
+    }
+    if let Err(e) = new_window.set_focus() {
+        eprintln!("[glyph window] set_focus failed: {}", e);
+    }
+
+    // Phase 6b — follow-cursor loop. Drives the Chrome/Firefox/Edge-
+    // style tab-tear-off feel where the new window tracks the still-
+    // held cursor until the user releases the mouse. We can't use
+    // start_dragging() during the source's HTML5 DoDragDrop (cursor
+    // is OS-captured), so we manually call set_position at 60Hz and
+    // exit on Win32 GetAsyncKeyState reporting LBUTTON up.
+    //
+    // 100ms grace period before checking the button — the JS-side
+    // pipeline (poll fires → IPC → spawn → set_size → show → loop
+    // start) typically takes 30-80ms, and on the very first tick
+    // GetAsyncKeyState can occasionally report "up" while the OS is
+    // still tearing down the source's drag state. Waiting 100ms
+    // before listening avoids a false-positive exit before the user
+    // even sees a single follow frame.
+    //
+    // Windows-only — VK_LBUTTON polling needs Win32. Other platforms
+    // get release-spawn behavior from Phase 4 (window already at
+    // cursor's dragend position).
+    #[cfg(windows)]
+    {
+        let follow_window = new_window.clone();
+        let follow_app = app.clone();
+        let follow_label = label.clone();
+        let follow_target = target_size;
+        tokio::spawn(async move {
+            use std::time::{Duration, Instant};
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                GetAsyncKeyState, VK_LBUTTON,
+            };
+            let started = Instant::now();
+            let grace = Duration::from_millis(100);
+            let max = Duration::from_secs(10);
+            let mut ticks: u64 = 0;
+            eprintln!("[glyph window follow] {} — loop started", follow_label);
+            loop {
+                if started.elapsed() > grace {
+                    // High bit (0x8000) set while the button is down.
+                    let state = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) };
+                    if (state as u16) & 0x8000 == 0 {
+                        eprintln!(
+                            "[glyph window follow] {} — button released after {} ticks, stopping",
+                            follow_label, ticks
+                        );
+                        break;
+                    }
+                }
+                if started.elapsed() > max {
+                    eprintln!(
+                        "[glyph window follow] {} — 10s timeout, stopping after {} ticks",
+                        follow_label, ticks
+                    );
+                    break;
+                }
+                if let Ok(cursor) = follow_app.cursor_position() {
+                    let scale = follow_window.scale_factor().unwrap_or(1.0);
+                    let anchor = (15.0 * scale) as i32;
+                    let mut x = (cursor.x as i32) - anchor;
+                    let mut y = (cursor.y as i32) - anchor;
+                    // Clamp to primary monitor so the window can't be
+                    // dragged entirely off-screen by accident.
+                    if let Ok(Some(mon)) = follow_app.primary_monitor() {
+                        let mp = mon.position();
+                        let ms = mon.size();
+                        let max_x =
+                            mp.x + (ms.width as i32) - (follow_target.0 as i32);
+                        let max_y =
+                            mp.y + (ms.height as i32) - (follow_target.1 as i32);
+                        x = x.clamp(mp.x, max_x.max(mp.x));
+                        y = y.clamp(mp.y, max_y.max(mp.y));
+                    }
+                    let _ = follow_window.set_position(PhysicalPosition::new(x, y));
+                }
+                ticks += 1;
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            }
+        });
+    }
+
+    // Register a window-destroyed listener so when the user closes this
+    // popped-out window, its per-window state file gets cleaned up. The
+    // main window is never registered here so state.json always sticks
+    // around. We use the label captured in this closure rather than
+    // querying the window at destroy time — the window handle is gone
+    // by then.
+    let cleanup_app = app.clone();
+    let cleanup_label = label.clone();
+    new_window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            if cleanup_label == "main" {
+                return;
+            }
+            match state_file_path_for(&cleanup_app, &cleanup_label) {
+                Ok(path) if path.exists() => {
+                    match std::fs::remove_file(&path) {
+                        Ok(()) => eprintln!(
+                            "[glyph spare] cleaned up state file for closed window {}",
+                            cleanup_label
+                        ),
+                        Err(e) => eprintln!(
+                            "[glyph spare] state cleanup failed for {}: {}",
+                            cleanup_label, e
+                        ),
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Phase 7 — warm a fresh spare async so the next tear-off is still
+    // instant. Fire-and-forget; failure here doesn't affect the current
+    // tear-off's user experience.
+    let app_clone = app.clone();
+    tokio::spawn(async move {
+        if let Err(e) = warm_spare_window(&app_clone) {
+            eprintln!("[glyph spare] replacement warm failed: {}", e);
+        }
+    });
+
+    Ok(label)
+}
+
+// Called once by a freshly-spawned window to retrieve the session it was
+// opened with. Subsequent calls return None — the slot is single-use.
+#[tauri::command]
+async fn glyph_take_pending_session(
+    app: AppHandle,
+    label: String,
+) -> Result<Option<Value>, String> {
+    let pending: tauri::State<PendingSessions> = app.state();
+    let val = pending
+        .0
+        .lock()
+        .map_err(|e| format!("pending lock poisoned: {}", e))?
+        .remove(&label);
+    Ok(val)
 }
 
 // Workspace persistence. Stored as a plain UTF-8 file so it is independent of
@@ -898,11 +1458,2924 @@ async fn cancel_session(app: AppHandle, session_uid: String) -> Result<(), Strin
     Ok(())
 }
 
+// Mirror of the JSON `claude auth status` emits. camelCase on both sides so
+// the same struct round-trips: Deserialize reads claude's stdout, Serialize
+// hands it to the frontend without renaming.
+//
+// `#[serde(default)]` + `Default` derive lets the struct deserialize even if
+// some fields are absent — when the user is logged out, claude may emit just
+// `{"loggedIn": false}` without the other keys.
+#[derive(Default, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase", default)]
+struct AuthStatus {
+    logged_in: bool,
+    auth_method: Option<String>,
+    api_provider: Option<String>,
+    email: Option<String>,
+    org_id: Option<String>,
+    org_name: Option<String>,
+    subscription_type: Option<String>,
+}
+
+// Read `window.rememberWindowState` from glyph-settings.json BEFORE the
+// tauri::Builder is constructed. `tauri_plugin_window_state::Builder`
+// reads its `with_denylist` at register time and uses it inside the
+// window-creation hook, which fires before `setup` runs — so we can't
+// use the AppHandle-based `glyph_settings_path` here. Path resolution
+// matches Tauri 2's `app_local_data_dir` for our bundle identifier
+// `dev.glyph.app` per-OS. Falls back to `true` (DEFAULT_WINDOW value)
+// on any I/O / parse error so a freshly-installed Glyph keeps the
+// historical "remember" behavior by default. 256 KB read cap is
+// belt-and-braces against a corrupt-on-disk file blowing memory; the
+// real file is < 4 KB.
+fn read_remember_window_state_at_boot() -> bool {
+    const IDENTIFIER: &str = "dev.glyph.app";
+    const FILENAME: &str = "glyph-settings.json";
+    const MAX_BYTES: u64 = 256 * 1024;
+    const DEFAULT_REMEMBER: bool = true;
+
+    let root: Option<std::path::PathBuf> = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| {
+            let mut p = std::path::PathBuf::from(h);
+            p.push("Library");
+            p.push("Application Support");
+            p
+        })
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| {
+                    let mut p = std::path::PathBuf::from(h);
+                    p.push(".local");
+                    p.push("share");
+                    p
+                })
+            })
+    };
+    let Some(mut path) = root else {
+        eprintln!(
+            "[glyph window-state boot] no data-dir env var found - defaulting remember=true"
+        );
+        return DEFAULT_REMEMBER;
+    };
+    path.push(IDENTIFIER);
+    path.push(FILENAME);
+    if !path.exists() {
+        eprintln!(
+            "[glyph window-state boot] no settings file at {} - defaulting remember=true",
+            path.display()
+        );
+        return DEFAULT_REMEMBER;
+    }
+    match std::fs::metadata(&path) {
+        Ok(m) if m.len() > MAX_BYTES => {
+            eprintln!(
+                "[glyph window-state boot] settings file too large ({} bytes) - defaulting remember=true",
+                m.len()
+            );
+            return DEFAULT_REMEMBER;
+        }
+        Err(e) => {
+            eprintln!(
+                "[glyph window-state boot] metadata error: {} - defaulting remember=true",
+                e
+            );
+            return DEFAULT_REMEMBER;
+        }
+        _ => {}
+    }
+    let content = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "[glyph window-state boot] read error: {} - defaulting remember=true",
+                e
+            );
+            return DEFAULT_REMEMBER;
+        }
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(&content) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!(
+                "[glyph window-state boot] parse error: {} - defaulting remember=true",
+                e
+            );
+            return DEFAULT_REMEMBER;
+        }
+    };
+    let value = parsed
+        .get("window")
+        .and_then(|w| w.get("rememberWindowState"))
+        .and_then(|b| b.as_bool())
+        .unwrap_or(DEFAULT_REMEMBER);
+    eprintln!(
+        "[glyph window-state boot] rememberWindowState={} (from {})",
+        value,
+        path.display()
+    );
+    value
+}
+
+// Glyph-level user settings (theme, focus mode, font size, etc.) persisted to
+// `app_local_data_dir/glyph-settings.json`. Schema is whatever the frontend
+// hands us — we store as a JSON string so Glyph can evolve the shape without
+// Rust changes. Atomic write via tmp+rename keeps the file consistent if the
+// app crashes mid-write.
+fn glyph_settings_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let mut dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("no app local data dir: {}", e))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("could not create app local data dir: {}", e))?;
+    dir.push("glyph-settings.json");
+    Ok(dir)
+}
+
+#[tauri::command]
+async fn load_glyph_settings(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    let path = glyph_settings_path(&app)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| format!("could not read {}: {}", path.display(), e))?;
+    Ok(Some(content))
+}
+
+#[tauri::command]
+async fn save_glyph_settings(app: tauri::AppHandle, json: String) -> Result<(), String> {
+    // Direct write rather than tmp+rename. The settings file is tiny (low
+    // probability of being interrupted mid-write) and recoverable (a corrupt
+    // file falls back to DEFAULT_GLYPH_SETTINGS on the next load). Atomic
+    // rename was racing on Windows when two saves fired concurrently (e.g.
+    // React StrictMode's double-invocation in dev): both renames raced on the
+    // same tmp file, the second failed with ERROR_FILE_NOT_FOUND.
+    let path = glyph_settings_path(&app)?;
+    tokio::fs::write(&path, json.as_bytes())
+        .await
+        .map_err(|e| format!("could not write {}: {}", path.display(), e))?;
+    Ok(())
+}
+
+// Epoch-ms suffix for settings backups. Chosen over a chrono ISO string
+// to avoid pulling a new dep just for filenames — milliseconds since
+// 1970 sort lexicographically AND chronologically, which is enough for
+// recovery use cases (the user typically only cares about the latest
+// backup). Returns 0 on the (impossible-in-practice) case of system
+// clock being before the unix epoch.
+fn settings_backup_suffix() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+// Rename the current settings file to a sibling backup. Used when the
+// JSON on disk fails to parse — the frontend calls this before falling
+// back to DEFAULT_GLYPH_SETTINGS so the corrupted state is preserved
+// for inspection. Returns the absolute path of the backup as a string
+// (for logging). No-ops gracefully if the source doesn't exist.
+#[tauri::command]
+async fn glyph_backup_corrupt_settings(
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    let path = glyph_settings_path(&app)?;
+    if !path.exists() {
+        return Ok(String::new());
+    }
+    let backup = path.with_file_name(format!(
+        "glyph-settings.corrupt-{}.json",
+        settings_backup_suffix()
+    ));
+    tokio::fs::rename(&path, &backup)
+        .await
+        .map_err(|e| format!("could not rename corrupt settings: {}", e))?;
+    eprintln!(
+        "[glyph settings] corrupt-file backup written to {}",
+        backup.display()
+    );
+    Ok(backup.display().to_string())
+}
+
+// Copy the current settings file to a sibling backup before an
+// incompatible schema migration. We COPY rather than rename so the
+// running app still has a readable source for the in-memory upgrade —
+// the frontend then writes the migrated value over the original via the
+// normal save_glyph_settings path.
+#[tauri::command]
+async fn glyph_backup_settings_for_migration(
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    let path = glyph_settings_path(&app)?;
+    if !path.exists() {
+        return Ok(String::new());
+    }
+    let backup = path.with_file_name(format!(
+        "glyph-settings.backup-{}.json",
+        settings_backup_suffix()
+    ));
+    tokio::fs::copy(&path, &backup)
+        .await
+        .map_err(|e| format!("could not copy settings for migration: {}", e))?;
+    eprintln!(
+        "[glyph settings] migration backup written to {}",
+        backup.display()
+    );
+    Ok(backup.display().to_string())
+}
+
+// In-app reset (counterpart to the --reset-settings CLI flag): rename
+// the current file aside so the next load resolves to defaults. Used by
+// the "Reset all" button in the SettingsView. The user can still recover
+// their previous config from the timestamped sibling on disk.
+#[tauri::command]
+async fn glyph_reset_settings_now(
+    app: tauri::AppHandle,
+) -> Result<String, String> {
+    let path = glyph_settings_path(&app)?;
+    if !path.exists() {
+        return Ok(String::new());
+    }
+    let backup = path.with_file_name(format!(
+        "glyph-settings.reset-backup-{}.json",
+        settings_backup_suffix()
+    ));
+    tokio::fs::rename(&path, &backup)
+        .await
+        .map_err(|e| format!("could not rename settings on reset: {}", e))?;
+    eprintln!(
+        "[glyph settings] reset backup written to {}",
+        backup.display()
+    );
+    Ok(backup.display().to_string())
+}
+
+// Phase 2.5 "chat-prompt" backend: spawns claude in --print text mode with a
+// single prompt, captures stdout, returns it. Used by Glyph-native command
+// modals (e.g. /init) that need claude to do an intelligent task in the
+// background and want the response as plain text. Not streaming — the caller
+// awaits completion. Errors surface as the Result's Err arm.
+//
+// Pattern: claude is the engine, Glyph composes the prompt + presents the
+// result in its own UI. No file side-effects performed here; the caller
+// writes whatever output it wants via `write_file` so the same primitive
+// works for any one-shot claude-driven command.
+#[tauri::command]
+async fn glyph_oneshot_prompt(
+    app: AppHandle,
+    prompt: String,
+    cwd: Option<String>,
+    model: Option<String>,
+) -> Result<String, String> {
+    // Phase 0.3 step 2: isolated auth dir applies here too — oneshot prompts
+    // run under Glyph's credential, not the user's global one.
+    let mut cmd = glyph_claude_command(&app)?;
+    cmd.arg("--print")
+        .arg("--output-format")
+        .arg("text")
+        .arg("--no-session-persistence");
+    if let Some(c) = cwd.as_deref() {
+        if !c.is_empty() {
+            cmd.current_dir(c);
+        }
+    }
+    if let Some(m) = model.as_deref() {
+        if !m.is_empty() {
+            cmd.arg("--model").arg(m);
+        }
+    }
+    cmd.arg(&prompt);
+
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| format!("failed to spawn claude: {}", e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "claude exited with code {:?}: {}",
+            output.status.code(),
+            stderr.trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+// List every session metadata file under ~/.claude/sessions/. Used by
+// /resume Option A — surfaces sessions claude knows about (including ones
+// that started in a terminal outside Glyph), which complements Option C
+// (Glyph-archived sessions).
+//
+// Schema verified 2026-05-15 against Yoav's machine: each file is named
+// by pid (e.g. 10152.json) and contains a single JSON object with
+// `sessionId`, `cwd`, `startedAt`, `pid`, `version`, `kind`, `entrypoint`.
+// We don't read the conversation history here (~/.claude/history.jsonl)
+// because parsing 41 KB of JSONL just to derive a preview line per session
+// is heavier than the value — we'd rather return fast metadata and let
+// the picker show "claude session" with no preview than block on parsing.
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeSessionMeta {
+    session_id: Option<String>,
+    cwd: Option<String>,
+    started_at: Option<i64>,
+    pid: Option<i64>,
+    version: Option<String>,
+    kind: Option<String>,
+    entrypoint: Option<String>,
+    // The file we read. Useful for debugging / opening directly later.
+    source_path: String,
+}
+
+#[tauri::command]
+async fn glyph_list_claude_sessions(
+    app: tauri::AppHandle,
+) -> Result<Vec<ClaudeSessionMeta>, String> {
+    let home = app
+        .path()
+        .home_dir()
+        .map_err(|e| format!("no home dir: {}", e))?;
+    let sessions_dir = home.join(".claude").join("sessions");
+    if !sessions_dir.exists() {
+        // No sessions directory means the user hasn't run claude yet.
+        // Empty result, not an error — the picker shows the right empty
+        // state instead of a scary message.
+        return Ok(Vec::new());
+    }
+    let read = std::fs::read_dir(&sessions_dir)
+        .map_err(|e| format!("read_dir failed: {}", e))?;
+    let mut out: Vec<ClaudeSessionMeta> = Vec::new();
+    for entry in read.flatten() {
+        let path = entry.path();
+        // Only consider *.json files. Anything else is foreign content
+        // (cache subdirs, etc.) that we won't parse to avoid spurious
+        // errors.
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(_) => continue, // skip unreadable files
+        };
+        let parsed: Value = match serde_json::from_str(&content) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let mut meta = ClaudeSessionMeta {
+            source_path: path.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        meta.session_id = parsed
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        meta.cwd = parsed
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        meta.started_at = parsed.get("startedAt").and_then(|v| v.as_i64());
+        meta.pid = parsed.get("pid").and_then(|v| v.as_i64());
+        meta.version = parsed
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        meta.kind = parsed
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        meta.entrypoint = parsed
+            .get("entrypoint")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        // Skip entries with no sessionId — they're not resumable.
+        if meta.session_id.is_some() {
+            out.push(meta);
+        }
+    }
+    // Sort by startedAt descending so the most recent session comes first.
+    out.sort_by(|a, b| b.started_at.unwrap_or(0).cmp(&a.started_at.unwrap_or(0)));
+    Ok(out)
+}
+
+// Resolve and return the absolute path to the current user's `~/.claude/`
+// directory. Verified 2026-05-15: claude stores its config under this
+// dotfile on Windows too (not %APPDATA%) — settings.json, skills/,
+// plugins/, sessions/, history.jsonl all live here. Frontend filesystem-
+// editor commands (/config, /skills-editor, /plugin) prepend this to
+// their target paths before passing to read_file / write_file / etc.
+//
+// Security (rule 13): we only return the joined .claude path, NOT a
+// caller-controlled path. The frontend may concatenate its own relative
+// segments client-side; existing read_file / write_file already accept
+// arbitrary paths so additional traversal checks here would not gain us
+// anything — the trust boundary is the Tauri invoke surface itself.
+#[tauri::command]
+async fn glyph_claude_home(app: tauri::AppHandle) -> Result<String, String> {
+    let home = app
+        .path()
+        .home_dir()
+        .map_err(|e| format!("no home dir: {}", e))?;
+    let claude = home.join(".claude");
+    if !claude.exists() {
+        return Err(format!(
+            "~/.claude/ not found at {} — is claude installed?",
+            claude.display()
+        ));
+    }
+    Ok(claude.to_string_lossy().to_string())
+}
+
+// Open a remote URL in the user's default browser. Used by the
+// external-shortcut slash commands (/upgrade, /privacy-settings, /desktop,
+// /mobile, etc.) — these are pure navigation actions that delegate to the
+// OS rather than rendering anything inside Glyph.
+//
+// Security (CLAUDE.md rule 13): we strictly validate the scheme to refuse
+// anything other than https/http. Glyph never crafts these URLs from
+// user-supplied text — they come from a hard-coded constant table in the
+// frontend — but defense in depth: a future bug that feeds an attacker
+// path into here should not be able to launch arbitrary protocol handlers
+// (e.g. `file://`, `javascript:`, `cmd://`).
+#[tauri::command]
+async fn glyph_open_url(url: String) -> Result<(), String> {
+    let scheme_ok = url.starts_with("https://") || url.starts_with("http://");
+    if !scheme_ok {
+        return Err(format!(
+            "refused to open URL with non-http(s) scheme: {}",
+            url.chars().take(40).collect::<String>()
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // `cmd /c start "" "<url>"` — same pattern as open_with_default_app,
+        // empty quoted title arg required so the URL isn't mis-parsed as
+        // the window title.
+        std::process::Command::new("cmd")
+            .args(["/c", "start", "", &url])
+            .spawn()
+            .map_err(|e| format!("start failed: {}", e))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("open failed: {}", e))?;
+        return Ok(());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&url)
+            .spawn()
+            .map_err(|e| format!("xdg-open failed: {}", e))?;
+        Ok(())
+    }
+}
+
+// Git branch listing for /branch. Returns every local + remote branch the
+// workspace knows about plus which one is currently checked out. We use
+// `git branch -a --format=...` (porcelain-ish) instead of parsing the
+// human-readable `git branch` output: it gives us stable field separation
+// so a branch with whitespace can't poison the parse.
+//
+// Fields requested:
+//   %(refname:short)       — short ref name (e.g. main, origin/main)
+//   %(HEAD)                — '*' if this is HEAD, ' ' otherwise
+//   %(upstream:short)      — upstream tracking branch, if any
+//   %(committerdate:iso)   — last commit date for sorting / display
+//
+// We split on a tab between fields so spaces inside any field don't
+// confuse the parser.
+#[derive(Serialize, Clone)]
+struct GitBranch {
+    name: String,
+    is_current: bool,
+    is_remote: bool,
+    upstream: Option<String>,
+    last_commit_date: String,
+}
+
+#[derive(Serialize, Clone)]
+struct GitBranchesResult {
+    branches: Vec<GitBranch>,
+    current: Option<String>,
+}
+
+#[tauri::command]
+async fn glyph_git_branches(cwd: Option<String>) -> Result<GitBranchesResult, String> {
+    let workdir = cwd.unwrap_or_default();
+    if workdir.is_empty() {
+        return Err("No workspace selected — pick one in the status bar first.".to_string());
+    }
+    let format = "%(refname:short)\t%(HEAD)\t%(upstream:short)\t%(committerdate:iso)";
+    let output = Command::new("git")
+        .current_dir(&workdir)
+        .arg("branch")
+        .arg("-a")
+        .arg("--format")
+        .arg(format)
+        .output()
+        .await
+        .map_err(|e| format!("Failed to spawn `git`: {} (is git on PATH?)", e))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git branch failed (exit {:?}): {}",
+            output.status.code(),
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut branches: Vec<GitBranch> = Vec::new();
+    let mut current: Option<String> = None;
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.is_empty() {
+            continue;
+        }
+        let name = parts[0].to_string();
+        // The "*" comes through as "*" for the HEAD branch and "" otherwise.
+        let is_current = parts.get(1).map(|s| s.trim() == "*").unwrap_or(false);
+        let upstream = parts
+            .get(2)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let last_commit_date = parts
+            .get(3)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let is_remote = name.starts_with("remotes/") || name.contains('/');
+        if is_current {
+            current = Some(name.clone());
+        }
+        branches.push(GitBranch {
+            name,
+            is_current,
+            is_remote,
+            upstream,
+            last_commit_date,
+        });
+    }
+    Ok(GitBranchesResult { branches, current })
+}
+
+// Switch the workspace to a given branch. Used by /branch when the user
+// picks a branch from the list. Returns the same `GitDiffResult`-style
+// shape so the frontend can render a Pattern B card with the checkout's
+// stdout/stderr (interesting: git checkout prints "Switched to branch X"
+// or any conflict warnings to stderr).
+#[tauri::command]
+async fn glyph_git_checkout(cwd: Option<String>, branch: String) -> Result<GitDiffResult, String> {
+    let workdir = cwd.unwrap_or_default();
+    if workdir.is_empty() {
+        return Err("No workspace selected — pick one in the status bar first.".to_string());
+    }
+    if branch.trim().is_empty() {
+        return Err("Empty branch name.".to_string());
+    }
+    let output = Command::new("git")
+        .current_dir(&workdir)
+        .arg("checkout")
+        .arg(&branch)
+        .output()
+        .await
+        .map_err(|e| format!("Failed to spawn `git`: {}", e))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let exit_code = output.status.code().unwrap_or(-1);
+    Ok(GitDiffResult {
+        stdout,
+        stderr,
+        exit_code,
+        command: format!("git checkout {}", branch),
+    })
+}
+
+// Cheap "what branch am I on?" lookup for the statusline. Cheaper than
+// glyph_git_branches (single git invocation, no parsing) so the polling
+// loop that drives the statusline doesn't pay the full branch-list cost
+// every few seconds.
+//
+// Returns:
+//   Ok(Some(branch_name))   — on a named branch
+//   Ok(Some("HEAD"))         — detached HEAD (git symbolic-ref exits 128 in
+//                              that case, so we fall back to `rev-parse`)
+//   Ok(None)                 — workdir is not a git repo (we don't want to
+//                              spam an error notice for non-git workspaces;
+//                              the statusline just hides the segment)
+//   Err(msg)                 — git not on PATH or other unexpected failure
+#[tauri::command]
+async fn glyph_git_current_branch(cwd: Option<String>) -> Result<Option<String>, String> {
+    let workdir = cwd.unwrap_or_default();
+    if workdir.is_empty() {
+        return Ok(None);
+    }
+    // Fast path: symbolic-ref --short HEAD prints just the branch name and
+    // exits 0 when HEAD points at a ref. Exits 128 on detached HEAD or
+    // outside a repo — we distinguish via the rev-parse probe below.
+    let symref = Command::new("git")
+        .current_dir(&workdir)
+        .arg("symbolic-ref")
+        .arg("--short")
+        .arg("--quiet")
+        .arg("HEAD")
+        .output()
+        .await
+        .map_err(|e| format!("Failed to spawn `git`: {}", e))?;
+    if symref.status.success() {
+        let name = String::from_utf8_lossy(&symref.stdout).trim().to_string();
+        if !name.is_empty() {
+            return Ok(Some(name));
+        }
+    }
+    // Detached HEAD or non-repo: probe with rev-parse --is-inside-work-tree.
+    let probe = Command::new("git")
+        .current_dir(&workdir)
+        .arg("rev-parse")
+        .arg("--is-inside-work-tree")
+        .output()
+        .await
+        .map_err(|e| format!("Failed to spawn `git`: {}", e))?;
+    if !probe.status.success() {
+        return Ok(None); // not a git repo — statusline hides the segment
+    }
+    // Inside a repo but detached: surface the short SHA so the user at
+    // least sees they're not on a branch.
+    let sha = Command::new("git")
+        .current_dir(&workdir)
+        .arg("rev-parse")
+        .arg("--short")
+        .arg("HEAD")
+        .output()
+        .await
+        .map_err(|e| format!("Failed to spawn `git`: {}", e))?;
+    if sha.status.success() {
+        let short = String::from_utf8_lossy(&sha.stdout).trim().to_string();
+        if !short.is_empty() {
+            return Ok(Some(format!("({})", short)));
+        }
+    }
+    Ok(None)
+}
+
+// Workspace file lister for the `@`-typeahead picker. Walks the workspace
+// recursively returning every regular file (not directories) as an
+// absolute path. Honours a small built-in skip list so common build / VCS
+// directories don't blow up the result for big repos.
+//
+// We deliberately don't shell out to `git ls-files` (would miss untracked
+// files the user just created) nor parse .gitignore (one more parser to
+// maintain, and the noise wins are concentrated in a handful of well-
+// known directory names which the skip list already covers). The trade-
+// off is that a user with a build/ folder full of MB of artefacts will
+// still see them in the picker — but they can fuzzy-filter past them in
+// a couple of keystrokes.
+//
+// Capped at MAX entries so huge monorepos don't OOM the renderer. The
+// frontend shows a "+N more" indicator when the cap is hit.
+const WORKSPACE_FILES_MAX: usize = 10_000;
+const WORKSPACE_FILES_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".next",
+    ".turbo",
+    ".cache",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".idea",
+    ".vscode",
+    ".DS_Store",
+];
+
+#[derive(Serialize, Clone)]
+struct WorkspaceFilesResult {
+    files: Vec<String>,
+    truncated: bool,
+    total: usize,
+}
+
+#[tauri::command]
+async fn glyph_list_workspace_files(
+    cwd: Option<String>,
+    extra_dirs: Option<Vec<String>>,
+) -> Result<WorkspaceFilesResult, String> {
+    let workdir = cwd.unwrap_or_default();
+    if workdir.is_empty() {
+        return Err("No workspace selected — pick one in the status bar first.".to_string());
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut truncated = false;
+    let mut total: usize = 0;
+    let roots: Vec<std::path::PathBuf> = std::iter::once(std::path::PathBuf::from(&workdir))
+        .chain(
+            extra_dirs
+                .unwrap_or_default()
+                .into_iter()
+                .map(std::path::PathBuf::from),
+        )
+        .collect();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        // Iterative DFS so we never blow the call stack on deep trees.
+        let mut stack: Vec<std::path::PathBuf> = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(_) => continue, // permission denied, broken symlink, etc. — skip silently
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let name = match path.file_name().and_then(|n| n.to_str()) {
+                    Some(n) => n,
+                    None => continue,
+                };
+                let ft = match entry.file_type() {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                };
+                if ft.is_dir() {
+                    if WORKSPACE_FILES_SKIP_DIRS.contains(&name) {
+                        continue;
+                    }
+                    stack.push(path);
+                } else if ft.is_file() {
+                    total += 1;
+                    if out.len() >= WORKSPACE_FILES_MAX {
+                        truncated = true;
+                        continue;
+                    }
+                    if let Some(s) = path.to_str() {
+                        out.push(s.to_string());
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "[glyph workspace-files] listed cwd={} files={} truncated={}",
+        workdir,
+        out.len(),
+        truncated
+    );
+    Ok(WorkspaceFilesResult {
+        files: out,
+        truncated,
+        total,
+    })
+}
+
+// Phase 2.5 "system-call" backend (Pattern B): wrap a local CLI in a
+// strict, parsed invocation so Glyph can render the result in its own UI
+// instead of dropping the user into a terminal. /diff is the reference
+// implementation — we spawn `git diff [args...]` in the workspace cwd,
+// capture stdout, and hand it back to the renderer. The frontend turns
+// the stdout into a Pattern B "result card" message in the chat.
+//
+// Argument splitting: we accept a single `args` string (whatever the user
+// typed after `/diff `) and split on whitespace. This is intentionally
+// simple — `/diff main` and `/diff --stat HEAD` both work. We do NOT
+// pass the string through a shell, so no quoting / escaping concerns.
+#[derive(Serialize, Clone)]
+struct GitDiffResult {
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+    command: String,
+}
+
+#[tauri::command]
+async fn glyph_git_diff(cwd: Option<String>, args: String) -> Result<GitDiffResult, String> {
+    let workdir = cwd.unwrap_or_default();
+    if workdir.is_empty() {
+        return Err("No workspace selected — pick one in the status bar first.".to_string());
+    }
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    let mut cmd = Command::new("git");
+    cmd.current_dir(&workdir);
+    cmd.arg("diff");
+    for p in &parts {
+        cmd.arg(p);
+    }
+    let output = cmd.output().await.map_err(|e| {
+        format!(
+            "Failed to spawn `git`: {} (is git on PATH? workspace={})",
+            e, workdir
+        )
+    })?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let exit_code = output.status.code().unwrap_or(-1);
+    let command_str = format!("git diff {}", parts.join(" ")).trim().to_string();
+    Ok(GitDiffResult {
+        stdout,
+        stderr,
+        exit_code,
+        command: command_str,
+    })
+}
+
+// Shell execution backend for the chat composer's `!` prefix. Phase 2.5
+// "system call" backend feeding a Pattern B result card (ShellBubble) on the
+// frontend. Runs the command in the workspace cwd via the platform default
+// shell (cmd /C on Windows, sh -c on Unix) so users get pipes, redirects, &&,
+// heredocs, etc. without us reimplementing a parser.
+//
+// Hardening:
+//   - 30s wall-clock timeout. tokio::time::timeout drops the future on
+//     expiry which drops the Child and reaps it.
+//   - 256 KiB cap per stream, keeping the TAIL (errors typically live at
+//     the bottom of a failing-build log, and reconstructing the tail of a
+//     truncated head is impossible; reconstructing the head of a truncated
+//     tail by re-running the command is at least a user option).
+//   - workspace cwd required; we never inherit Glyph's own process cwd
+//     because that's the Tauri install dir, not the user's project.
+//
+// Output flows back as a single struct that the frontend renders as a
+// ShellBubble in the chat. The frontend's fireSend then prepends queued
+// (un-consumed, opted-in) outputs onto the user's next claude prompt so
+// claude has the shell context without us burning a synthetic API turn.
+#[derive(Serialize, Clone)]
+struct ShellRunResult {
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+    duration_ms: u128,
+    timed_out: bool,
+    command: String,
+    truncated_stdout: bool,
+    truncated_stderr: bool,
+}
+
+const SHELL_TIMEOUT_SECS: u64 = 30;
+const SHELL_MAX_OUTPUT_BYTES: usize = 256 * 1024;
+
+#[tauri::command]
+async fn glyph_run_shell(
+    cwd: Option<String>,
+    command: String,
+) -> Result<ShellRunResult, String> {
+    let workdir = cwd.unwrap_or_default();
+    if workdir.is_empty() {
+        return Err("No workspace selected — pick one in the status bar first.".to_string());
+    }
+    let trimmed = command.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Empty shell command.".to_string());
+    }
+    eprintln!(
+        "[glyph shell] spawn cwd={} command_len={}",
+        workdir,
+        trimmed.len()
+    );
+    let started = Instant::now();
+    let mut cmd = if cfg!(target_os = "windows") {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(&trimmed);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(&trimmed);
+        c
+    };
+    cmd.current_dir(&workdir);
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    let timeout = Duration::from_secs(SHELL_TIMEOUT_SECS);
+    let (stdout_raw, stderr_raw, exit_code, timed_out) =
+        match tokio::time::timeout(timeout, cmd.output()).await {
+            Ok(Ok(out)) => (
+                out.stdout,
+                out.stderr,
+                out.status.code().unwrap_or(-1),
+                false,
+            ),
+            Ok(Err(e)) => {
+                eprintln!("[glyph shell] spawn failed: {}", e);
+                return Err(format!("Failed to spawn shell: {} (cwd={})", e, workdir));
+            }
+            Err(_) => {
+                eprintln!(
+                    "[glyph shell] timed out after {}s (cwd={})",
+                    SHELL_TIMEOUT_SECS, workdir
+                );
+                (
+                    Vec::new(),
+                    format!(
+                        "(killed: command exceeded {}s timeout)",
+                        SHELL_TIMEOUT_SECS
+                    )
+                    .into_bytes(),
+                    -1,
+                    true,
+                )
+            }
+        };
+    let (stdout, truncated_stdout) = clip_tail_utf8(&stdout_raw, SHELL_MAX_OUTPUT_BYTES);
+    let (stderr, truncated_stderr) = clip_tail_utf8(&stderr_raw, SHELL_MAX_OUTPUT_BYTES);
+    let elapsed_ms = started.elapsed().as_millis();
+    eprintln!(
+        "[glyph shell] done exit={} duration_ms={} stdout_len={} stderr_len={} timed_out={}",
+        exit_code,
+        elapsed_ms,
+        stdout.len(),
+        stderr.len(),
+        timed_out
+    );
+    Ok(ShellRunResult {
+        stdout,
+        stderr,
+        exit_code,
+        duration_ms: elapsed_ms,
+        timed_out,
+        command: trimmed,
+        truncated_stdout,
+        truncated_stderr,
+    })
+}
+
+// Lossy UTF-8 conversion with a hard byte cap. Keeps the TAIL when the input
+// exceeds the cap — error messages typically live at the bottom of a long
+// failing-command output. Slicing a UTF-8 byte stream mid-multibyte produces
+// a U+FFFD replacement, which is ugly and confuses claude; we step forward
+// to the next code-point boundary before slicing.
+fn clip_tail_utf8(raw: &[u8], cap: usize) -> (String, bool) {
+    if raw.len() <= cap {
+        return (String::from_utf8_lossy(raw).into_owned(), false);
+    }
+    let mut start = raw.len() - cap;
+    while start < raw.len() && (raw[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    let tail = String::from_utf8_lossy(&raw[start..]).into_owned();
+    (
+        format!(
+            "…(truncated, showing last {} bytes of {})\n{}",
+            cap,
+            raw.len(),
+            tail
+        ),
+        true,
+    )
+}
+
+// Read auth/account info from the local `claude` install. This shells out to
+// `claude auth status --json`, which is fully local (no network) and prints
+// a JSON object on stdout describing the current login. Surfaced in the
+// Account & Usage modal.
+//
+// Important: `claude auth status` exits with code 1 when the user is logged
+// out, but still emits valid JSON like `{"loggedIn": false, ...}`. We treat
+// that as success at the parse level and let the frontend distinguish via
+// the `loggedIn` field. Only return Err when stdout is genuinely unparseable.
+#[tauri::command]
+async fn get_auth_status(app: AppHandle) -> Result<AuthStatus, String> {
+    // Phase 0.3 step 2: queries the ISOLATED auth dir so Glyph's modal shows
+    // who Glyph is logged in as — not who the user's terminal is logged in
+    // as. Reading the global state would defeat the whole point of isolation.
+    //
+    // Phase 0.5 PR2: if no account is configured yet (fresh install pre-PR3
+    // add-account UI), short-circuit to a "logged out" response instead of
+    // surfacing the "no default account" error. The Account modal then
+    // renders its sign-in CTA, which routes back through `glyph_auth_login`
+    // — which auto-creates the first account row on demand (see
+    // `ensure_first_account` call there). Without this short-circuit a
+    // fresh install would show a confusing low-level error in the spot
+    // where users expect "Sign in to Glyph."
+    let mut cmd = match glyph_claude_command(&app) {
+        Ok(c) => c,
+        Err(e) if e.contains("no default account") => {
+            return Ok(AuthStatus {
+                logged_in: false,
+                auth_method: None,
+                api_provider: None,
+                email: None,
+                org_id: None,
+                org_name: None,
+                subscription_type: None,
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    let output = cmd
+        .arg("auth")
+        .arg("status")
+        .arg("--json")
+        .output()
+        .await
+        .map_err(|e| format!("failed to spawn `claude auth status`: {}", e))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // Happy path: JSON parses regardless of exit code (logged-out state is
+    // signalled via `loggedIn: false`, not a process failure).
+    if let Ok(parsed) = serde_json::from_str::<AuthStatus>(stdout.trim()) {
+        return Ok(parsed);
+    }
+    // Fall-through: no parseable JSON. Surface the original exit context
+    // along with any stderr so the failure is at least diagnosable.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(format!(
+        "could not parse `claude auth status` output (exit {:?}): stdout={:?} stderr={:?}",
+        output.status.code(),
+        stdout.trim(),
+        stderr.trim(),
+    ))
+}
+
+// ─── Phase 0.3 — isolated auth ────────────────────────────────────────────
+//
+// See `_plans/2026-05-16-glyph-isolated-auth.md` for the goals, the
+// rejected alternatives, the threat model, and the tested-configurations
+// matrix this implements. The TL;DR:
+//
+// • Glyph never implements OAuth itself. We wrap `claude auth {login,
+//   logout,status}` and let the official CLI handle tokens.
+// • Every `claude` spawn that originates inside Glyph sets
+//   `CLAUDE_CONFIG_DIR` to a Glyph-owned directory under app-local-data
+//   so the credential we cause `claude` to write lives separately from
+//   the user's global `~/.claude/.credentials.json`. Logging out of
+//   Glyph does NOT log the user out of VS Code / Cursor / their
+//   terminal. Verified empirically on 2026-05-16 against `claude
+//   2.1.142` on Windows 11.
+// • `CLAUDE_CONFIG_DIR` relocates `.credentials.json` only. Settings,
+//   projects, skills, and sessions remain under `~/.claude/`. The
+//   Account modal surfaces this inheritance to the user; we do NOT
+//   silently inherit hooks / apiKeyHelper / env (rule 13).
+// • The preflight check below runs at startup and on every Account-
+//   modal refresh. Its result determines whether the login buttons are
+//   enabled and which inline message renders. Without preflight, a
+//   user without `claude` installed would click התחבר and get nothing
+//   — silent failure is the worst possible UX (rule 10, rule 14).
+
+// Default-account wrapper. Looks up `accounts.json`'s `defaultAccountId`
+// and delegates to `glyph_claude_command_for`. Phase 0.5 PR2: this is the
+// drop-in replacement for v0.3's old helper so existing call sites
+// (start_session, glyph_oneshot_prompt, get_auth_status, glyph_auth_login,
+// glyph_auth_logout) keep compiling unchanged. PR3 will start migrating
+// call sites to pass an explicit account_id from the Session record.
+//
+// Errors when no default exists — that's the "no accounts configured"
+// state the frontend MUST handle by routing the user to the add-account
+// flow before any spawn is attempted. Silent fallback would be the worst
+// outcome (a `claude -p` against an empty configDir produces an opaque
+// "Not logged in" that doesn't tell the user what to do).
+fn glyph_claude_command(app: &AppHandle) -> Result<Command, String> {
+    let file = load_accounts(app)?;
+    let default_id = file
+        .default_account_id
+        .as_deref()
+        .ok_or_else(|| {
+            "no default account configured — add an account in Glyph's Account modal first"
+                .to_string()
+        })?;
+    glyph_claude_command_for(app, default_id)
+}
+
+// Discriminated union serialized as `{"kind": "<variant>", ...}` so the
+// React side can `switch (result.kind)` without a second round-trip.
+// Add variants here AND the matching row in the plan's
+// "Preflight check" matrix to keep the two in sync.
+#[derive(Serialize, Clone, Debug)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum PreflightResult {
+    // claude binary found, version is supported, status responds with
+    // parseable JSON — all login buttons enabled.
+    Ok { version: String },
+    // `claude --version` returned ENOENT / NotFound. User needs to
+    // install Claude Code.
+    ClaudeNotInstalled,
+    // Version older than MIN_CLAUDE_VERSION. The `auth` subcommand may
+    // not exist on this build; we don't try to use it.
+    ClaudeTooOld { found: String, min: String },
+    // Future CLI cosmetic change broke our version regex. Show the
+    // raw output to the user so a bug report has the actual bytes.
+    ClaudeVersionUnparseable { raw: String },
+    // `claude` spawned but `auth status --json` didn't return parseable
+    // JSON within 10s — likely an unsupported `.cmd` shim variant or a
+    // catastrophic CLI break. Falls back to the manual-instructions
+    // escape hatch in the Account modal.
+    ClaudeShimUnsupported { detail: String },
+    // Glyph isolated auth is Windows-only in v0.3. macOS uses Keychain
+    // which `CLAUDE_CONFIG_DIR` may not relocate; verifying that is a
+    // v0.4 task. Linux is also deferred until tested.
+    PlatformUnsupported { os: String },
+}
+
+// Minimum claude CLI version known to expose `claude auth {login,
+// logout,status}` as top-level subcommands. Verified 2026-05-16 against
+// `claude 2.1.142`. 2.0.x predates the auth subcommand surface. Bump
+// conservatively — too high blocks real users, too low ships broken
+// behavior.
+const MIN_CLAUDE_VERSION: (u32, u32, u32) = (2, 1, 0);
+
+// Pulls the first `\d+\.\d+\.\d+` triple out of `claude --version`
+// output. Handles `2.1.142`, `2.1.142 (Claude Code)`, future cosmetic
+// changes like `claude-code v2.1.142`, etc. Returns None for anything
+// without a recognizable triple — surfaces as ClaudeVersionUnparseable.
+// Defensive on purpose: rule 1 says verify; this is the seam that
+// catches a future CLI release before it bricks every Glyph install.
+fn parse_claude_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // Try to consume major.minor.patch starting at i.
+        let mut parts: [Option<u32>; 3] = [None, None, None];
+        let mut pi = 0;
+        let mut cursor = i;
+        while pi < 3 && cursor < bytes.len() {
+            let start = cursor;
+            while cursor < bytes.len() && bytes[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            if cursor == start {
+                break;
+            }
+            let n: u32 = std::str::from_utf8(&bytes[start..cursor])
+                .ok()?
+                .parse()
+                .ok()?;
+            parts[pi] = Some(n);
+            pi += 1;
+            if pi < 3 && cursor < bytes.len() && bytes[cursor] == b'.' {
+                cursor += 1;
+            } else {
+                break;
+            }
+        }
+        if let [Some(a), Some(b), Some(c)] = parts {
+            return Some((a, b, c));
+        }
+        i += 1;
+    }
+    None
+}
+
+// Pure async function (no #[tauri::command]) so it can be called from
+// both the startup hook and the Tauri command wrapper below without
+// the macro getting in the way.
+//
+// `_app` is kept (prefixed) in the signature so future preflight checks
+// (e.g. verifying accounts.json is readable, or version-gating the
+// migration) have the handle without a breaking signature change. v0.5
+// PR2 doesn't read it — the preflight now uses `glyph_claude_command_unauth`
+// which doesn't need app-local-data resolution.
+async fn do_preflight(_app: &AppHandle) -> PreflightResult {
+    // 1. Platform gate. macOS/Linux fall through to v0.4.
+    if !cfg!(target_os = "windows") {
+        let os = std::env::consts::OS.to_string();
+        log::info!("[glyph auth] preflight platform_unsupported os={}", os);
+        return PreflightResult::PlatformUnsupported { os };
+    }
+
+    // 2. Can we spawn `claude --version`? ENOENT here means the binary
+    // isn't on PATH. We use the UNAUTH helper here because `--version`
+    // is a pure version probe — pinning it to a specific account's
+    // configDir would couple preflight to "is at least one account
+    // configured," which is the wrong order: preflight runs BEFORE the
+    // user has had a chance to add their first account, and we still
+    // need to report "claude not installed" cleanly in that state.
+    let version_out = glyph_claude_command_unauth()
+        .arg("--version")
+        .output()
+        .await;
+    let output = match version_out {
+        Ok(o) => o,
+        Err(e) => {
+            log::warn!("[glyph auth] preflight claude not installed: {}", e);
+            return PreflightResult::ClaudeNotInstalled;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let raw = if stdout.trim().is_empty() {
+        stderr
+    } else {
+        stdout
+    };
+
+    // 3. Does the version string parse?
+    let parsed = match parse_claude_version(&raw) {
+        Some(v) => v,
+        None => {
+            log::warn!("[glyph auth] preflight version unparseable raw={:?}", raw.trim());
+            return PreflightResult::ClaudeVersionUnparseable { raw: raw.trim().to_string() };
+        }
+    };
+
+    // 4. Is it new enough?
+    if parsed < MIN_CLAUDE_VERSION {
+        let found = format!("{}.{}.{}", parsed.0, parsed.1, parsed.2);
+        let min = format!(
+            "{}.{}.{}",
+            MIN_CLAUDE_VERSION.0, MIN_CLAUDE_VERSION.1, MIN_CLAUDE_VERSION.2
+        );
+        log::warn!(
+            "[glyph auth] preflight claude_too_old found={} min={}",
+            found,
+            min
+        );
+        return PreflightResult::ClaudeTooOld { found, min };
+    }
+
+    // 5. Shim sanity: `claude auth status --json` should respond with
+    // parseable JSON within 10s. A `.cmd` shim that doesn't propagate
+    // stdout, an antivirus-quarantined `node.exe`, or a CLI catastrophe
+    // all surface here. Logged-out is fine (exit code 1, JSON still
+    // valid); we only fail on unparseable output or timeout. Same
+    // reasoning as the `--version` call above: use the UNAUTH helper so
+    // preflight succeeds even before the user has added an account.
+    let status_future = async {
+        glyph_claude_command_unauth()
+            .arg("auth")
+            .arg("status")
+            .arg("--json")
+            .output()
+            .await
+            .ok()
+    };
+    let shim_ok = match tokio::time::timeout(Duration::from_secs(10), status_future).await {
+        Ok(Some(o)) => serde_json::from_slice::<Value>(&o.stdout).is_ok(),
+        _ => false,
+    };
+    if !shim_ok {
+        let detail =
+            "`claude auth status --json` did not return parseable JSON within 10s — your `claude` install may be an unsupported shim variant or quarantined by antivirus"
+                .to_string();
+        log::warn!("[glyph auth] preflight claude_shim_unsupported: {}", detail);
+        return PreflightResult::ClaudeShimUnsupported { detail };
+    }
+
+    let version = format!("{}.{}.{}", parsed.0, parsed.1, parsed.2);
+    log::info!("[glyph auth] preflight ok version={}", version);
+    PreflightResult::Ok { version }
+}
+
+// React calls this from the Account modal's mount + refresh button.
+// The result determines whether login buttons are enabled and which
+// inline message renders.
+#[tauri::command]
+async fn glyph_auth_preflight(app: AppHandle) -> Result<PreflightResult, String> {
+    Ok(do_preflight(&app).await)
+}
+
+// ─── Login / logout / cancel commands (Phase 0.3 step 3) ──────────────────
+//
+// Stream `claude auth login --claudeai|--console` and parse the OAuth URL
+// out of its stdout (verified 2026-05-16: it prints on piped stdout line 2).
+// We emit Tauri events as the URL becomes available, when the process
+// exits, and when the user cancels — never block waiting for the OAuth
+// callback synchronously, so the UI stays responsive.
+//
+// Events emitted, all with payload `serde_json::Value`:
+// • glyph:auth:login:url    { url: String }                 — once, when URL detected
+// • glyph:auth:login:line   { stream: "stdout"|"stderr", text: String } — every line, for debugging
+// • glyph:auth:login:done   { ok: bool, code: Option<i32>, reason: String } — once at exit/cancel/timeout
+//
+// Hard 5-minute timeout per the plan. The child is held in AuthLoginChild
+// state so glyph_auth_cancel_login can kill it from anywhere.
+
+#[derive(Serialize, Clone)]
+struct AuthLoginLine {
+    stream: &'static str,
+    text: String,
+}
+
+#[derive(Serialize, Clone)]
+struct AuthLoginUrl {
+    url: String,
+}
+
+#[derive(Serialize, Clone)]
+struct AuthLoginDone {
+    ok: bool,
+    code: Option<i32>,
+    reason: String,
+}
+
+// Hard timeout for `claude auth login`. Anthropic's OAuth flow can be slow
+// (SSO, MFA, captcha), so a tight timeout would frustrate users; the plan
+// settled on 5 minutes as the upper bound any reasonable human takes.
+const AUTH_LOGIN_TIMEOUT_SECS: u64 = 5 * 60;
+
+// Pulls the OAuth URL out of a single stdout line. Anthropic's CLI emits:
+//   "If the browser didn't open, visit: https://claude.com/cai/oauth/authorize?..."
+// We tolerate cosmetic prefix/suffix changes by anchoring on the URL prefix
+// and consuming non-whitespace chars. Returns None if no match — caller
+// keeps reading. Stays a hand-rolled scan to avoid a regex crate dep.
+fn extract_oauth_url(line: &str) -> Option<String> {
+    let needle = "https://claude.com/cai/oauth/authorize";
+    let start = line.find(needle)?;
+    let rest = &line[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace())
+        .unwrap_or(rest.len());
+    Some(rest[..end].to_string())
+}
+
+// Spawns `claude auth login --<mode>` and returns immediately. The actual
+// login runs on a background tokio task that streams stdout/stderr to
+// frontend events. The frontend listens for `glyph:auth:login:url` to
+// display the URL, and `glyph:auth:login:done` to flip back to logged-in
+// state (which it confirms by re-calling `get_auth_status`).
+//
+// `mode` MUST be "claudeai" or "console" — anything else is rejected
+// rather than passed through, defense in depth against a frontend bug
+// constructing the arg from user input (rule 13).
+#[tauri::command]
+async fn glyph_auth_login(
+    app: AppHandle,
+    mode: String,
+    state: tauri::State<'_, AuthLoginChild>,
+) -> Result<(), String> {
+    let flag = match mode.as_str() {
+        "claudeai" => "--claudeai",
+        "console" => "--console",
+        other => {
+            log::warn!("[glyph auth] login rejected unknown mode={:?}", other);
+            return Err(format!("unknown login mode: {}", other));
+        }
+    };
+
+    // Cancel any prior in-flight login. Idempotent — if there's nothing
+    // running, take() returns None and we skip the kill.
+    if let Some(mut prior) = state.0.lock().unwrap().take() {
+        log::info!("[glyph auth] login replacing in-flight child");
+        let _ = prior.start_kill();
+    }
+
+    log::info!("[glyph auth] dispatch login mode={}", mode);
+
+    // Phase 0.5 PR2: a fresh install has no accounts yet. Auto-create a
+    // first account (with empty `lastKnown`) so this login has somewhere
+    // to write the credential. The full add-account flow (UUID picker,
+    // color, label edit, ToS click-through for the SECOND account, etc.)
+    // is PR3 work; PR2 just creates a placeholder row so v0.3's sign-in
+    // UX keeps working unchanged. If login fails, the placeholder row
+    // stays — re-trying login overwrites the credential in the same dir,
+    // which is the correct recovery path for a fresh user.
+    if let Err(e) = ensure_first_account(&app) {
+        log::error!("[glyph auth] ensure_first_account failed: {}", e);
+        return Err(e);
+    }
+
+    let mut cmd = glyph_claude_command(&app)?;
+    cmd.arg("auth")
+        .arg("login")
+        .arg(flag)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn `claude auth login`: {}", e))?;
+    let pid = child.id().unwrap_or(0);
+    log::info!("[glyph auth] login spawn pid={} mode={}", pid, mode);
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    *state.0.lock().unwrap() = Some(child);
+
+    // Stream stdout — this is where the OAuth URL appears.
+    if let Some(s) = stdout {
+        let app_clone = app.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(s).lines();
+            let mut url_emitted = false;
+            while let Ok(Some(line)) = reader.next_line().await {
+                let _ = app_clone.emit(
+                    "glyph:auth:login:line",
+                    AuthLoginLine {
+                        stream: "stdout",
+                        text: line.clone(),
+                    },
+                );
+                if !url_emitted {
+                    if let Some(url) = extract_oauth_url(&line) {
+                        log::info!("[glyph auth] url received");
+                        url_emitted = true;
+                        // We do NOT open the browser ourselves — `claude`
+                        // already does it via its own `start <url>` and
+                        // we'd otherwise duplicate the tab. The URL is
+                        // still emitted to React so the in-modal "if the
+                        // browser didn't open" fallback can display + copy
+                        // it. If a future config breaks claude's auto-open
+                        // we'll move the fallback to call openUrl from the
+                        // frontend on a delay, but adding both unconditionally
+                        // is what produced the duplicate-tab bug.
+                        let _ = app_clone
+                            .emit("glyph:auth:login:url", AuthLoginUrl { url });
+                    }
+                }
+            }
+        });
+    }
+
+    // Stream stderr separately so a future CLI change emitting the URL
+    // there (or surfacing a recoverable warning) is still visible.
+    if let Some(s) = stderr {
+        let app_clone = app.clone();
+        tokio::spawn(async move {
+            let mut reader = BufReader::new(s).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                let _ = app_clone.emit(
+                    "glyph:auth:login:line",
+                    AuthLoginLine {
+                        stream: "stderr",
+                        text: line,
+                    },
+                );
+            }
+        });
+    }
+
+    // Wait-for-exit + timeout supervisor. Runs detached so the command
+    // returns immediately; the UI listens for `glyph:auth:login:done` to
+    // know when to refresh status.
+    let app_supervisor = app.clone();
+    let child_slot = state.0.clone();
+    tokio::spawn(async move {
+        // Pull the Child out of the slot ONLY for the wait — taking it
+        // means a parallel cancel call won't kill the wrong thing. We
+        // put it back on every path that isn't a definitive exit.
+        let waited = {
+            let mut g = child_slot.lock().unwrap();
+            g.take()
+        };
+        let Some(mut child) = waited else {
+            // Another path (cancel) already took ownership. Done.
+            return;
+        };
+
+        let wait =
+            tokio::time::timeout(Duration::from_secs(AUTH_LOGIN_TIMEOUT_SECS), child.wait()).await;
+
+        match wait {
+            Ok(Ok(status)) => {
+                let code = status.code();
+                let ok = status.success();
+                let reason = if ok { "exit_ok" } else { "exit_nonzero" }.to_string();
+                log::info!(
+                    "[glyph auth] login finished ok={} code={:?}",
+                    ok,
+                    code
+                );
+                let _ = app_supervisor.emit(
+                    "glyph:auth:login:done",
+                    AuthLoginDone {
+                        ok,
+                        code,
+                        reason,
+                    },
+                );
+            }
+            Ok(Err(e)) => {
+                log::error!("[glyph auth] login wait error: {}", e);
+                let _ = app_supervisor.emit(
+                    "glyph:auth:login:done",
+                    AuthLoginDone {
+                        ok: false,
+                        code: None,
+                        reason: format!("wait_error: {}", e),
+                    },
+                );
+            }
+            Err(_) => {
+                log::warn!("[glyph auth] login timeout — killing pid={}", pid);
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                let _ = app_supervisor.emit(
+                    "glyph:auth:login:done",
+                    AuthLoginDone {
+                        ok: false,
+                        code: None,
+                        reason: "timeout".to_string(),
+                    },
+                );
+            }
+        }
+    });
+
+    Ok(())
+}
+
+// Kills the in-flight login child if one exists. Idempotent. Emits
+// glyph:auth:login:done with reason=cancelled so the UI can flip back to
+// idle without waiting for the supervisor to notice.
+#[tauri::command]
+async fn glyph_auth_cancel_login(
+    app: AppHandle,
+    state: tauri::State<'_, AuthLoginChild>,
+) -> Result<(), String> {
+    let taken = state.0.lock().unwrap().take();
+    if let Some(mut child) = taken {
+        let pid = child.id().unwrap_or(0);
+        log::info!("[glyph auth] cancel kill pid={}", pid);
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        let _ = app.emit(
+            "glyph:auth:login:done",
+            AuthLoginDone {
+                ok: false,
+                code: None,
+                reason: "cancelled".to_string(),
+            },
+        );
+    } else {
+        log::info!("[glyph auth] cancel called with no in-flight login");
+    }
+    Ok(())
+}
+
+// Sign out of Glyph's isolated account. Spawns `claude auth logout` with
+// CLAUDE_CONFIG_DIR set so it removes Glyph's credential, NOT the user's
+// global one. Returns when the CLI exits; the frontend then re-fetches
+// status to flip into logged-out state.
+//
+// Idempotent: logging out when already logged out exits cleanly (the CLI
+// handles the no-credential case).
+#[tauri::command]
+async fn glyph_auth_logout(app: AppHandle) -> Result<(), String> {
+    log::info!("[glyph auth] dispatch logout");
+    let output = glyph_claude_command(&app)?
+        .arg("auth")
+        .arg("logout")
+        .output()
+        .await
+        .map_err(|e| format!("failed to spawn `claude auth logout`: {}", e))?;
+    log::info!(
+        "[glyph auth] logout exit code={:?} stderr_bytes={}",
+        output.status.code(),
+        output.stderr.len()
+    );
+    if !output.status.success() {
+        // The CLI sometimes exits 1 when there's nothing to log out of;
+        // treat that as success and surface anything else as Err so the
+        // frontend can show the user.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lower = stderr.to_lowercase();
+        if lower.contains("not logged in") || lower.contains("no credential") {
+            log::info!("[glyph auth] logout already-logged-out treated as ok");
+            return Ok(());
+        }
+        return Err(format!(
+            "claude auth logout failed (exit {:?}): {}",
+            output.status.code(),
+            stderr.trim()
+        ));
+    }
+    Ok(())
+}
+
+// ─── Phase 0.5 — multi-account ─────────────────────────────────────────────
+//
+// See `_plans/2026-05-17-glyph-multi-account.md` for the full design,
+// council pressure-test, and PR1 empirical findings. The TL;DR:
+//
+// • Each account is a separate `CLAUDE_CONFIG_DIR` under
+//   `app_local_data_dir/accounts/<uuid>/`. The directory layout mirrors
+//   v0.3's single `auth/` dir; v0.5 just goes from one to N.
+// • `accounts.json` (next to `state.json`) is the source of truth for
+//   the account list, labels, colors, the default account, and
+//   per-window account binding. Sessions inside `state*.json` gain a
+//   single `accountId` field.
+// • PR1 empirically verified (2026-05-17) that the `claude` CLI does
+//   NOT rotate tokens in `--print` mode, so no per-account spawn mutex
+//   is needed. The only new failure mode is "token expired, please
+//   sign in again," handled separately by the frontend.
+//
+// PR2 (this code) is PLUMBING ONLY — no add/remove UI, no per-session
+// account picker, no frontend changes beyond a future read of
+// `glyph_list_accounts`. Behavior under PR2:
+//   * Fresh install:   accounts.json is empty; spawns fail with a
+//                      clear "Add an account first" error until PR3
+//                      ships the add flow.
+//   * v0.3 user:       the existing single `auth/` dir is migrated to
+//                      `accounts/<uuid>/`, an `accounts.json` entry is
+//                      created with email-derived label (filled in
+//                      lazily — see `glyph_refresh_account_status`),
+//                      and every existing Session in every `state*.json`
+//                      is stamped with that uuid as its `accountId`.
+//                      Net user-visible effect: zero.
+
+const ACCOUNTS_SCHEMA_VERSION: u32 = 1;
+
+// Default color for the first/migrated account. Picker palette in v0.5 PR4
+// will offer 12 presets; for the migrated user we just pick a sensible blue.
+const DEFAULT_ACCOUNT_COLOR: &str = "#3b82f6";
+
+// One row in `accounts.json`. The `id` is a v4 UUID generated at add-time
+// and is never user-visible — labels and colors are the surface UI. We
+// snapshot the last-known identity values from `claude auth status --json`
+// so the account row can render an email/sub badge without re-shelling out
+// on every paint.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Account {
+    id: String,
+    label: String,
+    color: String,
+    #[serde(rename = "addedAt")]
+    added_at: u64,
+    #[serde(rename = "lastKnown")]
+    last_known: LastKnown,
+}
+
+// Snapshot of `claude auth status --json` for this account's configDir.
+// Refreshed by an explicit `glyph_refresh_account_status` call (PR3+) —
+// PR2 writes an empty snapshot at migration and lets it be filled in
+// later. All fields optional because the CLI's shape may evolve.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+struct LastKnown {
+    email: Option<String>,
+    org: Option<String>,
+    subscription: Option<String>,
+    #[serde(rename = "authMethod")]
+    auth_method: Option<String>,
+    #[serde(rename = "loggedIn")]
+    logged_in: Option<bool>,
+    #[serde(rename = "expiresAt")]
+    expires_at: Option<i64>,
+    #[serde(rename = "checkedAt")]
+    checked_at: Option<u64>,
+}
+
+// The on-disk `accounts.json` schema. Versioned so a future PR can
+// reshape without breaking older installs. PR2 writes v1; future
+// migrations bump and translate.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct AccountsFile {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    accounts: Vec<Account>,
+    #[serde(rename = "defaultAccountId")]
+    default_account_id: Option<String>,
+    // Tauri-window-label -> accountId. New tabs in a window inherit the
+    // window's accountId. Window labels are stable across launches via
+    // tauri-plugin-window-state, so the binding survives restart.
+    #[serde(rename = "perWindowAccount", default)]
+    per_window_account: HashMap<String, String>,
+    // First time the user added a SECOND account, they ticked the one-
+    // time ToS confirmation. Stored as a unix-ms timestamp so we know
+    // when consent was captured. None = not yet shown / not yet acked.
+    #[serde(rename = "multiAccountToSAcknowledgedAt", default)]
+    multi_account_tos_acknowledged_at: Option<u64>,
+}
+
+impl Default for AccountsFile {
+    fn default() -> Self {
+        Self {
+            schema_version: ACCOUNTS_SCHEMA_VERSION,
+            accounts: Vec::new(),
+            default_account_id: None,
+            per_window_account: HashMap::new(),
+            multi_account_tos_acknowledged_at: None,
+        }
+    }
+}
+
+fn accounts_file_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("app_local_data_dir: {}", e))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir app_local_data: {}", e))?;
+    Ok(dir.join("accounts.json"))
+}
+
+fn account_dir_for(app: &AppHandle, account_id: &str) -> Result<std::path::PathBuf, String> {
+    // Defense-in-depth: never let a frontend-supplied account_id escape the
+    // accounts/ root. The CLI uses the dir for both reads (credential) and
+    // writes (login/logout) so a `..\..\.claude` traversal would be game
+    // over. PR2 only resolves to whatever is in accounts.json — but treat
+    // every account_id as untrusted at the seam.
+    if account_id.is_empty()
+        || account_id.contains('/')
+        || account_id.contains('\\')
+        || account_id.contains("..")
+        || account_id.contains(':')
+    {
+        return Err(format!("invalid account_id: {}", account_id));
+    }
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("app_local_data_dir: {}", e))?
+        .join("accounts")
+        .join(account_id);
+    Ok(dir)
+}
+
+// Read accounts.json from disk; returns the default empty struct if the
+// file is missing (first launch on a v0.5+ install with no accounts yet).
+// Parse errors propagate — corruption is not silently swallowed.
+fn load_accounts(app: &AppHandle) -> Result<AccountsFile, String> {
+    let path = accounts_file_path(app)?;
+    if !path.exists() {
+        return Ok(AccountsFile::default());
+    }
+    let content =
+        std::fs::read_to_string(&path).map_err(|e| format!("read accounts.json: {}", e))?;
+    serde_json::from_str(&content).map_err(|e| format!("parse accounts.json: {}", e))
+}
+
+// Atomic write via temp + rename so a crash mid-write can't corrupt the
+// file. Matches the existing `save_sessions` pattern at line 643.
+fn save_accounts(app: &AppHandle, file: &AccountsFile) -> Result<(), String> {
+    let path = accounts_file_path(app)?;
+    let serialized =
+        serde_json::to_string_pretty(file).map_err(|e| format!("serialize accounts: {}", e))?;
+    let mut tmp = path.clone();
+    tmp.set_extension("json.tmp");
+    std::fs::write(&tmp, serialized).map_err(|e| format!("write tmp: {}", e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("rename tmp -> accounts.json: {}", e))?;
+    Ok(())
+}
+
+// One-time v0.3 -> v0.5 migration. Idempotent — safe to call on every
+// startup. Three cases:
+//   A. `accounts.json` exists  -> no-op (already migrated or v0.5-native).
+//   B. legacy `auth/` exists, no accounts.json -> rename + create entry +
+//      stamp accountId on all sessions in every state*.json.
+//   C. neither exists           -> fresh install. Write an empty
+//      accounts.json so subsequent loads short-circuit.
+//
+// Synchronous on purpose: this runs once at startup, before any spawn,
+// and any blocking is bounded by file ops only (no CLI calls). The
+// `lastKnown` snapshot is left empty here — populated lazily by a
+// later `glyph_refresh_account_status` call.
+fn ensure_v05_migrated(app: &AppHandle) -> Result<(), String> {
+    let accounts_path = accounts_file_path(app)?;
+    if accounts_path.exists() {
+        log::info!("[glyph account] migration skipped: accounts.json already exists");
+        return Ok(());
+    }
+
+    let app_local = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("app_local_data_dir: {}", e))?;
+    let legacy_auth = app_local.join("auth");
+
+    if legacy_auth.exists() {
+        // Case B: v0.3 user. Rename the legacy dir into the accounts/ tree
+        // and create a single-account accounts.json that points at it.
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let accounts_root = app_local.join("accounts");
+        std::fs::create_dir_all(&accounts_root)
+            .map_err(|e| format!("mkdir accounts/: {}", e))?;
+        let new_dir = accounts_root.join(&new_id);
+        std::fs::rename(&legacy_auth, &new_dir).map_err(|e| {
+            format!(
+                "rename legacy auth/ to accounts/{}: {}",
+                new_id, e
+            )
+        })?;
+        log::info!(
+            "[glyph account] migrated v0.3 auth/ -> accounts/{}",
+            new_id
+        );
+
+        let label = format!("Account 1");
+        let file = AccountsFile {
+            schema_version: ACCOUNTS_SCHEMA_VERSION,
+            accounts: vec![Account {
+                id: new_id.clone(),
+                label,
+                color: DEFAULT_ACCOUNT_COLOR.to_string(),
+                added_at: now_unix_ms(),
+                last_known: LastKnown::default(),
+            }],
+            default_account_id: Some(new_id.clone()),
+            per_window_account: HashMap::from([("main".to_string(), new_id.clone())]),
+            multi_account_tos_acknowledged_at: None,
+        };
+        save_accounts(app, &file)?;
+        stamp_account_id_on_legacy_state(&app_local, &new_id)?;
+    } else {
+        // Case C: fresh install. Empty accounts.json so subsequent loads
+        // skip the legacy_auth.exists() probe.
+        save_accounts(app, &AccountsFile::default())?;
+        log::info!("[glyph account] fresh install: wrote empty accounts.json");
+    }
+    Ok(())
+}
+
+// Walk every `state*.json` in the app-local-data dir and add
+// `accountId: <id>` to any session object that lacks one. Skips files
+// that fail to parse (corruption isn't this function's problem) but
+// logs them. Atomic write per file.
+fn stamp_account_id_on_legacy_state(app_local: &std::path::Path, account_id: &str) -> Result<(), String> {
+    let entries = match std::fs::read_dir(app_local) {
+        Ok(e) => e,
+        Err(_) => return Ok(()), // dir doesn't exist yet -> nothing to stamp
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !(name.starts_with("state") && name.ends_with(".json")) {
+            continue;
+        }
+        let content = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!("[glyph account] stamp skip {}: read err {}", name, e);
+                continue;
+            }
+        };
+        let mut v: Value = match serde_json::from_str(&content) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("[glyph account] stamp skip {}: parse err {}", name, e);
+                continue;
+            }
+        };
+        let arr = match v.as_array_mut() {
+            Some(a) => a,
+            None => continue,
+        };
+        let mut changed = 0usize;
+        for session in arr.iter_mut() {
+            if let Some(obj) = session.as_object_mut() {
+                if !obj.contains_key("accountId") {
+                    obj.insert(
+                        "accountId".to_string(),
+                        Value::String(account_id.to_string()),
+                    );
+                    changed += 1;
+                }
+            }
+        }
+        if changed > 0 {
+            let serialized =
+                serde_json::to_string(&v).map_err(|e| format!("re-serialize {}: {}", name, e))?;
+            let mut tmp = path.clone();
+            tmp.set_extension("json.tmp");
+            std::fs::write(&tmp, serialized)
+                .map_err(|e| format!("write tmp {}: {}", name, e))?;
+            std::fs::rename(&tmp, &path)
+                .map_err(|e| format!("rename {}: {}", name, e))?;
+            log::info!(
+                "[glyph account] stamped accountId on {} ({} sessions)",
+                name,
+                changed
+            );
+        }
+    }
+    Ok(())
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// Build a `claude` Command pinned to the given account's configDir. This
+// is the v0.5 replacement for v0.3's `glyph_claude_command(app)`. Every
+// spawn site that operates on a specific account (start_session,
+// glyph_oneshot_prompt, glyph_auth_login, glyph_auth_logout, status
+// checks) calls THIS function. The default-account variant below is a
+// thin wrapper used by legacy call sites until they're migrated to
+// pass an explicit account_id in PR3.
+fn glyph_claude_command_for(
+    app: &AppHandle,
+    account_id: &str,
+) -> Result<Command, String> {
+    let dir = account_dir_for(app, account_id)?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        format!("mkdir accounts/{}: {}", account_id, e)
+    })?;
+    let mut cmd = Command::new("claude");
+    cmd.env("CLAUDE_CONFIG_DIR", &dir);
+    log::info!(
+        "[glyph auth] using config dir={} account={}",
+        dir.display(),
+        account_id
+    );
+    Ok(cmd)
+}
+
+// Build a `claude` Command WITHOUT pinning `CLAUDE_CONFIG_DIR`. Used by
+// preflight (`--version`, `auth status --json` shim-sanity check) where
+// the goal is to verify the binary is responsive, not to read any
+// account's credential. Letting the CLI fall back to its default makes
+// the preflight independent of whether accounts.json has been written
+// yet. Returns an unconfigured `Command` — caller adds the args.
+fn glyph_claude_command_unauth() -> Command {
+    Command::new("claude")
+}
+
+// Idempotent helper used by `glyph_auth_login` to handle the fresh-install
+// case: if no account is configured yet, create a placeholder "Account 1"
+// row + dir so the imminent `claude auth login` spawn has somewhere to
+// write the credential. Returns the (possibly newly-created) default
+// account_id. Safe to call on already-configured installs — the early
+// return short-circuits before any mutation.
+//
+// PR3 replaces this with the full add-account flow (named, color-picked,
+// ToS-acknowledged for the second account onwards). PR2 just preserves
+// v0.3's "click התחבר and it works" UX so the migration doesn't regress
+// the existing sign-in flow.
+fn ensure_first_account(app: &AppHandle) -> Result<String, String> {
+    let mut file = load_accounts(app)?;
+    if let Some(default_id) = file.default_account_id.clone() {
+        // Already configured. Defensive: make sure the dir actually exists
+        // (could have been hand-deleted between launches).
+        let dir = account_dir_for(app, &default_id)?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("recreate accounts/{}: {}", default_id, e))?;
+        return Ok(default_id);
+    }
+    let new_id = uuid::Uuid::new_v4().to_string();
+    let dir = account_dir_for(app, &new_id)?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("create accounts/{}: {}", new_id, e))?;
+    file.accounts.push(Account {
+        id: new_id.clone(),
+        label: "Account 1".to_string(),
+        color: DEFAULT_ACCOUNT_COLOR.to_string(),
+        added_at: now_unix_ms(),
+        last_known: LastKnown::default(),
+    });
+    file.default_account_id = Some(new_id.clone());
+    file.per_window_account
+        .insert("main".to_string(), new_id.clone());
+    save_accounts(app, &file)?;
+    log::info!(
+        "[glyph account] ensure_first_account created id={}",
+        new_id
+    );
+    Ok(new_id)
+}
+
+#[tauri::command]
+fn glyph_list_accounts(app: AppHandle) -> Result<AccountsFile, String> {
+    let file = load_accounts(&app)?;
+    log::info!(
+        "[glyph account] list_accounts count={} default={:?}",
+        file.accounts.len(),
+        file.default_account_id
+    );
+    Ok(file)
+}
+
+#[tauri::command]
+fn glyph_get_default_account_id(app: AppHandle) -> Result<Option<String>, String> {
+    let file = load_accounts(&app)?;
+    Ok(file.default_account_id)
+}
+
+// ─── End Phase 0.5 multi-account module ────────────────────────────────────
+
+// Ease-out cubic. Matches the JS `cubic-bezier(0.33, 1, 0.68, 1)` curve
+// applied to the sidebar's CSS width transition on the frontend, so the
+// window-bounds animation and the sidebar-width animation track each other
+// frame-for-frame.
+fn ease_out_cubic(t: f64) -> f64 {
+    let inv = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - inv * inv * inv
+}
+
+// Animate the window position+size in lockstep with the sidebar's CSS width
+// transition. The chat content is centered in a content area whose width is
+// `window_width - sidebar_width - toggle`. By growing the window's outer
+// width at the same rate as the sidebar's inner width, that content area
+// stays a constant width throughout the animation — the chat doesn't
+// re-center, it stays still while the sidebar slides into view from the
+// left. This is the only way to avoid the visible "jump" the earlier
+// atomic-snap implementation produced (chat re-centered for ~1 paint
+// between the React render and the OS resize).
+//
+// Returns the leftward growth that was *targeted* (so the matching close
+// knows how much to shift back). Spawns a tokio task that drives the
+// animation at ~60Hz via raw SetWindowPos on Windows; returns immediately
+// so the JS-side CSS transition can start in the same paint frame.
+//
+// Sync the OS window class brush (`hbrBackground`) to a specific RGB color.
+// This is what the OS uses to erase newly-exposed pixel areas during a
+// window resize. If it doesn't match the page's actual rendered bg, the
+// per-frame sidebar-toggle resize exposes a visible vertical strip at the
+// window's right edge (where WebView2's swap chain lags one frame behind
+// the OS HWND growth).
+//
+// Tauri's own `setBackgroundColor` is supposed to set this on Windows but
+// in practice the visible flash persists with just that API in place, so
+// we go direct to Win32 with `SetClassLongPtrW(GCLP_HBRBACKGROUND)` to
+// guarantee the brush is updated.
+//
+// Called from `applyTheme` in JS so the brush always tracks the active
+// theme — no hardcoded color, works in both light and dark.
+#[tauri::command]
+fn glyph_set_window_class_bg(
+    webview: tauri::WebviewWindow,
+    r: u8,
+    g: u8,
+    b: u8,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetClassLongPtrW, GCLP_HBRBACKGROUND,
+        };
+        let hwnd = webview.hwnd().map_err(|e| format!("hwnd: {}", e))?;
+        // COLORREF on Windows is 0x00BBGGRR — note the byte order is BGR.
+        let color: u32 = ((b as u32) << 16) | ((g as u32) << 8) | (r as u32);
+        // SAFETY: hwnd is valid for the lifetime of the window; CreateSolidBrush
+        // allocates a GDI brush owned by us, which we transfer ownership of to
+        // the window class via SetClassLongPtrW. The previously-installed brush
+        // (returned by SetClassLongPtrW) we then free with DeleteObject so we
+        // don't leak it across theme switches.
+        unsafe {
+            let new_brush = CreateSolidBrush(color);
+            if new_brush.is_null() {
+                return Err("CreateSolidBrush returned NULL".into());
+            }
+            let old = SetClassLongPtrW(hwnd.0 as _, GCLP_HBRBACKGROUND, new_brush as isize);
+            if old != 0 {
+                DeleteObject(old as _);
+            }
+        }
+        eprintln!("[glyph theme] set hbrBackground = rgb({}, {}, {})", r, g, b);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (webview, r, g, b);
+    }
+    Ok(())
+}
+
+// Re-build the system-tray menu with localized labels. Called from the
+// frontend after i18n boots and whenever the user changes language in
+// Settings. Without this, the tray menu stays whatever the setup()
+// initial labels were (Hebrew, the existing default).
+//
+// IDs (tray-show / tray-new / tray-quit) stay literal — they're the
+// event keys the on_menu_event handler in setup() matches against,
+// not user-visible text.
+//
+// Plan: _plans/2026-05-17-i18n-english-rtl-preserved.md.
+#[tauri::command]
+fn glyph_update_tray_labels(
+    app: tauri::AppHandle,
+    show: String,
+    new_session: String,
+    quit: String,
+) -> Result<(), String> {
+    let tray = app
+        .tray_by_id("glyph-tray")
+        .ok_or_else(|| "tray 'glyph-tray' not found".to_string())?;
+    let menu = Menu::with_items(
+        &app,
+        &[
+            &MenuItem::with_id(&app, "tray-show", &show, true, None::<&str>)
+                .map_err(|e| format!("build tray-show: {}", e))?,
+            &MenuItem::with_id(&app, "tray-new", &new_session, true, None::<&str>)
+                .map_err(|e| format!("build tray-new: {}", e))?,
+            &PredefinedMenuItem::separator(&app)
+                .map_err(|e| format!("build separator: {}", e))?,
+            &MenuItem::with_id(&app, "tray-quit", &quit, true, None::<&str>)
+                .map_err(|e| format!("build tray-quit: {}", e))?,
+        ],
+    )
+    .map_err(|e| format!("build menu: {}", e))?;
+    tray.set_menu(Some(menu))
+        .map_err(|e| format!("set tray menu: {}", e))?;
+    eprintln!(
+        "[glyph tray locale] updated labels show={:?} new={:?} quit={:?}",
+        show, new_session, quit
+    );
+    Ok(())
+}
+
+// Rapid toggling is handled via the SidebarAnim generation counter — each
+// new invocation bumps the counter, in-flight tasks abort when they see
+// they're no longer the current generation.
+#[tauri::command]
+async fn glyph_animate_sidebar_resize(
+    webview: tauri::WebviewWindow,
+    state: tauri::State<'_, SidebarAnim>,
+    side: String,
+    opening: bool,
+    sidebar_css_width: f64,
+    leftward_growth_to_undo: i32,
+    duration_ms: u64,
+) -> Result<i32, String> {
+    let scale = webview
+        .scale_factor()
+        .map_err(|e| format!("scale_factor: {}", e))?;
+    let sidebar_px = (sidebar_css_width * scale).round() as i32;
+    let outer_pos = webview
+        .outer_position()
+        .map_err(|e| format!("outer_position: {}", e))?;
+    let outer_size = webview
+        .outer_size()
+        .map_err(|e| format!("outer_size: {}", e))?;
+
+    let is_right = side == "right";
+    let (target_x, target_outer_w, applied_left_growth) = if opening {
+        let monitor = webview
+            .current_monitor()
+            .map_err(|e| format!("current_monitor: {}", e))?;
+        if is_right {
+            // Right sidebar: prefer growing the window rightward into
+            // available monitor space. When the window is flush against
+            // the monitor's right edge, fall back to growing leftward
+            // for the remainder — mirror of the left sidebar's flush-
+            // left degenerate case. The "applied_left_growth" we return
+            // here is the leftward shift portion (>=0); on close it's
+            // undone the same way as for the left sidebar.
+            let monitor_right = monitor
+                .as_ref()
+                .map(|m| m.position().x + m.size().width as i32)
+                .unwrap_or(outer_pos.x + outer_size.width as i32);
+            let right_room =
+                (monitor_right - (outer_pos.x + outer_size.width as i32)).max(0);
+            let right_growth = sidebar_px.min(right_room);
+            let leftover_growth = sidebar_px - right_growth;
+            (
+                outer_pos.x - leftover_growth,
+                (outer_size.width as i32 + sidebar_px).max(1),
+                leftover_growth,
+            )
+        } else {
+            let monitor_left = monitor.map(|m| m.position().x).unwrap_or(0);
+            let left_room = (outer_pos.x - monitor_left).max(0);
+            let left_growth = sidebar_px.min(left_room);
+            (
+                outer_pos.x - left_growth,
+                (outer_size.width as i32 + sidebar_px).max(1),
+                left_growth,
+            )
+        }
+    } else {
+        (
+            outer_pos.x + leftward_growth_to_undo,
+            (outer_size.width as i32 - sidebar_px).max(1),
+            0,
+        )
+    };
+
+    let start_x = outer_pos.x;
+    let start_w = outer_size.width as i32;
+    let y = outer_pos.y;
+    let h = outer_size.height as i32;
+
+    eprintln!(
+        "[glyph sidebar] animate side={} opening={} sidebar_px={} from=({}, {}/{}) -> to=({}, {}/{}) over {}ms",
+        side, opening, sidebar_px, start_x, start_w, h, target_x, target_outer_w, h, duration_ms
+    );
+
+    // Bump generation and capture our slot so a later invocation can cancel us.
+    // Currently a single counter spans both sides: if the user toggles the
+    // OTHER sidebar mid-animation, the in-flight task aborts and the freshly-
+    // started one takes over the SetWindowPos stream. In practice 200ms is
+    // short enough that this is rare; if it becomes visible we'll split per
+    // side and merge their contributions cooperatively.
+    let my_gen = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let gen_arc = Arc::clone(&state.generation);
+    let webview_clone = webview.clone();
+    let side_log = side.clone();
+
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let total = Duration::from_millis(duration_ms.max(1));
+        let mut ticker = tokio::time::interval(Duration::from_millis(16));
+        // First tick fires immediately; that's fine — gives us a frame at
+        // progress~0 right away to align with the CSS transition's first frame.
+        ticker.tick().await;
+
+        loop {
+            // Newer animation has started — bail out so we don't fight it.
+            if gen_arc.load(Ordering::SeqCst) != my_gen {
+                eprintln!(
+                    "[glyph sidebar] anim side={} gen={} superseded; aborting",
+                    side_log, my_gen
+                );
+                return;
+            }
+
+            let elapsed = started.elapsed();
+            let progress = (elapsed.as_secs_f64() / total.as_secs_f64()).min(1.0);
+            let eased = ease_out_cubic(progress);
+
+            let curr_x =
+                (start_x as f64 + (target_x - start_x) as f64 * eased).round() as i32;
+            let curr_w = (start_w as f64
+                + (target_outer_w - start_w) as f64 * eased)
+                .round()
+                .max(1.0) as i32;
+
+            #[cfg(windows)]
+            {
+                use windows_sys::Win32::UI::WindowsAndMessaging::{
+                    SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+                };
+                let hwnd = match webview_clone.hwnd() {
+                    Ok(h) => h.0 as *mut std::ffi::c_void,
+                    Err(e) => {
+                        eprintln!("[glyph sidebar] hwnd error mid-anim: {}", e);
+                        return;
+                    }
+                };
+                // SAFETY: hwnd is owned by this app and remains valid for the
+                // window's lifetime; SetWindowPos can be called from any thread
+                // and the OS marshals it to the message-pump thread. SWP flags
+                // preserve focus and z-order so typing in the composer survives.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        curr_x,
+                        y,
+                        curr_w,
+                        h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                use tauri::PhysicalSize;
+                let _ = webview_clone
+                    .set_position(PhysicalPosition::new(curr_x, y));
+                let _ = webview_clone
+                    .set_size(PhysicalSize::new(curr_w as u32, h as u32));
+            }
+
+            if progress >= 1.0 {
+                eprintln!(
+                    "[glyph sidebar] anim side={} gen={} complete",
+                    side_log, my_gen
+                );
+                return;
+            }
+
+            ticker.tick().await;
+        }
+    });
+
+    Ok(applied_left_growth)
+}
+
+// ─── Claude native session listing (M3) ──────────────────────────────
+//
+// Reads `~/.claude/projects/<encoded-cwd>/*.jsonl` — the conversation
+// logs Claude Code writes for every session in a given working
+// directory. Separate from glyph_list_claude_sessions above which
+// reads `~/.claude/sessions/*.json` (Claude's session-info index, a
+// different store with different fields).
+//
+// We never write to ~/.claude/projects — read-only is enforced by the
+// fact that no command in this file calls fs::write on a path that
+// resolves under it. Security note per rule 13: paths are constructed
+// from the home directory + the caller-supplied cwd encoded via our
+// own algorithm; we never accept a raw filesystem path from the
+// frontend.
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct ClaudeProjectSessionMeta {
+    // Filename minus `.jsonl`. Claude writes session UUIDs as the file
+    // stem, so this is what `claude --resume <id>` accepts.
+    session_id: String,
+    // The encoded directory name this session lives in. For the
+    // current-project fetch this matches the caller's encoding of
+    // their cwd; for all-projects it lets the React side group rows.
+    project_dir: String,
+    // Absolute path on disk. Useful for diagnostics + future "reveal
+    // in file manager" actions.
+    file_path: String,
+    // Title heuristic — first 60 chars of the first user message's
+    // text content. "(אין תוכן)" when no text was found in the head
+    // window (image-only first turns, queue-operation only, etc.).
+    title: String,
+    // RFC3339 timestamp string from the first user message, when
+    // present. Sent as a string so the React side can parse with
+    // `new Date(s)` without us pulling chrono into Cargo.toml.
+    first_timestamp: Option<String>,
+    // File mtime in ms since epoch. Used to sort sessions by recency
+    // since we don't scan the whole file for last_message_timestamp.
+    last_modified: i64,
+    // M4 content search: lowercased concatenation of all user +
+    // assistant text content found in the head window, capped at
+    // SEARCH_PREVIEW_CAP_BYTES. Lets the right-sidebar search match
+    // body content (not just titles) without re-reading the .jsonl on
+    // every keystroke. Council pushed back on full-text search for
+    // perf reasons; this bounded preview is the compromise — covers
+    // the opening few exchanges of every session, misses content past
+    // the head window for long conversations.
+    search_preview: String,
+}
+
+// Per-session cap on the searchable text we ship to the frontend. 16
+// KB covers a typical opening exchange (a few user messages + a
+// couple of assistant responses) in either Hebrew or English. Bigger
+// caps inflate React state and the IPC payload; smaller caps miss
+// substantive content.
+const SEARCH_PREVIEW_CAP_BYTES: usize = 16 * 1024;
+
+// Claude's `~/.claude/projects/` directory naming algorithm: replace
+// path separators (\ and /), drive-letter colons, and spaces with `-`.
+// Verified against `c--Projects-claude-terminal` for the cwd
+// `c:\Projects\claude terminal` on Yoav's machine, 2026-05-16.
+fn encode_cwd_for_claude(cwd: &str) -> String {
+    cwd.chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | ' ' => '-',
+            _ => c,
+        })
+        .collect()
+}
+
+// Read up to `max_bytes` from the start of a file. The session JSONL
+// files can be 600k+ tokens; we only need enough head to find the
+// first `type:"user"` entry, and bounding the read keeps disk and
+// memory usage predictable.
+fn read_head_lossy(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; max_bytes];
+    let n = f.read(&mut buf)?;
+    buf.truncate(n);
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+// Scan the head window and concatenate all user + assistant text
+// content into a single lowercase string for substring search.
+// Stops at SEARCH_PREVIEW_CAP_BYTES to keep React state bounded. Skips
+// image / tool-use content — those aren't searchable text. Lowercased
+// here so the React side can `includes(query.toLowerCase())` without
+// re-allocating per row per keystroke.
+fn extract_search_preview(preview: &str, cap_bytes: usize) -> String {
+    let mut out = String::with_capacity(cap_bytes.min(8 * 1024));
+    for line in preview.lines() {
+        if out.len() >= cap_bytes {
+            break;
+        }
+        let value: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if kind != "user" && kind != "assistant" {
+            continue;
+        }
+        let content = value.get("message").and_then(|m| m.get("content"));
+        let mut text_parts: Vec<String> = Vec::new();
+        match content {
+            Some(Value::String(s)) => text_parts.push(s.clone()),
+            Some(Value::Array(arr)) => {
+                for item in arr {
+                    if item.get("type").and_then(|v| v.as_str()) != Some("text") {
+                        continue;
+                    }
+                    if let Some(s) = item.get("text").and_then(|v| v.as_str()) {
+                        text_parts.push(s.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        for piece in text_parts {
+            if out.len() >= cap_bytes {
+                break;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            let remaining = cap_bytes.saturating_sub(out.len());
+            if piece.len() <= remaining {
+                out.push_str(&piece);
+            } else {
+                // Truncate at a UTF-8 char boundary so we never split
+                // a Hebrew character in half.
+                let mut end = remaining;
+                while end > 0 && !piece.is_char_boundary(end) {
+                    end -= 1;
+                }
+                out.push_str(&piece[..end]);
+            }
+        }
+    }
+    out.to_lowercase()
+}
+
+// Scan the head of a session JSONL for the first user message and
+// extract a title heuristic. Returns the title (truncated to 60 chars)
+// and the message timestamp as an RFC3339 string when present.
+fn parse_first_user_message(preview: &str) -> (String, Option<String>) {
+    for line in preview.lines() {
+        let value: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if value.get("type").and_then(|v| v.as_str()) != Some("user") {
+            continue;
+        }
+        let ts = value
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let content = value.get("message").and_then(|m| m.get("content"));
+        let text = match content {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .find_map(|item| {
+                    if item.get("type").and_then(|v| v.as_str()) != Some("text") {
+                        return None;
+                    }
+                    item.get("text")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        if text.trim().is_empty() {
+            continue;
+        }
+        let title: String = text.chars().take(60).collect();
+        return (title, ts);
+    }
+    (String::from("(אין תוכן)"), None)
+}
+
+// Scan a single project directory's JSONL files and return their
+// metadata. Used by both the current-project and all-projects entry
+// points. Skips files that aren't `.jsonl`, files we can't read, and
+// files whose head doesn't contain a user message — those last ones
+// are usually queue-only sessions that never reached an exchange.
+fn scan_claude_project_dir(
+    project_dir: &std::path::Path,
+) -> std::io::Result<Vec<ClaudeProjectSessionMeta>> {
+    let read = std::fs::read_dir(project_dir)?;
+    let dir_name = project_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    let mut out: Vec<ClaudeProjectSessionMeta> = Vec::new();
+    for entry in read.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let session_id = match path.file_stem().and_then(|s| s.to_str()) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => continue,
+        };
+        let metadata = match entry.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!(
+                    "[glyph sessions claude] parse error filePath={} error=\"{}\"",
+                    path.display(),
+                    e
+                );
+                continue;
+            }
+        };
+        let mtime = metadata
+            .modified()
+            .ok()
+            .and_then(|t| {
+                t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok()
+            })
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        // Wider head read (128 KB) so search_preview catches more of
+        // the opening exchanges, not just the first user message. A
+        // single image-base64 payload can eat 100+ KB on its own — the
+        // text extractor skips those, so the wider read mostly buys
+        // us additional text-bearing lines for search.
+        let preview = match read_head_lossy(&path, 128 * 1024) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "[glyph sessions claude] parse error filePath={} error=\"{}\"",
+                    path.display(),
+                    e
+                );
+                continue;
+            }
+        };
+        let (title, first_timestamp) = parse_first_user_message(&preview);
+        let search_preview =
+            extract_search_preview(&preview, SEARCH_PREVIEW_CAP_BYTES);
+        out.push(ClaudeProjectSessionMeta {
+            session_id,
+            project_dir: dir_name.clone(),
+            file_path: path.to_string_lossy().to_string(),
+            title,
+            first_timestamp,
+            last_modified: mtime,
+            search_preview,
+        });
+    }
+    out.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+    Ok(out)
+}
+
+// Validate that a candidate path is still under `~/.claude/projects/`
+// after canonicalization. Defense in depth for rule 13 — even though
+// the encoded-cwd input comes from React state (not user input), a
+// future caller passing a `..\..\..` segment shouldn't escape the
+// project root. Returns the canonicalized path on success, an error
+// otherwise.
+fn ensure_under_claude_projects(
+    candidate: &std::path::Path,
+    projects_root: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let canonical_candidate = candidate
+        .canonicalize()
+        .map_err(|e| format!("canonicalize candidate: {}", e))?;
+    let canonical_root = projects_root
+        .canonicalize()
+        .map_err(|e| format!("canonicalize root: {}", e))?;
+    if !canonical_candidate.starts_with(&canonical_root) {
+        return Err(format!(
+            "path traversal attempt: {} not under {}",
+            canonical_candidate.display(),
+            canonical_root.display()
+        ));
+    }
+    Ok(canonical_candidate)
+}
+
+#[tauri::command]
+async fn glyph_list_claude_project_sessions(
+    app: tauri::AppHandle,
+    project_cwd: String,
+) -> Result<Vec<ClaudeProjectSessionMeta>, String> {
+    let started = std::time::Instant::now();
+    let home = app
+        .path()
+        .home_dir()
+        .map_err(|e| format!("home_dir: {}", e))?;
+    let projects_root = home.join(".claude").join("projects");
+    if !projects_root.exists() {
+        eprintln!(
+            "[glyph sessions claude] read done count=0 reason=\"projects root missing\""
+        );
+        return Ok(Vec::new());
+    }
+    let encoded = encode_cwd_for_claude(&project_cwd);
+    let project_dir = projects_root.join(&encoded);
+    eprintln!(
+        "[glyph sessions claude] read start projectCwd=\"{}\" encoded=\"{}\"",
+        project_cwd, encoded
+    );
+    if !project_dir.exists() {
+        eprintln!(
+            "[glyph sessions claude] read done count=0 reason=\"project dir missing\" dir=\"{}\"",
+            project_dir.display()
+        );
+        return Ok(Vec::new());
+    }
+    let safe_dir = ensure_under_claude_projects(&project_dir, &projects_root)?;
+    let out = scan_claude_project_dir(&safe_dir)
+        .map_err(|e| format!("scan_claude_project_dir: {}", e))?;
+    eprintln!(
+        "[glyph sessions claude] read done count={} dir=\"{}\" elapsedMs={}",
+        out.len(),
+        safe_dir.display(),
+        started.elapsed().as_millis()
+    );
+    Ok(out)
+}
+
+#[tauri::command]
+async fn glyph_list_all_claude_project_sessions(
+    app: tauri::AppHandle,
+) -> Result<Vec<ClaudeProjectSessionMeta>, String> {
+    let started = std::time::Instant::now();
+    let home = app
+        .path()
+        .home_dir()
+        .map_err(|e| format!("home_dir: {}", e))?;
+    let projects_root = home.join(".claude").join("projects");
+    if !projects_root.exists() {
+        return Ok(Vec::new());
+    }
+    eprintln!("[glyph sessions claude] read start scope=\"all projects\"");
+    let read = std::fs::read_dir(&projects_root)
+        .map_err(|e| format!("read_dir: {}", e))?;
+    let mut combined: Vec<ClaudeProjectSessionMeta> = Vec::new();
+    for entry in read.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let safe = match ensure_under_claude_projects(&path, &projects_root) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!(
+                    "[glyph sessions claude] skip non-canonical dir {}: {}",
+                    path.display(),
+                    e
+                );
+                continue;
+            }
+        };
+        match scan_claude_project_dir(&safe) {
+            Ok(mut entries) => combined.append(&mut entries),
+            Err(e) => {
+                eprintln!(
+                    "[glyph sessions claude] scan dir failed {}: {}",
+                    safe.display(),
+                    e
+                );
+            }
+        }
+    }
+    combined.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+    eprintln!(
+        "[glyph sessions claude] read done scope=\"all\" count={} elapsedMs={}",
+        combined.len(),
+        started.elapsed().as_millis()
+    );
+    Ok(combined)
+}
+
+// Apply a synchronous delta to the window's outer bounds so the user can
+// drag-resize the right (or left) sidebar in real time. Unlike
+// glyph_animate_sidebar_resize which runs an easing loop over ~200ms, this
+// command applies one SetWindowPos call per invocation and returns
+// immediately — pointermove dispatches it at ~60Hz and the visual lag
+// stays within a frame.
+//
+// Semantics (right sidebar):
+// - delta_css_width > 0 grows the sidebar. We try to take the room from
+//   the natural side first (monitor.right for the right sidebar). When
+//   that's exhausted, the remainder shifts the window leftward and adds
+//   to current_shift so close can undo it later.
+// - delta_css_width < 0 shrinks the sidebar. We undo accumulated shift
+//   first (window slides back toward its original x), then trim the
+//   remainder off the natural edge.
+//
+// Bumps the SidebarAnim generation counter so any in-flight open/close
+// animation aborts — the drag is the new authoritative source of window
+// bounds.
+#[tauri::command]
+async fn glyph_resize_sidebar_drag(
+    webview: tauri::WebviewWindow,
+    state: tauri::State<'_, SidebarAnim>,
+    side: String,
+    delta_css_width: f64,
+    current_shift: i32,
+) -> Result<i32, String> {
+    let scale = webview
+        .scale_factor()
+        .map_err(|e| format!("scale_factor: {}", e))?;
+    let outer_pos = webview
+        .outer_position()
+        .map_err(|e| format!("outer_position: {}", e))?;
+    let outer_size = webview
+        .outer_size()
+        .map_err(|e| format!("outer_size: {}", e))?;
+
+    let delta_px = (delta_css_width * scale).round() as i32;
+    let is_right = side == "right";
+
+    let (target_x, target_w, new_shift) = if delta_px == 0 {
+        // No-op tick (pointer moved sub-pixel). Skip the SetWindowPos
+        // call but still return the (unchanged) shift so the caller's
+        // ref stays in sync.
+        return Ok(current_shift);
+    } else if delta_px > 0 {
+        let monitor = webview
+            .current_monitor()
+            .map_err(|e| format!("current_monitor: {}", e))?;
+        if is_right {
+            let monitor_right = monitor
+                .as_ref()
+                .map(|m| m.position().x + m.size().width as i32)
+                .unwrap_or(outer_pos.x + outer_size.width as i32);
+            let right_room =
+                (monitor_right - (outer_pos.x + outer_size.width as i32)).max(0);
+            let right_growth = delta_px.min(right_room);
+            let leftover = delta_px - right_growth;
+            (
+                outer_pos.x - leftover,
+                outer_size.width as i32 + delta_px,
+                current_shift + leftover,
+            )
+        } else {
+            let monitor_left = monitor.as_ref().map(|m| m.position().x).unwrap_or(0);
+            let left_room = (outer_pos.x - monitor_left).max(0);
+            let left_growth = delta_px.min(left_room);
+            (
+                outer_pos.x - left_growth,
+                outer_size.width as i32 + delta_px,
+                current_shift + left_growth,
+            )
+        }
+    } else {
+        // delta_px < 0: shrinking. Undo accumulated leftward shift first,
+        // then take the remainder off the natural edge. is_right is
+        // irrelevant in this branch — both sides accumulate "leftward
+        // shift" symmetrically (the variable name is historical).
+        let shrink = -delta_px;
+        let undo = shrink.min(current_shift);
+        (
+            outer_pos.x + undo,
+            outer_size.width as i32 + delta_px,
+            current_shift - undo,
+        )
+    };
+
+    let y = outer_pos.y;
+    let h = outer_size.height as i32;
+
+    // Bump the generation counter so any in-flight animation aborts.
+    let _new_gen = state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+        };
+        let hwnd = webview.hwnd().map_err(|e| format!("hwnd: {}", e))?;
+        // SAFETY: hwnd belongs to this app; SetWindowPos can be called
+        // from any thread and is marshalled to the message-pump thread.
+        unsafe {
+            SetWindowPos(
+                hwnd.0 as *mut std::ffi::c_void,
+                std::ptr::null_mut(),
+                target_x,
+                y,
+                target_w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use tauri::PhysicalSize;
+        let _ = webview.set_position(PhysicalPosition::new(target_x, y));
+        let _ = webview.set_size(PhysicalSize::new(target_w as u32, h as u32));
+    }
+
+    Ok(new_shift)
+}
+
+// Telemetry-only command. Logs the current monitor configuration to the
+// terminal so we can verify the window/monitor math on real hardware — in
+// particular dual-monitor setups with a portrait-orientation secondary,
+// where DPI and aspect transitions are most likely to surprise the right-
+// sidebar grow math. Yoav runs this once per monitor position when M1 is
+// being verified. Stays in the codebase as a diagnostic for future window-
+// physics bugs. Returns () because the eprintln output is the actual
+// payload; we don't need to round-trip it back through IPC.
+#[tauri::command]
+async fn glyph_dump_monitors(webview: tauri::WebviewWindow) -> Result<(), String> {
+    let scale = webview
+        .scale_factor()
+        .map_err(|e| format!("scale_factor: {}", e))?;
+    let outer_pos = webview
+        .outer_position()
+        .map_err(|e| format!("outer_position: {}", e))?;
+    let outer_size = webview
+        .outer_size()
+        .map_err(|e| format!("outer_size: {}", e))?;
+    let inner_size = webview
+        .inner_size()
+        .map_err(|e| format!("inner_size: {}", e))?;
+    let current_monitor = webview
+        .current_monitor()
+        .map_err(|e| format!("current_monitor: {}", e))?;
+    let available_monitors = webview
+        .available_monitors()
+        .map_err(|e| format!("available_monitors: {}", e))?;
+
+    let cur_name = current_monitor
+        .as_ref()
+        .and_then(|m| m.name().map(|s| s.to_string()));
+
+    eprintln!(
+        "[glyph monitor-debug] window outer=({},{}) {}x{} inner={}x{} scale={}",
+        outer_pos.x,
+        outer_pos.y,
+        outer_size.width,
+        outer_size.height,
+        inner_size.width,
+        inner_size.height,
+        scale
+    );
+    eprintln!(
+        "[glyph monitor-debug] current monitor name={:?}",
+        cur_name
+    );
+    for (i, m) in available_monitors.iter().enumerate() {
+        let mon_name = m.name().map(|s| s.to_string());
+        let is_current = mon_name == cur_name;
+        let pos = m.position();
+        let size = m.size();
+        eprintln!(
+            "[glyph monitor-debug]   [{}] name={:?} pos=({},{}) size={}x{} scale={} current={}",
+            i,
+            mon_name,
+            pos.x,
+            pos.y,
+            size.width,
+            size.height,
+            m.scale_factor(),
+            is_current
+        );
+    }
+
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Decide whether the window-state plugin should own the main window
+    // BEFORE the builder runs - its denylist is read at register time and
+    // checked inside the window-creation hook (which fires before setup).
+    // Honest semantic: toggling this in Settings takes effect on next launch.
+    let remember_main_window_state = read_remember_window_state_at_boot();
+    let mut window_state_builder = tauri_plugin_window_state::Builder::default();
+    if !remember_main_window_state {
+        window_state_builder = window_state_builder.with_denylist(&["main"]);
+        eprintln!(
+            "[glyph window-state] main denylisted - launch will use tauri.conf defaults"
+        );
+    } else {
+        eprintln!("[glyph window-state] main enabled - last size/position will restore");
+    }
     tauri::Builder::default()
         .manage(ChildRegistry::default())
+        .manage(PendingSessions::default())
+        .manage(SpareWindow::default())
+        .manage(SidebarAnim::default())
+        .manage(AuthLoginChild::default())
+        // Single-instance routing: when a second Glyph.exe launches it forwards
+        // its argv to the first instance and exits, so the user gets exactly
+        // one window instead of two stacked windows. The callback is fired in
+        // the existing process — focus and unhide the main window so the
+        // attempted second launch surfaces it instead of silently dropping.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
+        // Opens external URLs in the system browser. Without this, plain
+        // <a target="_blank"> clicks inside the WebView silently no-op.
+        .plugin(tauri_plugin_opener::init())
+        // PTY plugin for the Raw CLI escape hatch. Frontend calls go through
+        // `tauri-pty` (npm). The plugin handles ConPTY on Windows and Unix
+        // ptys on macOS/Linux. Wired up here as foundation; the React side
+        // will mount xterm.js against it.
+        .plugin(tauri_plugin_pty::init())
+        // Persists window size and position across launches. First launch uses
+        // the width/height defaults in tauri.conf.json; afterwards the plugin
+        // listens to window move/resize events and restores the last geometry
+        // automatically on next start. No JS-side calls required.
+        //
+        // The user-facing `rememberWindowState` toggle in Settings is honored
+        // by denylisting the `main` label when off (see
+        // `read_remember_window_state_at_boot` above). The denylist is decided
+        // at register time, so the toggle takes effect on the next launch.
+        // Popped-out session windows (`session-<uuid>`) are unaffected.
+        .plugin(window_state_builder.build())
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -911,6 +4384,222 @@ pub fn run() {
                         .build(),
                 )?;
             }
+            // --reset-settings escape hatch (PR-1 of the comprehensive
+            // Settings system — see _plans/2026-05-16-glyph-settings.md).
+            // If the user manages to lock themselves out via a bad combo
+            // (e.g. accent so close to bg that the gear button is
+            // invisible), they can launch Glyph from a terminal with
+            // `glyph --reset-settings` to rename the current file aside
+            // and boot with DEFAULT_GLYPH_SETTINGS. The original is kept
+            // as a timestamped sibling so the user can salvage tweaks.
+            //
+            // Runs synchronously before the WebView mounts: by the time
+            // the frontend's load_glyph_settings invoke fires, the file
+            // is already gone and load returns None.
+            //
+            // Note: tauri_plugin_single_instance forwards args to the
+            // existing instance, so this flag only takes effect on a
+            // FRESH launch (no Glyph already running). That's correct —
+            // the recovery scenario is "I closed Glyph because it was
+            // unusable, now I'm re-launching it from a terminal."
+            let args: Vec<String> = std::env::args().collect();
+            if args.iter().any(|a| a == "--reset-settings") {
+                match glyph_settings_path(&app.handle()) {
+                    Ok(path) if path.exists() => {
+                        let backup = path.with_file_name(format!(
+                            "glyph-settings.reset-backup-{}.json",
+                            settings_backup_suffix()
+                        ));
+                        match std::fs::rename(&path, &backup) {
+                            Ok(()) => eprintln!(
+                                "[glyph settings] --reset-settings: renamed to {}",
+                                backup.display()
+                            ),
+                            Err(e) => eprintln!(
+                                "[glyph settings] --reset-settings: rename failed: {}",
+                                e
+                            ),
+                        }
+                    }
+                    Ok(_) => eprintln!(
+                        "[glyph settings] --reset-settings: no file to reset"
+                    ),
+                    Err(e) => eprintln!(
+                        "[glyph settings] --reset-settings: path error: {}",
+                        e
+                    ),
+                }
+            }
+            // Hardening for tauri-plugin-window-state: the plugin only
+            // writes its state file to disk on `RunEvent::Exit`. In `npm
+            // run tauri dev`, Ctrl+C kills the cargo-run process before
+            // Exit fires, so resizes from the dev session are lost and
+            // the next launch restores a stale geometry. Mirror the save
+            // on every CloseRequested for the main window so the disk
+            // file is always current. Popped-out session windows already
+            // get cleaned up at Destroyed (see new_window.on_window_event
+            // higher in this file) and don't need this.
+            if let Some(main) = app.get_webview_window("main") {
+                let handle_for_close = app.handle().clone();
+                main.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { .. } = event {
+                        match handle_for_close.save_window_state(StateFlags::all()) {
+                            Ok(()) => eprintln!(
+                                "[glyph window-state] flushed on close-requested"
+                            ),
+                            Err(e) => eprintln!(
+                                "[glyph window-state] flush on close-requested failed: {}",
+                                e
+                            ),
+                        }
+                    }
+                });
+            } else {
+                eprintln!(
+                    "[glyph window-state] main window not found at setup - close-requested hook skipped"
+                );
+            }
+            // Pre-warm a hidden spare window so the first tab tear-off is
+            // instant instead of suffering WebView2 cold-start (~1-2s).
+            // We delay 1.5s to let the main window finish mounting first
+            // — spinning up two WebViews simultaneously at startup makes
+            // both feel slower than necessary.
+            //
+            // Must use `tauri::async_runtime::spawn`, NOT `tokio::spawn`:
+            // the setup hook runs synchronously before Tauri starts its
+            // Tokio runtime, so a bare tokio::spawn panics with "no
+            // reactor running". Tauri's wrapper queues the task onto its
+            // own runtime which is available by the time the future
+            // actually runs.
+            // Skip the pre-warm in dev (debug builds). Two reasons:
+            //   1. WebView2 in dev sometimes races the `.visible(false)`
+            //      flag and flashes the spare visible during the slower
+            //      cold-start. Production builds don't pay that extra
+            //      startup cost (no Vite, no HMR, no extra module
+            //      evaluation) so the race doesn't reproduce.
+            //   2. Dev iteration rarely exercises tab tear-off, so the
+            //      optimization is wasted dev resources too.
+            // Production behavior unchanged: tear-offs still benefit
+            // from the warm spare in installed Glyph builds.
+            if !cfg!(debug_assertions) {
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    if let Err(e) = warm_spare_window(&app_handle) {
+                        eprintln!("[glyph spare] initial warm failed: {}", e);
+                    }
+                });
+            } else {
+                eprintln!("[glyph spare] skipped in dev build (debug_assertions on)");
+            }
+
+            // Phase 0.5 PR2 — multi-account migration. Runs synchronously
+            // BEFORE the preflight spawn because subsequent claude spawns
+            // route through `glyph_claude_command` which now reads
+            // accounts.json. Idempotent (no-op on already-migrated
+            // installs). File ops only — no CLI, no network, fast.
+            //
+            // Failure logged but not fatal: a corrupt accounts.json shouldn't
+            // brick the app at launch. The frontend's `glyph_list_accounts`
+            // call will surface the same error in the UI where the user can
+            // see + fix it.
+            if let Err(e) = ensure_v05_migrated(&app.handle()) {
+                log::error!("[glyph account] startup migration failed: {}", e);
+            }
+
+            // Startup preflight (Phase 0.3 step 1). Result lands in
+            // tauri-plugin-log so a misconfigured install ("no claude on
+            // PATH", "claude too old") is visible in the field before the
+            // user even opens the Account modal. The Account modal will
+            // re-invoke `glyph_auth_preflight` itself to surface the same
+            // result in the UI; this call is purely for diagnostics.
+            let preflight_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let result = do_preflight(&preflight_handle).await;
+                log::info!("[glyph auth] startup preflight result={:?}", result);
+            });
+
+            // System tray. Items emit Tauri events the React side picks
+            // up; quit + show are handled here directly. Left-clicking
+            // the tray icon toggles main-window visibility — common
+            // muscle memory for tray-resident apps. Tray menu is OS-
+            // native by definition (no WebView clipping involved).
+            let tray_menu = Menu::with_items(
+                app.handle(),
+                &[
+                    &MenuItem::with_id(app.handle(), "tray-show", "הצג Glyph", true, None::<&str>)?,
+                    &MenuItem::with_id(app.handle(), "tray-new", "שיחה חדשה", true, None::<&str>)?,
+                    &PredefinedMenuItem::separator(app.handle())?,
+                    &MenuItem::with_id(app.handle(), "tray-quit", "יציאה", true, None::<&str>)?,
+                ],
+            )?;
+            // Load tray-specific 16x16 PNG directly via Image::from_bytes
+            // (needs the image-png feature on the tauri crate). Bypasses
+            // default_window_icon which returns the bundle's 32x32 —
+            // Windows would otherwise downscale 32 -> 16 for the standard
+            // DPI tray, softening the edges. Native 16, no scaling.
+            const TRAY_ICON_BYTES: &[u8] = include_bytes!("../icons/tray-16.png");
+            let tray_icon = tauri::image::Image::from_bytes(TRAY_ICON_BYTES)
+                .map_err(|e| format!("load tray icon: {}", e))?;
+            {
+                let rgba = tray_icon.rgba();
+                eprintln!(
+                    "[glyph tray] loaded icon {}x{} bytes_len={} png_size={} first_px=({},{},{},{})",
+                    tray_icon.width(),
+                    tray_icon.height(),
+                    rgba.len(),
+                    TRAY_ICON_BYTES.len(),
+                    rgba[0], rgba[1], rgba[2], rgba[3],
+                );
+            }
+            TrayIconBuilder::with_id("glyph-tray")
+                .icon(tray_icon)
+                .tooltip("Glyph")
+                .menu(&tray_menu)
+                .on_menu_event(|app, event| {
+                    eprintln!("[glyph tray] menu event {}", event.id.as_ref());
+                    match event.id.as_ref() {
+                        "tray-show" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                            }
+                        }
+                        "tray-new" => {
+                            if let Some(w) = app.get_webview_window("main") {
+                                let _ = w.unminimize();
+                                let _ = w.show();
+                                let _ = w.set_focus();
+                                let _ = w.emit("glyph:tray-new-tab", ());
+                            }
+                        }
+                        "tray-quit" => {
+                            app.exit(0);
+                        }
+                        _ => {}
+                    }
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click { button: MouseButton::Left, .. } = event {
+                        let app = tray.app_handle();
+                        if let Some(w) = app.get_webview_window("main") {
+                            match w.is_visible() {
+                                Ok(true) => {
+                                    let _ = w.hide();
+                                }
+                                Ok(false) => {
+                                    let _ = w.unminimize();
+                                    let _ = w.show();
+                                    let _ = w.set_focus();
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                })
+                .build(app)?;
+            eprintln!("[glyph tray] built");
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -921,6 +4610,8 @@ pub fn run() {
             copy_attachment,
             load_sessions,
             save_sessions,
+            load_history,
+            save_history,
             load_workspace,
             save_workspace,
             reveal_in_file_manager,
@@ -935,7 +4626,38 @@ pub fn run() {
             rename_path,
             copy_path,
             move_to_trash,
-            unique_destination
+            unique_destination,
+            get_auth_status,
+            glyph_auth_preflight,
+            glyph_auth_login,
+            glyph_auth_cancel_login,
+            glyph_auth_logout,
+            glyph_oneshot_prompt,
+            load_glyph_settings,
+            save_glyph_settings,
+            glyph_backup_corrupt_settings,
+            glyph_backup_settings_for_migration,
+            glyph_reset_settings_now,
+            glyph_git_diff,
+            glyph_run_shell,
+            glyph_git_branches,
+            glyph_git_current_branch,
+            glyph_list_workspace_files,
+            glyph_git_checkout,
+            glyph_open_url,
+            glyph_claude_home,
+            glyph_list_claude_sessions,
+            glyph_spawn_session_window,
+            glyph_take_pending_session,
+            glyph_animate_sidebar_resize,
+            glyph_resize_sidebar_drag,
+            glyph_dump_monitors,
+            glyph_list_claude_project_sessions,
+            glyph_list_all_claude_project_sessions,
+            glyph_set_window_class_bg,
+            glyph_update_tray_labels,
+            glyph_list_accounts,
+            glyph_get_default_account_id
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

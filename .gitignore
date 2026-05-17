@@ -36,3 +36,8 @@ desktop.ini
 # Glyph state must NEVER be checked in. The live app uses app_local_data_dir.
 .glyph/
 src-tauri/.glyph/
+
+# Claude Code's per-user permissions / preferences. Project-wide
+# `.claude/settings.json` is fair game to commit; the `.local` variant is
+# the per-user override and must never be checked in.
+.claude/settings.local.json

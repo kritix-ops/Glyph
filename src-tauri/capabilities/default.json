@@ -3,10 +3,24 @@
   "identifier": "default",
   "description": "enables the default permissions",
   "windows": [
-    "main"
+    "main",
+    "session-*"
   ],
   "permissions": [
     "core:default",
-    "dialog:default"
+    "core:menu:default",
+    "core:tray:default",
+    "core:window:allow-set-size",
+    "core:window:allow-set-position",
+    "core:window:allow-set-background-color",
+    "core:window:allow-inner-size",
+    "core:window:allow-outer-position",
+    "core:window:allow-outer-size",
+    "core:window:allow-cursor-position",
+    "core:webview:allow-set-webview-background-color",
+    "dialog:default",
+    "opener:default",
+    "pty:default",
+    "window-state:default"
   ]
 }
