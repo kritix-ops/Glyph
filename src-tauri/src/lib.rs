@@ -5011,46 +5011,95 @@ fn ensure_under_claude_projects(
     Ok(canonical_candidate)
 }
 
+// Returns every projects/ root we should scan for claude-native
+// sessions: the global ~/.claude/projects (terminal sessions) plus
+// every accounts/<uuid>/projects (Glyph-spawned sessions, one root
+// per account). Stable order (global first, then accounts by id) so
+// sort-by-date inside scan_claude_project_dir gives consistent UI.
+//
+// PR4 fix for the v0.5 regression: before this, the sidebar's
+// "claude native sessions" only read ~/.claude/projects, so every
+// session a user spawned via Glyph (CLAUDE_CONFIG_DIR points at the
+// per-account dir which holds its own projects/) was invisible in
+// the sidebar.
+fn all_claude_projects_roots(app: &tauri::AppHandle) -> Vec<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(home) = app.path().home_dir() {
+        let p = home.join(".claude").join("projects");
+        if p.exists() {
+            roots.push(p);
+        }
+    }
+    if let Ok(file) = load_accounts(app) {
+        if let Ok(app_local) = app.path().app_local_data_dir() {
+            for a in &file.accounts {
+                let p = app_local.join("accounts").join(&a.id).join("projects");
+                if p.exists() {
+                    roots.push(p);
+                }
+            }
+        }
+    }
+    roots
+}
+
 #[tauri::command]
 async fn glyph_list_claude_project_sessions(
     app: tauri::AppHandle,
     project_cwd: String,
 ) -> Result<Vec<ClaudeProjectSessionMeta>, String> {
     let started = std::time::Instant::now();
-    let home = app
-        .path()
-        .home_dir()
-        .map_err(|e| format!("home_dir: {}", e))?;
-    let projects_root = home.join(".claude").join("projects");
-    if !projects_root.exists() {
-        eprintln!(
-            "[glyph sessions claude] read done count=0 reason=\"projects root missing\""
-        );
-        return Ok(Vec::new());
-    }
     let encoded = encode_cwd_for_claude(&project_cwd);
-    let project_dir = projects_root.join(&encoded);
     eprintln!(
         "[glyph sessions claude] read start projectCwd=\"{}\" encoded=\"{}\"",
         project_cwd, encoded
     );
-    if !project_dir.exists() {
-        eprintln!(
-            "[glyph sessions claude] read done count=0 reason=\"project dir missing\" dir=\"{}\"",
-            project_dir.display()
-        );
-        return Ok(Vec::new());
+    let mut combined: Vec<ClaudeProjectSessionMeta> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for root in all_claude_projects_roots(&app) {
+        let project_dir = root.join(&encoded);
+        if !project_dir.exists() {
+            continue;
+        }
+        let safe_dir = match ensure_under_claude_projects(&project_dir, &root) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!(
+                    "[glyph sessions claude] skip non-canonical root={} err={}",
+                    root.display(),
+                    e
+                );
+                continue;
+            }
+        };
+        match scan_claude_project_dir(&safe_dir) {
+            Ok(rows) => {
+                for r in rows {
+                    // Dedupe by sessionId across roots — same session
+                    // can't exist in two roots simultaneously, but
+                    // defensive in case the same dir is bind-mounted
+                    // or the user has weird symlinks.
+                    if seen.insert(r.session_id.clone()) {
+                        combined.push(r);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[glyph sessions claude] scan failed root={} err={}",
+                    root.display(),
+                    e
+                );
+            }
+        }
     }
-    let safe_dir = ensure_under_claude_projects(&project_dir, &projects_root)?;
-    let out = scan_claude_project_dir(&safe_dir)
-        .map_err(|e| format!("scan_claude_project_dir: {}", e))?;
     eprintln!(
-        "[glyph sessions claude] read done count={} dir=\"{}\" elapsedMs={}",
-        out.len(),
-        safe_dir.display(),
+        "[glyph sessions claude] read done count={} encoded=\"{}\" elapsedMs={}",
+        combined.len(),
+        encoded,
         started.elapsed().as_millis()
     );
-    Ok(out)
+    Ok(combined)
 }
 
 #[tauri::command]
@@ -5058,42 +5107,62 @@ async fn glyph_list_all_claude_project_sessions(
     app: tauri::AppHandle,
 ) -> Result<Vec<ClaudeProjectSessionMeta>, String> {
     let started = std::time::Instant::now();
-    let home = app
-        .path()
-        .home_dir()
-        .map_err(|e| format!("home_dir: {}", e))?;
-    let projects_root = home.join(".claude").join("projects");
-    if !projects_root.exists() {
+    let roots = all_claude_projects_roots(&app);
+    if roots.is_empty() {
         return Ok(Vec::new());
     }
-    eprintln!("[glyph sessions claude] read start scope=\"all projects\"");
-    let read = std::fs::read_dir(&projects_root)
-        .map_err(|e| format!("read_dir: {}", e))?;
+    eprintln!(
+        "[glyph sessions claude] read start scope=\"all projects\" roots={}",
+        roots.len()
+    );
     let mut combined: Vec<ClaudeProjectSessionMeta> = Vec::new();
-    for entry in read.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let safe = match ensure_under_claude_projects(&path, &projects_root) {
-            Ok(p) => p,
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for projects_root in &roots {
+        let read = match std::fs::read_dir(projects_root) {
+            Ok(r) => r,
             Err(e) => {
                 eprintln!(
-                    "[glyph sessions claude] skip non-canonical dir {}: {}",
-                    path.display(),
+                    "[glyph sessions claude] read_dir failed root={} err={}",
+                    projects_root.display(),
                     e
                 );
                 continue;
             }
         };
-        match scan_claude_project_dir(&safe) {
-            Ok(mut entries) => combined.append(&mut entries),
-            Err(e) => {
-                eprintln!(
-                    "[glyph sessions claude] scan dir failed {}: {}",
-                    safe.display(),
-                    e
-                );
+        for entry in read.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let safe = match ensure_under_claude_projects(&path, projects_root) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!(
+                        "[glyph sessions claude] skip non-canonical dir {}: {}",
+                        path.display(),
+                        e
+                    );
+                    continue;
+                }
+            };
+            match scan_claude_project_dir(&safe) {
+                Ok(entries) => {
+                    for r in entries {
+                        // Dedupe across roots by sessionId. Same session
+                        // file shouldn't appear in two roots in practice
+                        // but defensive in case of bind mounts.
+                        if seen.insert(r.session_id.clone()) {
+                            combined.push(r);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[glyph sessions claude] scan dir failed {}: {}",
+                        safe.display(),
+                        e
+                    );
+                }
             }
         }
     }
