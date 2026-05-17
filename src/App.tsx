@@ -1810,9 +1810,22 @@ async function openExternal(url: string | undefined | null, source: string) {
   }
 }
 
+// Set by App via a useEffect that mirrors currentWindowAccountId. Read
+// inside newSession() so freshly-created tabs immediately carry the
+// right accountId in React state — without this, new sessions live
+// with accountId=undefined until the backend save_sessions backstop
+// stamps the disk AND a future load runs fromPersisted, meaning the
+// per-tab dot indicator silently misses the current run.
+//
+// Module-level mutable so the existing 14 newSession() call sites
+// don't have to change. App refreshes it from inside a hook so the
+// value is always current to the window's bound account.
+let __currentWindowAccountIdForNewSession: string | undefined = undefined
+
 function newSession(index: number): Session {
   return {
     uid: crypto.randomUUID(),
+    accountId: __currentWindowAccountIdForNewSession,
     claudeSessionId: null,
     title: `שיחה ${index}`,
     messages: [],
@@ -11199,6 +11212,14 @@ function App() {
       null
     )
   }, [accountsFile, currentWindowLabel])
+  // Mirror into the module-level slot newSession() reads from so
+  // freshly-created tabs immediately carry the correct accountId in
+  // React state. Without this, the dot wouldn't appear on a brand-new
+  // tab until the next app launch (when fromPersisted would pick up
+  // the disk-stamped value).
+  useEffect(() => {
+    __currentWindowAccountIdForNewSession = currentWindowAccountId ?? undefined
+  }, [currentWindowAccountId])
   useEffect(() => {
     let cancelled = false
     const load = async () => {
