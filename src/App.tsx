@@ -247,6 +247,13 @@ interface Session {
   // Net effect: a missing accountId is automatically adopted by the
   // default account on next save; no migration needed.
   accountId?: string
+  // Per-session workspace (cwd). When set, this session opens with
+  // THIS directory regardless of what other tabs are pointed at — each
+  // tab can be on a different project. When undefined, falls back to
+  // the app-level globalDefaultWorkspace (last picked workspace —
+  // legacy single-workspace behavior). New tabs created after the user
+  // picks a workspace inherit it via the module slot below.
+  workspaceCwd?: string | null
   claudeSessionId: string | null
   title: string
   messages: ChatMessage[]
@@ -1838,11 +1845,18 @@ async function openExternal(url: string | undefined | null, source: string) {
 // don't have to change. App refreshes it from inside a hook so the
 // value is always current to the window's bound account.
 let __currentWindowAccountIdForNewSession: string | undefined = undefined
+// Sibling slot for the per-session workspace. Same pattern: App
+// mirrors its globalDefaultWorkspace state into this slot so freshly-
+// created tabs inherit the most-recently-picked workspace. Independent
+// of __currentWindowAccountIdForNewSession because workspaces are
+// orthogonal to accounts.
+let __defaultWorkspaceForNewSession: string | null = null
 
 function newSession(index: number): Session {
   return {
     uid: crypto.randomUUID(),
     accountId: __currentWindowAccountIdForNewSession,
+    workspaceCwd: __defaultWorkspaceForNewSession,
     claudeSessionId: null,
     title: `שיחה ${index}`,
     messages: [],
@@ -10992,6 +11006,11 @@ function fromPersisted(raw: unknown): Session {
     // disk is correctly stamped. This was the actual root cause of
     // the 2026-05-18 "no colors at all" report.
     accountId: s.accountId ?? undefined,
+    // Per-session workspace: preserve across disk round-trip so a
+    // tab's cwd choice survives restart. Falls back to undefined when
+    // the field is missing (older sessions / fresh tabs) — the App-
+    // level fallback to globalDefaultWorkspace handles that case.
+    workspaceCwd: s.workspaceCwd ?? undefined,
     claudeSessionId: s.claudeSessionId ?? null,
     title: s.title ?? 'שיחה',
     messages: (s.messages ?? []).map((m) => ({
@@ -11795,7 +11814,40 @@ function App() {
   // the latest message. Updated by the scroll handler on the chat
   // scroll container.
   const [isScrolledUp, setIsScrolledUp] = useState(false)
-  const [cwd, setCwd] = useState<string | null>(null)
+  // Per-session workspaces: cwd is no longer App-level state. It's
+  // DERIVED from the active session's workspaceCwd, with a fallback
+  // to globalDefaultWorkspace (the last picked workspace, persisted
+  // via load_workspace/save_workspace and used as the default for
+  // new tabs).
+  //
+  // Changing the workspace from the picker updates the ACTIVE
+  // session's workspaceCwd AND the global default (so the next new
+  // tab inherits it). Switching tabs makes cwd jump to whatever the
+  // new active session has stamped — that's the per-session goal.
+  const [globalDefaultWorkspace, setGlobalDefaultWorkspace] = useState<
+    string | null
+  >(null)
+  // Derived workspace path. Reads sessions + activeUid directly (not
+  // the `active` useMemo) because `active` is computed later in the
+  // component and cwd is needed by many useCallback / useEffect
+  // declarations BEFORE that. Stable across unrelated session-state
+  // churn (streaming updates, message appends) because it only
+  // recomputes when activeUid changes OR when the active session's
+  // workspaceCwd changes.
+  const activeWorkspaceCwd = useMemo(() => {
+    const s = sessions.find((x) => x.uid === activeUid)
+    return s?.workspaceCwd ?? undefined
+  }, [sessions, activeUid])
+  const cwd: string | null = activeWorkspaceCwd ?? globalDefaultWorkspace
+  // Mirror globalDefaultWorkspace into the module slot newSession reads
+  // so freshly-opened tabs carry the user's most recent workspace pick
+  // by default. Without this, new sessions would always start with
+  // workspaceCwd=null and only adopt the global at the cwd-fallback
+  // level — which would silently shift if the user later picked a
+  // different default.
+  useEffect(() => {
+    __defaultWorkspaceForNewSession = globalDefaultWorkspace
+  }, [globalDefaultWorkspace])
   const [sidebarEntries, setSidebarEntries] = useState<FsEntry[] | null>(null)
   // Workspace picker (status bar) context menu + inline-rename state.
   // Workspace pill context menu is now a NATIVE OS popup - built and
@@ -12121,7 +12173,7 @@ function App() {
         const saved = await invoke<string | null>('load_workspace')
         if (cancelled) return
         if (saved) {
-          setCwd(saved)
+          setGlobalDefaultWorkspace(saved)
           return
         }
       } catch (e) {
@@ -12129,7 +12181,7 @@ function App() {
       }
       try {
         const c = await invoke<string>('get_cwd')
-        if (!cancelled) setCwd(c)
+        if (!cancelled) setGlobalDefaultWorkspace(c)
       } catch (e) {
         console.error('get_cwd failed:', e)
       }
@@ -12152,17 +12204,35 @@ function App() {
         title: 'בחר תיקיית עבודה',
       })
       if (typeof result === 'string' && result) {
-        setCwd(result)
+        // Per-session: stamp the picked workspace on the ACTIVE session
+        // only. Other tabs keep their own (or the fallback to the
+        // global default). Also bump globalDefaultWorkspace so the next
+        // new tab inherits this pick. activeUid is read directly (not
+        // via the `active` useMemo, which is computed later in the
+        // component) to keep this callback's declaration position.
+        const targetUid = activeUid
+        if (targetUid) {
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.uid === targetUid ? { ...s, workspaceCwd: result } : s,
+            ),
+          )
+        }
+        setGlobalDefaultWorkspace(result)
         try {
           await invoke('save_workspace', { path: result })
         } catch (e) {
           console.error('save_workspace failed:', e)
         }
+        console.info('[glyph workspace] picker set', {
+          path: result,
+          targetUid,
+        })
       }
     } catch (e) {
       console.error('workspace picker failed:', e)
     }
-  }, [])
+  }, [activeUid])
 
   const handleRevealWorkspace = useCallback(() => {
     if (!cwd) return
@@ -12187,7 +12257,21 @@ function App() {
       }
       try {
         await invoke('rename_path', { oldPath: cwd, newPath })
-        setCwd(newPath)
+        // Rename cascades to EVERY session whose workspaceCwd matches
+        // the old path — renaming a folder on disk would break all
+        // tabs pointing at it otherwise. Also update the global
+        // default if it matches, so future new tabs use the new name.
+        const oldPath = cwd
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.workspaceCwd === oldPath
+              ? { ...s, workspaceCwd: newPath }
+              : s,
+          ),
+        )
+        if (globalDefaultWorkspace === oldPath) {
+          setGlobalDefaultWorkspace(newPath)
+        }
         try {
           await invoke('save_workspace', { path: newPath })
         } catch (e) {
