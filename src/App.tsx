@@ -863,6 +863,12 @@ interface ComposerSettings {
   // chat tools (Slack, Claude.ai, ChatGPT). false: swap - Shift+Enter
   // sends, Enter newline. Matches older IM clients.
   submitOnEnter: boolean
+  // Voice mode polish: persist the dictation language so the user
+  // doesn't have to re-pick on every restart. Right-click on the mic
+  // toggles it for the session AND saves it here. Defaults to Hebrew
+  // since Yoav is a Hebrew speaker and mixed Hebrew+English is the
+  // originating pain.
+  voiceLanguage?: 'he-IL' | 'en-US'
 }
 
 // PR-3: defaults applied to every freshly-opened session. Replaces the
@@ -943,6 +949,11 @@ type KeybindingActionId =
   // user's chord for these too.
   | 'findInSession'
   | 'clearChat'
+  // Voice polish: rebindable global hotkey that toggles dictation
+  // from anywhere in the app (not just when the mic button has focus).
+  // Implementation routes through a window event the Composer listens
+  // to, so the voice state stays owned by the Composer.
+  | 'toggleVoice'
 // Stored as a partial map - missing entries fall back to the
 // hard-coded default for that action. Keeps glyph-settings.json tiny
 // for users who haven't rebound anything.
@@ -1069,6 +1080,7 @@ const DEFAULT_LAYOUT: LayoutSettings = {
 // keydown handler (Enter sends, Shift+Enter newline).
 const DEFAULT_COMPOSER: ComposerSettings = {
   submitOnEnter: true,
+  voiceLanguage: 'he-IL',
 }
 
 // PR-3: session defaults. 'inherit' for model + effort means the next
@@ -1127,6 +1139,10 @@ const DEFAULT_KEYBINDINGS: Record<KeybindingActionId, string> = {
   commandPalette: 'Ctrl+K',
   findInSession: 'Ctrl+F',
   clearChat: 'Ctrl+L',
+  // Ctrl+Shift+M is the convention from Discord / Slack / Teams for
+  // mute-toggle. Glyph repurposes it as voice-mode toggle; close
+  // enough mental model (mic on/off) for muscle memory.
+  toggleVoice: 'Ctrl+Shift+M',
 }
 
 // User-facing action label keys. The actual labels live in the
@@ -1146,6 +1162,7 @@ const KEYBINDING_ACTION_I18N_KEYS = {
   commandPalette: 'settings:keybindingsSection.globalPalette',
   findInSession: 'settings:keybindingsSection.globalFind',
   clearChat: 'settings:keybindingsSection.globalClear',
+  toggleVoice: 'settings:keybindingsSection.globalToggleVoice',
 } as const satisfies Record<KeybindingActionId, string>
 
 // Compute the canonical chord string from a KeyboardEvent. Modifiers
@@ -9717,6 +9734,11 @@ interface ComposerProps {
   // ComposerSettings object is passed so future toggles (paste-as-image,
   // drop targets) can be added without changing the prop shape.
   composerSettings: ComposerSettings
+  // Persist a settings patch back to glyph-settings.json (App-level).
+  // Used by the voice mic's right-click language toggle so the choice
+  // survives restarts. Optional in the type — composers that don't
+  // need to mutate settings can omit it.
+  onComposerSettingsChange?: (patch: Partial<ComposerSettings>) => void
 }
 
 function Composer({
@@ -9743,6 +9765,7 @@ function Composer({
   workspaceFiles,
   workspaceCwd,
   composerSettings,
+  onComposerSettingsChange,
 }: ComposerProps) {
   const { t: tr, i18n: composerI18n } = useTranslation(['chat', 'common'])
   // UI direction for the empty-textarea placeholder. When the user
@@ -9813,10 +9836,18 @@ function Composer({
     abort: () => void
   } | null>(null)
   const [listening, setListening] = useState(false)
-  // Hebrew-first dictation; Yoav is a Hebrew speaker and mixed Hebrew+English
-  // is the originating pain. Held in state so a future toggle can flip to
-  // en-US without rebuilding the recogniser.
-  const [voiceLang, setVoiceLang] = useState<'he-IL' | 'en-US'>('he-IL')
+  // Hebrew-first dictation — Yoav is a Hebrew speaker; mixed Hebrew+English
+  // is the originating pain. Source of truth is composerSettings.voiceLanguage
+  // (persisted in glyph-settings.json), so a right-click language toggle
+  // survives reloads. Falls back to 'he-IL' when the field is missing
+  // (pre-polish settings files).
+  const voiceLang: 'he-IL' | 'en-US' =
+    composerSettings.voiceLanguage ?? 'he-IL'
+  const setVoiceLang = (next: 'he-IL' | 'en-US') => {
+    if (onComposerSettingsChange) {
+      onComposerSettingsChange({ voiceLanguage: next })
+    }
+  }
   // Track whether the browser exposes SpeechRecognition at all - older
   // WebView2 builds may not. Computed once at mount.
   const voiceSupported =
@@ -9834,6 +9865,19 @@ function Composer({
   // finals are committed-to-air.
   const finalTranscriptRef = useRef('')
   const [autoSendPending, setAutoSendPending] = useState(false)
+  // Voice polish: surface the silence-window countdown as a number so
+  // the user knows EXACTLY when auto-send fires. armedAt is the epoch
+  // ms when the most recent finalised utterance landed; the render
+  // ticks every 200ms and shows `Math.ceil((armedAt + timeout - now)/1000)`.
+  // Cleared whenever silenceTimerRef is cleared (any speech activity
+  // OR the timer firing).
+  const [silenceArmedAt, setSilenceArmedAt] = useState<number | null>(null)
+  const [nowTick, setNowTick] = useState(() => Date.now())
+  useEffect(() => {
+    if (!autoSendPending || silenceArmedAt == null) return
+    const id = window.setInterval(() => setNowTick(Date.now()), 200)
+    return () => window.clearInterval(id)
+  }, [autoSendPending, silenceArmedAt])
 
   // Open the palette when the draft is a single unfinished slash token -
   // starts with `/`, contains no whitespace yet, and the textarea hasn't been
@@ -10039,6 +10083,7 @@ function Composer({
       silenceTimerRef.current = null
     }
     setAutoSendPending(false)
+    setSilenceArmedAt(null)
     finalTranscriptRef.current = ''
     try {
       recognizerRef.current?.stop()
@@ -10051,6 +10096,17 @@ function Composer({
       setListening(false)
     }
   }
+
+  // Voice polish: respond to the global keybinding (default Ctrl+Shift+M).
+  // The App-level keydown dispatcher fires `glyph:toggle-voice`; we
+  // listen here so voice state stays owned by the Composer. Same effect
+  // as clicking the mic button, regardless of where focus is.
+  const toggleVoiceRef = useRef<(() => void) | null>(null)
+  useEffect(() => {
+    const onEvt = () => toggleVoiceRef.current?.()
+    window.addEventListener('glyph:toggle-voice', onEvt)
+    return () => window.removeEventListener('glyph:toggle-voice', onEvt)
+  }, [])
 
   const toggleVoice = () => {
     if (!voiceSupported) return
@@ -10080,6 +10136,7 @@ function Composer({
         window.clearTimeout(silenceTimerRef.current)
         silenceTimerRef.current = null
       }
+      setSilenceArmedAt(null)
       // Promote any newly-finalised segments into the commit accumulator;
       // interim segments stay in the recogniser's results array waiting to
       // be revised before they're considered "final".
@@ -10105,12 +10162,14 @@ function Composer({
       silenceTimerRef.current = window.setTimeout(() => {
         silenceTimerRef.current = null
         setAutoSendPending(false)
+        setSilenceArmedAt(null)
         if (!finalTranscriptRef.current.trim()) return
         finalTranscriptRef.current = ''
         // Submit reads the latest draft (which contains the just-finalised
         // text plus any leftover interim the recogniser quietly finalised).
         submitRef.current()
       }, VOICE_SILENCE_TIMEOUT_MS)
+      setSilenceArmedAt(Date.now())
       setAutoSendPending(true)
     }
     r.onerror = () => {
@@ -10119,6 +10178,7 @@ function Composer({
         silenceTimerRef.current = null
       }
       setAutoSendPending(false)
+      setSilenceArmedAt(null)
       setListening(false)
     }
     r.onend = () => {
@@ -10127,6 +10187,7 @@ function Composer({
         silenceTimerRef.current = null
       }
       setAutoSendPending(false)
+      setSilenceArmedAt(null)
       setListening(false)
     }
     recognizerRef.current = r
@@ -10138,6 +10199,10 @@ function Composer({
       setListening(false)
     }
   }
+  // Keep the ref pointing at the latest toggleVoice closure so the
+  // window-event listener (mounted once on first render) always reaches
+  // the most recent voiceLang / handlers / state.
+  toggleVoiceRef.current = toggleVoice
 
   const selectPaletteItem = (item: PaletteItem) => {
     // eslint-disable-next-line no-console
@@ -10539,12 +10604,24 @@ function Composer({
         {/* Auto-send heads-up: when dictation is on and the silence timer is
             counting down, surface the pending send so the user knows their
             current draft is about to fire. Speaking again resets the timer. */}
-        {listening && autoSendPending && (
-          <div className="mb-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-1.5 inline-flex items-center gap-2">
-            <span className="inline-block w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
-            <span>{tr('chat:queue.autoSend')}</span>
-          </div>
-        )}
+        {listening && autoSendPending && (() => {
+          // Voice polish: numeric countdown. nowTick re-renders every
+          // 200ms while armed; ceil-divide gives a stable "2 → 1 → 0"
+          // visible second-by-second progression. Cleared by any
+          // speech activity OR when the timer fires.
+          const remainingMs = silenceArmedAt
+            ? Math.max(0, silenceArmedAt + VOICE_SILENCE_TIMEOUT_MS - nowTick)
+            : 0
+          const remainingSec = Math.ceil(remainingMs / 1000)
+          return (
+            <div className="mb-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-1.5 inline-flex items-center gap-2">
+              <span className="inline-block w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+              <span>
+                {tr('chat:queue.autoSendCountdown', { seconds: remainingSec })}
+              </span>
+            </div>
+          )
+        })()}
         {/* Action row direction follows <html dir> via the language
             setting. In Hebrew (RTL) the attach button sits visually
             right, the send button left — RTL chat convention; in
@@ -10818,10 +10895,10 @@ function Composer({
             <button
               onClick={toggleVoice}
               onContextMenu={(e) => {
-                // Right-click toggles dictation language without leaving the
-                // composer. Quick affordance until a settings panel exists.
+                // Right-click toggles dictation language. Persisted via
+                // composerSettings so the choice survives reloads.
                 e.preventDefault()
-                setVoiceLang((l) => (l === 'he-IL' ? 'en-US' : 'he-IL'))
+                setVoiceLang(voiceLang === 'he-IL' ? 'en-US' : 'he-IL')
               }}
               title={
                 listening
@@ -13816,6 +13893,13 @@ function App() {
               // composer focus when routed through here.
               handleSlashAction('clear', '')
               return
+            case 'toggleVoice':
+              // Voice polish: dispatch a window event the Composer
+              // listens to. Voice state (recognizer, listening flag,
+              // language) stays owned by the Composer; this just
+              // pokes it to toggle from outside its DOM focus.
+              window.dispatchEvent(new CustomEvent('glyph:toggle-voice'))
+              return
           }
         }
       }
@@ -13949,6 +14033,14 @@ function App() {
     (command: string, args: string = ''): boolean => {
       const cmd = command.toLowerCase()
       switch (cmd) {
+        case 'voice': {
+          // Voice polish: route /voice through the same window-event the
+          // global hotkey uses, so palette + hotkey + mic-button all
+          // end up in one place (the Composer's toggle handler).
+          console.info('[glyph voice] /voice dispatched')
+          window.dispatchEvent(new CustomEvent('glyph:toggle-voice'))
+          return true
+        }
         case 'clear':
         case 'new':
         case 'reset': {
@@ -17395,6 +17487,19 @@ function App() {
             workspaceFiles={workspaceFiles}
             workspaceCwd={cwd}
             composerSettings={glyphSettings.composer ?? DEFAULT_COMPOSER}
+            onComposerSettingsChange={(patch) => {
+              // Persist composer changes from inside the Composer back
+              // to glyph-settings.json. Used by the voice mic's
+              // right-click language toggle (Polish: language survives
+              // restart). Merges with the existing composer block so
+              // unrelated fields aren't reset.
+              updateGlyphSettings({
+                composer: {
+                  ...(glyphSettings.composer ?? DEFAULT_COMPOSER),
+                  ...patch,
+                },
+              })
+            }}
           />
           {crossAccountResume && (() => {
             const archAcct = accountsFile?.accounts.find(

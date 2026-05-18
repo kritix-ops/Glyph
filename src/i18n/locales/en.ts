@@ -201,6 +201,7 @@ const en: HeResources = {
       one: 'One message in queue - will be sent when the current response finishes',
       many: '{{count}} messages in queue',
       autoSend: 'Auto-sending in a moment - speak again to cancel',
+      autoSendCountdown: 'Auto-sending in {{seconds}}s - speak again to cancel',
     },
     toolbar: {
       model: 'Model',
@@ -550,6 +551,7 @@ const en: HeResources = {
       globalPalette: 'Command palette',
       globalFind: 'Find in session',
       globalClear: 'Clear conversation',
+      globalToggleVoice: 'Toggle voice dictation',
       globalFindNext: 'Next find result',
       globalFindPrev: 'Previous find result',
       composerGroup: 'Composer',

@@ -208,6 +208,7 @@ const he = {
       one: 'הודעה אחת בתור - תישלח כשהתשובה הנוכחית תסתיים',
       many: '{{count}} הודעות בתור',
       autoSend: 'שולח אוטומטית עוד רגע - דבר שוב כדי לעצור',
+      autoSendCountdown: 'שולח אוטומטית בעוד {{seconds}}ש - דבר שוב כדי לעצור',
     },
     toolbar: {
       model: 'מודל (Model)',
@@ -546,6 +547,7 @@ const he = {
       globalPalette: 'פלטת פקודות',
       globalFind: 'חיפוש בסשן',
       globalClear: 'ניקוי שיחה',
+      globalToggleVoice: 'הפעלה/כיבוי הקלטת קול',
       globalFindNext: 'תוצאה הבאה בחיפוש',
       globalFindPrev: 'תוצאה קודמת בחיפוש',
       composerGroup: 'תיבת כתיבה',
