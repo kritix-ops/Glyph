@@ -10119,167 +10119,74 @@ function Composer({
       (window as unknown as { SpeechRecognition?: new () => unknown }).SpeechRecognition ||
       (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition
     if (!Ctor) return
-
-    // Sequential language trial (workaround for the Web Speech API's
-    // lack of multi-lang / auto-detect support):
-    //   * Start the recognizer in the user's last-used lang.
-    //   * If the user has clearly been speaking (>= MIN_INTERIM_CHARS
-    //     of interim text accumulated) but NO final has finalized
-    //     within TRIAL_WINDOW_MS, the engine probably can't recognize
-    //     the audio — likely wrong language. Abort and restart in
-    //     the other lang, then persist the new lang so subsequent
-    //     sessions skip the trial.
-    //   * Once any final lands, the trial is over for this session.
-    //   * Trial fires at most ONE swap. After the swap, we live with
-    //     whatever that lang produces — no infinite loop.
-    const TRIAL_WINDOW_MS = 2500
-    const MIN_INTERIM_CHARS = 6
-    let trialDone = false
-    let trialTimer: number | null = null
-    let hadInterimChars = 0
-
-    const buildRecognizer = (lang: 'he-IL' | 'en-US', isSwap: boolean) => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const r = new (Ctor as any)()
-      r.lang = lang
-      r.continuous = true
-      r.interimResults = true
-      let lastFinalIndex = 0
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      r.onresult = (event: any) => {
-        if (silenceTimerRef.current) {
-          window.clearTimeout(silenceTimerRef.current)
-          silenceTimerRef.current = null
-        }
-        setSilenceArmedAt(null)
-        let acceptedFinal = false
-        for (let i = lastFinalIndex; i < event.results.length; i++) {
-          if (event.results[i].isFinal) {
-            finalTranscriptRef.current += event.results[i][0].transcript
-            lastFinalIndex = i + 1
-            acceptedFinal = true
-          }
-        }
-        let interim = ''
-        for (let i = lastFinalIndex; i < event.results.length; i++) {
-          interim += event.results[i][0].transcript
-        }
-        hadInterimChars = Math.max(hadInterimChars, interim.length)
-        setDraft(finalTranscriptRef.current + interim)
-        // Trial succeeds once any final is accepted — disarm.
-        if (acceptedFinal && !trialDone) {
-          trialDone = true
-          if (trialTimer) {
-            window.clearTimeout(trialTimer)
-            trialTimer = null
-          }
-          if (isSwap) {
-            // We swapped languages and the new one produced a final →
-            // remember it for next session so the trial latency
-            // doesn't recur.
-            console.info('[glyph voice] sequential trial: swap succeeded, persisting', {
-              lang,
-            })
-            setVoiceLang(lang)
-          }
-        }
-        silenceTimerRef.current = window.setTimeout(() => {
-          silenceTimerRef.current = null
-          setAutoSendPending(false)
-          setSilenceArmedAt(null)
-          if (!finalTranscriptRef.current.trim()) return
-          finalTranscriptRef.current = ''
-          submitRef.current()
-        }, VOICE_SILENCE_TIMEOUT_MS)
-        setSilenceArmedAt(Date.now())
-        setAutoSendPending(true)
+    // Single recognizer pinned to the user's chosen language. Auto-detect
+    // attempts (parallel recognizers, sequential trial) both failed in
+    // practice on Web Speech API / WebView2 — either silently breaking
+    // recognition entirely or aborting working sessions because the
+    // heuristic "no final in N seconds == wrong language" fires for
+    // perfectly working slow recognizers. Right-click the mic to swap
+    // languages; the choice is persisted via composerSettings.voiceLanguage.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const r = new (Ctor as any)()
+    r.lang = voiceLang
+    r.continuous = true
+    r.interimResults = true
+    let lastFinalIndex = 0
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    r.onresult = (event: any) => {
+      if (silenceTimerRef.current) {
+        window.clearTimeout(silenceTimerRef.current)
+        silenceTimerRef.current = null
       }
-      r.onerror = (e: unknown) => {
-        console.warn('[glyph voice] recognizer error', { lang, err: e })
-        if (silenceTimerRef.current) {
-          window.clearTimeout(silenceTimerRef.current)
-          silenceTimerRef.current = null
+      setSilenceArmedAt(null)
+      for (let i = lastFinalIndex; i < event.results.length; i++) {
+        if (event.results[i].isFinal) {
+          finalTranscriptRef.current += event.results[i][0].transcript
+          lastFinalIndex = i + 1
         }
-        if (trialTimer) {
-          window.clearTimeout(trialTimer)
-          trialTimer = null
-        }
+      }
+      let interim = ''
+      for (let i = lastFinalIndex; i < event.results.length; i++) {
+        interim += event.results[i][0].transcript
+      }
+      setDraft(finalTranscriptRef.current + interim)
+      silenceTimerRef.current = window.setTimeout(() => {
+        silenceTimerRef.current = null
         setAutoSendPending(false)
         setSilenceArmedAt(null)
-        setListening(false)
-      }
-      r.onend = () => {
-        if (silenceTimerRef.current) {
-          window.clearTimeout(silenceTimerRef.current)
-          silenceTimerRef.current = null
-        }
-        if (trialTimer) {
-          window.clearTimeout(trialTimer)
-          trialTimer = null
-        }
-        setAutoSendPending(false)
-        setSilenceArmedAt(null)
-        setListening(false)
-      }
-      return r
+        if (!finalTranscriptRef.current.trim()) return
+        finalTranscriptRef.current = ''
+        submitRef.current()
+      }, VOICE_SILENCE_TIMEOUT_MS)
+      setSilenceArmedAt(Date.now())
+      setAutoSendPending(true)
     }
-
-    const startWithLang = (lang: 'he-IL' | 'en-US', isSwap: boolean) => {
-      const r = buildRecognizer(lang, isSwap)
-      recognizerRef.current = r
-      try {
-        r.start()
-        setListening(true)
-      } catch (e) {
-        console.warn('[glyph voice] start failed', { lang, err: e })
-        setListening(false)
-        return
+    r.onerror = (e: unknown) => {
+      console.warn('[glyph voice] recognizer error', e)
+      if (silenceTimerRef.current) {
+        window.clearTimeout(silenceTimerRef.current)
+        silenceTimerRef.current = null
       }
-      // Arm the trial — only on the FIRST start, not the swap. After
-      // swap there's no third lang to try; we just live with it.
-      if (!isSwap) {
-        trialTimer = window.setTimeout(() => {
-          trialTimer = null
-          if (trialDone) return
-          if (hadInterimChars < MIN_INTERIM_CHARS) {
-            // User isn't really talking yet — don't swap based on
-            // ambient noise. The trial silently expires; if they
-            // start speaking later in this language and it works,
-            // great. If it doesn't, they can right-click to swap.
-            console.info('[glyph voice] trial expired without speech', {
-              lang,
-              interimChars: hadInterimChars,
-            })
-            trialDone = true
-            return
-          }
-          trialDone = true
-          const otherLang: 'he-IL' | 'en-US' =
-            lang === 'he-IL' ? 'en-US' : 'he-IL'
-          console.info('[glyph voice] sequential trial: swapping language', {
-            from: lang,
-            to: otherLang,
-            interimChars: hadInterimChars,
-          })
-          // Abort the failing recognizer first so the mic releases.
-          try {
-            r.abort()
-          } catch {
-            // already torn down
-          }
-          recognizerRef.current = null
-          // Reset interim accumulator so the swap recognizer's
-          // detection of "did the user speak?" starts fresh.
-          hadInterimChars = 0
-          // Drop the failing engine's partial draft — it's garbage.
-          finalTranscriptRef.current = ''
-          setDraft('')
-          startWithLang(otherLang, true)
-        }, TRIAL_WINDOW_MS)
-      }
+      setAutoSendPending(false)
+      setSilenceArmedAt(null)
+      setListening(false)
     }
-
-    startWithLang(voiceLang, false)
+    r.onend = () => {
+      if (silenceTimerRef.current) {
+        window.clearTimeout(silenceTimerRef.current)
+        silenceTimerRef.current = null
+      }
+      setAutoSendPending(false)
+      setSilenceArmedAt(null)
+      setListening(false)
+    }
+    recognizerRef.current = r
+    try {
+      r.start()
+      setListening(true)
+    } catch {
+      setListening(false)
+    }
   }
   // Keep the ref pointing at the latest toggleVoice closure so the
   // window-event listener (mounted once on first render) always reaches
