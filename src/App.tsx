@@ -9826,24 +9826,28 @@ function Composer({
   const [paletteIndex, setPaletteIndex] = useState(0)
   // Voice dictation via the Web Speech API. The browser-side
   // SpeechRecognition object isn't in standard DOM TS types, so we cast
-  // through `any` at the boundary; everything we touch on it is documented
-  // at https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition.
+  // through `any` at the boundary; everything we touch on it is
+  // documented at https://developer.mozilla.org/en-US/docs/Web/API/SpeechRecognition.
   //
-  // Parallel HE + EN recognizers: the Web Speech API requires a `lang`
-  // hint per recognizer instance (no auto-detect). To let the user
-  // "just speak in whatever language", we run two recognizers
-  // simultaneously over the same mic — one tuned for he-IL, one for
-  // en-US. Whichever produces a finalized result first wins; the other
-  // engine's result is dropped if it lands within a short window
-  // afterward (it's almost always wrong-language garbage trying to
-  // transcribe foreign phonemes).
-  type GlyphRecognizer = {
+  // Single recognizer, single language at a time. We tried parallel
+  // HE + EN recognizers for true auto-detect; the Web Speech API on
+  // WebView2 doesn't reliably support two concurrent SpeechRecognition
+  // instances (one or both silently fail). The user's language choice
+  // is persisted via composerSettings.voiceLanguage, toggleable from
+  // the mic's right-click menu.
+  const recognizerRef = useRef<{
     start: () => void
     stop: () => void
     abort: () => void
-  }
-  const recognizerRefs = useRef<GlyphRecognizer[]>([])
+  } | null>(null)
   const [listening, setListening] = useState(false)
+  const voiceLang: 'he-IL' | 'en-US' =
+    composerSettings.voiceLanguage ?? 'he-IL'
+  const setVoiceLang = (next: 'he-IL' | 'en-US') => {
+    if (onComposerSettingsChange) {
+      onComposerSettingsChange({ voiceLanguage: next })
+    }
+  }
   // Track whether the browser exposes SpeechRecognition at all - older
   // WebView2 builds may not. Computed once at mount.
   const voiceSupported =
@@ -10058,14 +10062,12 @@ function Composer({
         window.clearTimeout(silenceTimerRef.current)
         silenceTimerRef.current = null
       }
-      for (const r of recognizerRefs.current) {
-        try {
-          r.abort()
-        } catch {
-          // already torn down
-        }
+      try {
+        recognizerRef.current?.abort()
+      } catch {
+        // already torn down
       }
-      recognizerRefs.current = []
+      recognizerRef.current = null
     }
   }, [])
 
@@ -10083,18 +10085,16 @@ function Composer({
     setAutoSendPending(false)
     setSilenceArmedAt(null)
     finalTranscriptRef.current = ''
-    for (const r of recognizerRefs.current) {
+    try {
+      recognizerRef.current?.stop()
+    } catch {
       try {
-        r.stop()
+        recognizerRef.current?.abort()
       } catch {
-        try {
-          r.abort()
-        } catch {
-          // already torn down
-        }
+        // already torn down
       }
     }
-    recognizerRefs.current = []
+    recognizerRef.current = null
     setListening(false)
   }
 
@@ -10119,120 +10119,67 @@ function Composer({
       (window as unknown as { SpeechRecognition?: new () => unknown }).SpeechRecognition ||
       (window as unknown as { webkitSpeechRecognition?: new () => unknown }).webkitSpeechRecognition
     if (!Ctor) return
-
-    // Cross-recognizer dedup: when one engine accepts a final chunk,
-    // the other engine's mis-transcription of the same audio often
-    // lands within ~1s afterward. We mark `lastAcceptedAt` and drop
-    // any competing finalization that arrives within DEDUP_WINDOW_MS
-    // of it. Skewed toward "the first engine to finalize is the right
-    // language" — empirically the wrong-language engine takes longer
-    // because it's struggling to fit foreign phonemes.
-    const DEDUP_WINDOW_MS = 1000
-    let lastAcceptedAt = 0
-
-    const makeRecognizer = (lang: 'he-IL' | 'en-US'): GlyphRecognizer => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const r = new (Ctor as any)()
-      r.lang = lang
-      r.continuous = true
-      r.interimResults = true
-      // Local cursor into THIS recognizer's results array (each
-      // SpeechRecognition has its own `event.results` indexing).
-      let lastFinalIndex = 0
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      r.onresult = (event: any) => {
-        // Reset silence window on ANY activity from EITHER recognizer.
-        if (silenceTimerRef.current) {
-          window.clearTimeout(silenceTimerRef.current)
-          silenceTimerRef.current = null
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const r = new (Ctor as any)()
+    r.lang = voiceLang
+    r.continuous = true
+    r.interimResults = true
+    let lastFinalIndex = 0
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    r.onresult = (event: any) => {
+      if (silenceTimerRef.current) {
+        window.clearTimeout(silenceTimerRef.current)
+        silenceTimerRef.current = null
+      }
+      setSilenceArmedAt(null)
+      for (let i = lastFinalIndex; i < event.results.length; i++) {
+        if (event.results[i].isFinal) {
+          finalTranscriptRef.current += event.results[i][0].transcript
+          lastFinalIndex = i + 1
         }
+      }
+      let interim = ''
+      for (let i = lastFinalIndex; i < event.results.length; i++) {
+        interim += event.results[i][0].transcript
+      }
+      setDraft(finalTranscriptRef.current + interim)
+      silenceTimerRef.current = window.setTimeout(() => {
+        silenceTimerRef.current = null
+        setAutoSendPending(false)
         setSilenceArmedAt(null)
-        // Promote newly-finalized segments. Dedup competing finals
-        // within DEDUP_WINDOW_MS — the wrong-language engine's
-        // garbage transcription of the same audio gets dropped.
-        let accepted = false
-        for (let i = lastFinalIndex; i < event.results.length; i++) {
-          if (event.results[i].isFinal) {
-            const now = Date.now()
-            if (now - lastAcceptedAt < DEDUP_WINDOW_MS) {
-              // Another engine just accepted a chunk for this audio.
-              // Drop ours silently.
-              console.info('[glyph voice] dedup dropped chunk', {
-                lang,
-                ageMs: now - lastAcceptedAt,
-              })
-              lastFinalIndex = i + 1
-              continue
-            }
-            finalTranscriptRef.current += event.results[i][0].transcript
-            lastFinalIndex = i + 1
-            lastAcceptedAt = now
-            accepted = true
-          }
-        }
-        // Build interim display from this recognizer's pending chunks.
-        // The OTHER recognizer's interim is shown by ITS handler when
-        // it produces results. Worst case: brief flicker between two
-        // candidate interim strings — fine, both go away when finals
-        // land + dedup.
-        let interim = ''
-        for (let i = lastFinalIndex; i < event.results.length; i++) {
-          interim += event.results[i][0].transcript
-        }
-        setDraft(finalTranscriptRef.current + interim)
-        // Arm auto-send. Same logic as the original single-recognizer
-        // path — the only difference is that EITHER recognizer can
-        // reset / arm the timer.
-        silenceTimerRef.current = window.setTimeout(() => {
-          silenceTimerRef.current = null
-          setAutoSendPending(false)
-          setSilenceArmedAt(null)
-          if (!finalTranscriptRef.current.trim()) return
-          finalTranscriptRef.current = ''
-          submitRef.current()
-        }, VOICE_SILENCE_TIMEOUT_MS)
-        setSilenceArmedAt(Date.now())
-        setAutoSendPending(true)
-        if (accepted) {
-          console.info('[glyph voice] accepted chunk', { lang })
-        }
-      }
-      r.onerror = (e: unknown) => {
-        // Don't tear down the OTHER recognizer just because this one
-        // errored — the other lang may still produce useful results.
-        console.warn('[glyph voice] recognizer error', { lang, err: e })
-      }
-      r.onend = () => {
-        // The Web Speech API auto-ends recognizers periodically (after
-        // ~minute of silence on most platforms). Restart it so parallel
-        // listening keeps going as long as the user has the mic toggled
-        // on. Bail if we're no longer listening (user clicked stop OR
-        // an error cascaded into stopVoice).
-        if (!recognizerRefs.current.includes(r)) return
-        try {
-          r.start()
-          console.info('[glyph voice] auto-restarted', { lang })
-        } catch {
-          // Already started OR not allowed in this state — non-fatal.
-        }
-      }
-      return r as GlyphRecognizer
+        if (!finalTranscriptRef.current.trim()) return
+        finalTranscriptRef.current = ''
+        submitRef.current()
+      }, VOICE_SILENCE_TIMEOUT_MS)
+      setSilenceArmedAt(Date.now())
+      setAutoSendPending(true)
     }
-
-    const heR = makeRecognizer('he-IL')
-    const enR = makeRecognizer('en-US')
-    recognizerRefs.current = [heR, enR]
-    let startedAny = false
-    for (const r of recognizerRefs.current) {
-      try {
-        r.start()
-        startedAny = true
-      } catch (e) {
-        console.warn('[glyph voice] start failed', e)
+    r.onerror = (e: unknown) => {
+      console.warn('[glyph voice] recognizer error', e)
+      if (silenceTimerRef.current) {
+        window.clearTimeout(silenceTimerRef.current)
+        silenceTimerRef.current = null
       }
+      setAutoSendPending(false)
+      setSilenceArmedAt(null)
+      setListening(false)
     }
-    setListening(startedAny)
-    if (!startedAny) recognizerRefs.current = []
+    r.onend = () => {
+      if (silenceTimerRef.current) {
+        window.clearTimeout(silenceTimerRef.current)
+        silenceTimerRef.current = null
+      }
+      setAutoSendPending(false)
+      setSilenceArmedAt(null)
+      setListening(false)
+    }
+    recognizerRef.current = r
+    try {
+      r.start()
+      setListening(true)
+    } catch {
+      setListening(false)
+    }
   }
   // Keep the ref pointing at the latest toggleVoice closure so the
   // window-event listener (mounted once on first render) always reaches
@@ -10929,23 +10876,44 @@ function Composer({
           {voiceSupported && (
             <button
               onClick={toggleVoice}
+              onContextMenu={(e) => {
+                // Right-click swaps the active recognition language.
+                // Persisted via composerSettings so the choice survives
+                // reloads. Single recognizer at a time — see toggleVoice
+                // comment for why parallel doesn't work.
+                e.preventDefault()
+                setVoiceLang(voiceLang === 'he-IL' ? 'en-US' : 'he-IL')
+              }}
               title={
                 listening
                   ? tr('chat:composer.voiceStop')
-                  : tr('chat:composer.voiceStartAuto')
+                  : tr('chat:composer.voiceStart', {
+                      language:
+                        voiceLang === 'he-IL'
+                          ? tr('chat:composer.voiceLangHebrew')
+                          : tr('chat:composer.voiceLangEnglish'),
+                    })
               }
               aria-label={
                 listening
                   ? tr('chat:composer.voiceStop')
-                  : tr('chat:composer.voiceStartAuto')
+                  : tr('chat:composer.voiceStart', {
+                      language:
+                        voiceLang === 'he-IL'
+                          ? tr('chat:composer.voiceLangHebrew')
+                          : tr('chat:composer.voiceLangEnglish'),
+                    })
               }
-              className={`rounded-xl border px-3 py-2 flex items-center ${
+              className={`rounded-xl border px-3 py-2 flex items-center gap-1.5 ${
                 listening
                   ? 'border-red-500 bg-red-50 text-red-700 animate-pulse'
                   : 'border-gray-300 text-gray-600 hover:bg-gray-50 hover:text-gray-900'
               }`}
             >
               <span aria-hidden>🎤</span>
+              <span className="text-[10px] font-medium uppercase tracking-wide">
+                {voiceLang === 'he-IL' ? 'HE' : 'EN'}
+              </span>
             </button>
           )}
           <button
