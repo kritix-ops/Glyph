@@ -201,6 +201,7 @@ const he = {
       voiceStart: 'דבר ל-Claude ({{language}}) · קליק ימני להחלפת שפה',
       voiceLangHebrew: 'עברית',
       voiceLangEnglish: 'אנגלית',
+      voiceStartAuto: 'התחל הקלטת קול (עברית + אנגלית, זיהוי אוטומטי)',
       jumpToLatest: 'קפוץ להודעה האחרונה',
       showNewMessages: '↓ הצג הודעות חדשות',
     },

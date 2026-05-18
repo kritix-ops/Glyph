@@ -194,6 +194,7 @@ const en: HeResources = {
       voiceStart: 'Talk to Claude ({{language}}) · right-click to switch language',
       voiceLangHebrew: 'Hebrew',
       voiceLangEnglish: 'English',
+      voiceStartAuto: 'Start voice dictation (Hebrew + English, auto-detect)',
       jumpToLatest: 'Jump to latest message',
       showNewMessages: '↓ Show new messages',
     },
