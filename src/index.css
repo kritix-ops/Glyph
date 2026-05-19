@@ -182,20 +182,34 @@ body,
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  /* Explicit body bg so the rendered page color at the chat's right margin
-   * exactly matches the OS window class brush (set via glyph_set_window_class_bg).
-   * Without this, Chromium falls back to its own default body color which
-   * differs from the active theme - visible as a sharp vertical edge during
-   * the sidebar's window resize.
+  /* Explicit body bg so the rendered page color matches the OS-level
+   * brush during sidebar-resize.
    *
-   * PR1b regression note: this var was --color-white when the transitional
-   * --color-* rebinding was in applyTheme. After PR1b removed that rebinding,
-   * --color-white resolved back to literal #fff for every theme - including
-   * Glyph Dark, Catppuccin Mocha, Dracula - reintroducing the exact
-   * white-strip-during-sidebar-resize flash this rule existed to prevent.
-   * Pointing at --glyph-bg-0 (the runtime layer applyTheme writes per
-   * active theme) restores the intended behavior. */
-  background-color: var(--glyph-bg-0);
+   * QA finding (round 4): pointing at --glyph-bg-1 (chat surface)
+   * instead of --glyph-bg-0 (window). The "flash" the user reported
+   * across every theme during sidebar toggle is fundamental to the
+   * resize architecture: the OS-level SetWindowPos animation runs
+   * faster than WebView2's HTML reflow, so for ~1 frame the body
+   * bg shows in the area where the chat surface WILL be once layout
+   * completes. With body bg = bg-0 (window color) and chat surface
+   * = bg-1, the brief flash exposed the bg-0/bg-1 contrast on every
+   * theme (light/dark/Catppuccin/etc.). Pointing body at bg-1 makes
+   * the flash invisible at the chat edge - body matches the chat
+   * surface color so no visible transition.
+   *
+   * Trade-off: settings view + sidebars (which use bg-2) still
+   * have a tiny bg-1 vs bg-2 contrast during resize over those
+   * surfaces, but the delta is far smaller than the original
+   * bg-0 vs bg-1 (e.g. Glyph Light: bg-1 #f9fafb vs bg-2 #f3f4f6
+   * is essentially imperceptible vs the prior bg-0 #ffffff vs
+   * bg-1 #f9fafb gap).
+   *
+   * The OS-layer bg (Tauri setBackgroundColor + Win32 hbrBackground)
+   * is also updated to bg-1 in applyTheme + refreshWindowBgForActiveTheme
+   * so all three paint layers (Win32 brush -> WebView2 default ->
+   * HTML body) stay synchronized.
+   */
+  background-color: var(--glyph-bg-1);
 }
 
 /* ::selection inherits from the active theme's selection slot pair. */

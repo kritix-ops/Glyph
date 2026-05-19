@@ -2035,14 +2035,20 @@ function parseHexToRGB(value: string): [number, number, number] | null {
 // dispatching the resize.
 async function refreshWindowBgForActiveTheme(): Promise<void> {
   if (typeof document === 'undefined') return
-  const bg0 = getComputedStyle(document.documentElement)
-    .getPropertyValue('--glyph-bg-0')
+  // QA finding (round 4): use --glyph-bg-1 instead of bg-0 here so
+  // the three paint layers (Win32 brush, WebView2 default, HTML body)
+  // all match the CHAT SURFACE color rather than the window color.
+  // The previous bg-0 choice exposed a bg-0/bg-1 contrast during the
+  // 1-frame HTML-reflow lag at sidebar resize. body bg in index.css
+  // is also updated to bg-1 - all three layers synchronized.
+  const bg1 = getComputedStyle(document.documentElement)
+    .getPropertyValue('--glyph-bg-1')
     .trim()
-  const rgb = parseHexToRGB(bg0)
+  const rgb = parseHexToRGB(bg1)
   if (!rgb) {
     console.info('[glyph theme] refreshWindowBgForActiveTheme skipped', {
-      reason: 'bg-0 not hex',
-      value: bg0,
+      reason: 'bg-1 not hex',
+      value: bg1,
     })
     return
   }
@@ -2325,12 +2331,15 @@ function applyTheme(
   if (theme.appearance === 'dark') root.classList.add('dark')
   else root.classList.remove('dark')
 
-  // Window-bg sync (titlebar + WebView2 + Win32 hbrBackground) reads
-  // bg-0 from the resolved theme, with the lightness offset applied so
-  // the rendered chat surface and the OS window class brush stay in
-  // exact agreement during the sidebar's per-frame resize animation.
+  // Window-bg sync (titlebar + WebView2 + Win32 hbrBackground).
+  // QA finding (round 4): reads bg-1 (chat surface) not bg-0 (window).
+  // The body bg in index.css is also pointed at bg-1 so all three
+  // paint layers (Win32 brush -> WebView2 default -> HTML body) match
+  // the chat surface color. This makes the 1-frame HTML-reflow lag
+  // at sidebar-resize invisible because every layer agrees on the
+  // color that will end up filling the new area once layout settles.
   const bgRGB = parseHexToRGB(
-    shiftLightness(theme.palette['bg-0'], clampedOffset)
+    shiftLightness(theme.palette['bg-1'], clampedOffset)
   )
   if (bgRGB) {
     const [r, g, b] = bgRGB
