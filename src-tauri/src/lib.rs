@@ -1998,6 +1998,75 @@ async fn glyph_delete_user_theme(
     Ok(true)
 }
 
+// PR3 of _plans/2026-05-19-custom-themes.md: file-dialog import/export.
+//
+// Unlike the slug-scoped CRUD above, these two commands operate on an
+// ARBITRARY path the user picked via Tauri's plugin-dialog (save / open).
+// We trust the path is what the user wants (the dialog is the consent
+// gate) but still enforce the 16 KiB size cap on both directions:
+//
+//   - Export: cap on the OUTGOING JSON. Stops a malformed payload from
+//     the TS side from writing a giant blob.
+//   - Import: cap on the INCOMING file size before read. A 1 GB file
+//     dropped into the open dialog returns Err fast without loading
+//     into memory.
+//
+// We deliberately do NOT validate the JSON shape here - parseUserTheme
+// on the TS side is the schema gate, same as glyph_save_user_theme.
+// Keeping the Rust surface narrow (size cap + file IO only) makes the
+// security review one-pager simpler.
+
+#[tauri::command]
+async fn glyph_export_user_theme(path: String, json: String) -> Result<(), String> {
+    if json.len() > USER_THEME_MAX_BYTES {
+        return Err(format!(
+            "theme JSON exceeds {} byte cap: {} bytes",
+            USER_THEME_MAX_BYTES,
+            json.len()
+        ));
+    }
+    let target = std::path::PathBuf::from(&path);
+    // Defense in depth: refuse to write to a path that doesn't end in
+    // .json. The dialog's filter already steers users there but a
+    // determined caller could still pass anything. .json + size cap
+    // together keep the blast radius narrow.
+    let lower = target
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if lower.as_deref() != Some("json") {
+        return Err(format!(
+            "theme export path must end in .json: {}",
+            target.display()
+        ));
+    }
+    tokio::fs::write(&target, json.as_bytes())
+        .await
+        .map_err(|e| format!("could not write {}: {}", target.display(), e))?;
+    eprintln!("[glyph themes] exported to {}", target.display());
+    Ok(())
+}
+
+#[tauri::command]
+async fn glyph_import_user_theme(path: String) -> Result<String, String> {
+    let source = std::path::PathBuf::from(&path);
+    let metadata = tokio::fs::metadata(&source)
+        .await
+        .map_err(|e| format!("could not stat {}: {}", source.display(), e))?;
+    if metadata.len() as usize > USER_THEME_MAX_BYTES {
+        return Err(format!(
+            "theme file exceeds {} byte cap: {} bytes",
+            USER_THEME_MAX_BYTES,
+            metadata.len()
+        ));
+    }
+    let content = tokio::fs::read_to_string(&source)
+        .await
+        .map_err(|e| format!("could not read {}: {}", source.display(), e))?;
+    eprintln!("[glyph themes] imported from {}", source.display());
+    Ok(content)
+}
+
 // Phase 2.5 "chat-prompt" backend: spawns claude in --print text mode with a
 // single prompt, captures stdout, returns it. Used by Glyph-native command
 // modals (e.g. /init) that need claude to do an intelligent task in the
@@ -6050,6 +6119,8 @@ pub fn run() {
             glyph_load_user_theme,
             glyph_save_user_theme,
             glyph_delete_user_theme,
+            glyph_export_user_theme,
+            glyph_import_user_theme,
             glyph_git_diff,
             glyph_run_shell,
             glyph_git_branches,

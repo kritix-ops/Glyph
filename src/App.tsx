@@ -13384,6 +13384,71 @@ function App() {
     [glyphSettings.themeId]
   )
 
+  // PR3: import a theme JSON file from arbitrary disk via the Tauri open
+  // dialog. Two-step pipeline:
+  //   1. open dialog -> Rust reads (with 16 KiB cap) -> raw JSON string
+  //   2. parseUserTheme validates schema + slot allowlist + per-value
+  //      deny regex; on success the parsed ThemeMeta saves through the
+  //      existing user-theme save flow so the new theme appears in the
+  //      picker grid immediately and survives restart.
+  // The whole flow logs at every step (rule 14) so a transcript shows
+  // exactly which file was picked, whether it parsed, and which slot
+  // failed if it didn't.
+  const importUserTheme = useCallback(async (): Promise<void> => {
+    try {
+      const picked = await open({
+        title: 'Import theme',
+        filters: [{ name: 'Glyph theme', extensions: ['json'] }],
+        multiple: false,
+      })
+      // open() returns string | string[] | null depending on the multiple
+      // flag. With multiple:false it's string | null; coerce defensively
+      // because the type union is wider in the declaration.
+      const path = typeof picked === 'string' ? picked : null
+      if (!path) {
+        console.info('[glyph themes] import cancelled by user')
+        return
+      }
+      console.info('[glyph themes] import path picked', { path })
+      const raw = await invoke<string>('glyph_import_user_theme', { path })
+      const parsed = parseUserTheme(raw)
+      if (!parsed.ok) {
+        console.warn('[glyph themes] import rejected', { path, reason: parsed.reason })
+        alert(`Couldn't import theme: ${parsed.reason}`)
+        return
+      }
+      // Save via the existing user-theme save flow so the file lands in
+      // app_local_data_dir/themes/<slug>.json and userThemes state picks
+      // it up. The original picked path stays untouched.
+      const result = await saveUserTheme(parsed.theme)
+      if (!result.ok) {
+        console.warn('[glyph themes] import save failed', {
+          slug: parsed.theme.id,
+          reason: result.reason,
+        })
+        alert(`Couldn't save imported theme: ${result.reason}`)
+        return
+      }
+      console.info('[glyph themes] imported and saved', {
+        path,
+        slug: parsed.theme.id,
+      })
+      // Switch to the imported theme so the user immediately sees what
+      // they just brought in. Matches the post-save behavior in the
+      // editor's onSave handler.
+      updateGlyphSettings({
+        themeId: parsed.theme.id,
+        themeAutoPair: undefined,
+      })
+    } catch (e) {
+      console.error('[glyph themes] import failed', e)
+      alert(`Import failed: ${e}`)
+    }
+    // saveUserTheme + updateGlyphSettings are stable via useCallback;
+    // including for completeness.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [saveUserTheme])
+
   // Reflect OS color-scheme changes when themeAutoPair is set. Re-applies
   // the theme through the full pipeline so the new sibling's palette
   // (different from `.dark` flipping alone) lands in one frame. No-op
@@ -20205,6 +20270,9 @@ function App() {
           }}
           onDeleteUserTheme={(slug) => {
             void deleteUserTheme(slug)
+          }}
+          onImportUserTheme={() => {
+            void importUserTheme()
           }}
         />
       )}

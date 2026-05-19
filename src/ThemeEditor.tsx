@@ -20,12 +20,15 @@
 // not invoked here - the meter is the user-facing signal.
 
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { invoke } from '@tauri-apps/api/core'
+import { save as saveDialog } from '@tauri-apps/plugin-dialog'
 import {
   RESERVED_SLOT_KEYS,
   SLOT_KEYS,
   contrastRatio,
   isValidThemeColor,
   isValidUserThemeSlug,
+  serializeUserTheme,
   slugifyThemeLabel,
   type CodeMirrorThemeKey,
   type SlotKey,
@@ -433,6 +436,51 @@ export function ThemeEditor({
     await onDelete(initialTheme.id)
   }, [isEditing, initialTheme, onDelete])
 
+  // PR3: export the working theme to an arbitrary JSON file the user
+  // picks via a save dialog. Operates on the current editor state (no
+  // requirement to save first) so users can ship a draft theme without
+  // first committing it to their library. The serialized JSON goes
+  // through the same shape as glyph_save_user_theme - the resulting
+  // file imports cleanly into another Glyph install.
+  const handleExport = useCallback(async () => {
+    // Build a ThemeMeta from the current editor state. Skip the slug-
+    // validity check here so partial drafts can still be exported; the
+    // imported side will reject malformed files at parseUserTheme.
+    const draft: ThemeMeta = {
+      id: isValidUserThemeSlug(slug) ? slug : 'untitled',
+      labelKey: name.trim() || 'Untitled theme',
+      descriptionKey: '',
+      family: 'user' as ThemeFamily,
+      appearance,
+      swatches: [
+        palette['bg-0'],
+        palette['fg-1'],
+        palette['accent'],
+        palette['code-bg'],
+      ],
+      codeMirrorThemeKey: cmKey,
+      aaContrastVerified: true,
+      palette: { ...palette },
+    }
+    const json = serializeUserTheme(draft)
+    try {
+      const path = await saveDialog({
+        title: 'Export theme',
+        defaultPath: `${draft.id}.json`,
+        filters: [{ name: 'Glyph theme', extensions: ['json'] }],
+      })
+      if (!path) {
+        console.info('[glyph themes] export cancelled by user')
+        return
+      }
+      await invoke('glyph_export_user_theme', { path, json })
+      console.info('[glyph themes] exported', { path, id: draft.id })
+    } catch (e) {
+      console.error('[glyph themes] export failed', e)
+      setSaveError(`Export failed: ${e}`)
+    }
+  }, [slug, name, appearance, palette, cmKey])
+
   // Keyboard: Esc closes (matches every other Glyph modal). Save shortcut
   // intentionally NOT bound - users hit the explicit button to avoid
   // accidental persistence of half-edited palettes.
@@ -644,6 +692,14 @@ export function ThemeEditor({
                 Delete
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => void handleExport()}
+              className="px-3 py-1.5 text-sm rounded border border-default text-fg-1 hover:bg-surface-2"
+              title="Save this theme to a JSON file"
+            >
+              Export…
+            </button>
             <button
               type="button"
               onClick={onClose}

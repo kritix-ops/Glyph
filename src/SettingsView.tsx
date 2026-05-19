@@ -316,6 +316,12 @@ interface SettingsViewProps {
   // PR2: delete a user theme by slug. Fires confirmation in the host
   // (App-side handler) and updates userThemes once persisted.
   onDeleteUserTheme: (slug: string) => void
+  // PR3: import a theme JSON file from disk. Host opens the file
+  // dialog, reads + validates the file, persists the result via the
+  // existing user-theme save flow, and switches the active theme to
+  // the newly-imported one. No-arg trigger - the dialog gathers the
+  // path on the host side.
+  onImportUserTheme: () => void
 }
 
 // Shape mirror for the ThemeMeta passed in from App.tsx via userThemes.
@@ -402,6 +408,7 @@ export function SettingsView({
   activeThemeId,
   onOpenThemeEditor,
   onDeleteUserTheme,
+  onImportUserTheme,
 }: SettingsViewProps) {
   const { t } = useTranslation(['settings', 'common', 'chrome'])
   const categories = useCategories(t as (key: string) => string)
@@ -563,6 +570,7 @@ export function SettingsView({
                 activeThemeId={activeThemeId}
                 onOpenThemeEditor={onOpenThemeEditor}
                 onDeleteUserTheme={onDeleteUserTheme}
+                onImportUserTheme={onImportUserTheme}
               />
             )}
             {activeCategory === 'typography' && (
@@ -811,6 +819,7 @@ interface AppearanceSectionProps {
   activeThemeId: string
   onOpenThemeEditor: (initialTheme: ThemeMetaShape | undefined) => void
   onDeleteUserTheme: (slug: string) => void
+  onImportUserTheme: () => void
 }
 
 function AppearanceSection({
@@ -823,6 +832,7 @@ function AppearanceSection({
   activeThemeId,
   onOpenThemeEditor,
   onDeleteUserTheme,
+  onImportUserTheme,
 }: AppearanceSectionProps) {
   const { t } = useTranslation('settings')
   const currentAccent =
@@ -1115,22 +1125,42 @@ function AppearanceSection({
           <div className="min-w-0 flex-1 text-xs text-fg-2">
             {t('appearanceSection.customizeHint', {
               defaultValue:
-                'Forks the active theme as a starting point. Your changes save to a new theme — bundled themes stay untouched.',
+                'Forks the active theme as a starting point. Your changes save to a new theme — bundled themes stay untouched. Import to load a theme JSON shared by someone else.',
             })}
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              console.info('[glyph settings] customize clicked', {
-                followSystem: isFollowingSystem,
-                themeId: currentThemeId,
-              })
-              onOpenThemeEditor(undefined)
-            }}
-            className="shrink-0 px-3 py-1.5 text-sm rounded border border-default font-medium text-fg-1 hover:bg-surface-2"
-          >
-            {t('appearanceSection.customize', { defaultValue: 'Customize…' })}
-          </button>
+          <div className="shrink-0 flex items-center gap-2">
+            {/* PR3: Import button. Triggers the host file-dialog flow
+             *  (read -> parseUserTheme -> save via existing CRUD). The
+             *  host opens the dialog, surfaces errors via alert(), and
+             *  switches to the imported theme on success - no inline
+             *  state needed here. */}
+            <button
+              type="button"
+              onClick={() => {
+                console.info('[glyph settings] import clicked')
+                onImportUserTheme()
+              }}
+              className="px-3 py-1.5 text-sm rounded border border-default font-medium text-fg-1 hover:bg-surface-2"
+              title={t('appearanceSection.importHint', {
+                defaultValue: 'Load a theme JSON file shared by someone else',
+              })}
+            >
+              {t('appearanceSection.import', { defaultValue: 'Import…' })}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                console.info('[glyph settings] customize clicked', {
+                  followSystem: isFollowingSystem,
+                  themeId: currentThemeId,
+                })
+                onOpenThemeEditor(undefined)
+              }}
+              className="px-3 py-1.5 text-sm rounded border border-default font-medium text-fg-1 hover:bg-surface-2"
+            >
+              {t('appearanceSection.customize', { defaultValue: 'Customize…' })}
+            </button>
+          </div>
         </div>
 
         {/* Lightness offset slider */}
