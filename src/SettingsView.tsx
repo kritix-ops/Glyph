@@ -107,6 +107,17 @@ export interface CodeViewerShape {
   tabSize: number
   fontSize: number
 }
+// Phase 1 trust floor. Mirrors the App-side PrivacySettings shape.
+// Kept narrow - SettingsView only reads what it renders. Defaults
+// come in via the `defaultPrivacy` prop so the section can stay
+// decoupled from App.tsx's DEFAULT_PRIVACY constant.
+export type AutoUpdateApplyShape = 'never' | 'ask' | 'auto'
+export interface PrivacySettingsShape {
+  autoUpdateCheck: boolean
+  autoUpdateApply: AutoUpdateApplyShape
+  sendCrashReports: boolean
+  sendAnonymousUsage: boolean
+}
 export interface WindowShape {
   alwaysOnTop: boolean
   rememberWindowState: boolean
@@ -145,6 +156,7 @@ export interface GlyphSettingsShape {
   defaults?: SessionDefaultsShape
   codeViewer?: CodeViewerShape
   window?: WindowShape
+  privacy?: PrivacySettingsShape
   keybindings?: KeybindingsShape
   language?: LanguageChoiceShape
 }
@@ -169,6 +181,11 @@ export type SettingsCategoryId =
   | 'window'
   | 'keybindings'
   | 'diagnostics'
+  // Phase 1 (trust floor, _plans/2026-05-19-glyph-v1-phase1-trust-floor.md):
+  // auto-update consent, crash-report send, anonymous-usage opt-in. Sits
+  // next to diagnostics (both app-level not preference-level) and before
+  // accounts (which is the most app-level pane).
+  | 'privacy'
   | 'accounts'
 
 interface CategoryDef {
@@ -209,6 +226,15 @@ function useCategories(t: (key: string) => string): ReadonlyArray<CategoryDef> {
         hint: t('categories.diagnostics.hint'),
       },
       {
+        // Phase 1 (trust floor): auto-update consent + crash-report send +
+        // anonymous-usage opt-in. Granular toggles, all off by default
+        // except passive update-check. See
+        // _plans/2026-05-19-glyph-v1-phase1-trust-floor.md.
+        id: 'privacy',
+        label: t('categories.privacy.label'),
+        hint: t('categories.privacy.hint'),
+      },
+      {
         // Phase 0.5: multi-account. Listed last because it's the most
         // app-level pane (sign-in / sign-out / N accounts) vs the
         // appearance / typography / etc. above which are pure
@@ -243,6 +269,9 @@ interface SettingsViewProps {
   defaultSessionDefaults: SessionDefaultsShape
   defaultCodeViewer: CodeViewerShape
   defaultWindow: WindowShape
+  // Phase 1 trust floor. Passed in so SettingsView stays decoupled from
+  // App.tsx's DEFAULT_PRIVACY.
+  defaultPrivacy: PrivacySettingsShape
   // PR-3.5: full action catalog for the keybindings editor. Comes
   // from the App side, where DEFAULT_KEYBINDINGS lives, so this file
   // stays decoupled from the rebindable-action enumeration.
@@ -285,6 +314,11 @@ interface SettingsViewProps {
   // the newly-imported one. No-arg trigger - the dialog gathers the
   // path on the host side.
   onImportUserTheme: () => void
+  // PR-polish: import a theme JSON file by URL. Host shows a prompt,
+  // validates the URL (https-only), fetches with size cap, runs the
+  // same parse + save pipeline as the file-import path. Errors
+  // surface via alert() on the host side.
+  onImportUserThemeFromUrl: () => void
 }
 
 // Shape mirror for the ThemeMeta passed in from App.tsx via userThemes.
@@ -361,6 +395,7 @@ export function SettingsView({
   defaultSessionDefaults,
   defaultCodeViewer,
   defaultWindow,
+  defaultPrivacy,
   keybindingActions,
   presets,
   onApplyPreset,
@@ -372,6 +407,7 @@ export function SettingsView({
   onOpenThemeEditor,
   onDeleteUserTheme,
   onImportUserTheme,
+  onImportUserThemeFromUrl,
 }: SettingsViewProps) {
   const { t } = useTranslation(['settings', 'common', 'chrome'])
   const categories = useCategories(t as (key: string) => string)
@@ -534,6 +570,7 @@ export function SettingsView({
                 onOpenThemeEditor={onOpenThemeEditor}
                 onDeleteUserTheme={onDeleteUserTheme}
                 onImportUserTheme={onImportUserTheme}
+                onImportUserThemeFromUrl={onImportUserThemeFromUrl}
               />
             )}
             {activeCategory === 'typography' && (
@@ -590,6 +627,13 @@ export function SettingsView({
               <DiagnosticsSection
                 settings={settings}
                 initialResetArmed={initialResetArmed ?? false}
+              />
+            )}
+            {activeCategory === 'privacy' && (
+              <PrivacySection
+                settings={settings}
+                onPatch={onPatch}
+                defaultPrivacy={defaultPrivacy}
               />
             )}
             {activeCategory === 'accounts' && <AccountsSection />}
@@ -783,6 +827,7 @@ interface AppearanceSectionProps {
   onOpenThemeEditor: (initialTheme: ThemeMetaShape | undefined) => void
   onDeleteUserTheme: (slug: string) => void
   onImportUserTheme: () => void
+  onImportUserThemeFromUrl: () => void
 }
 
 function AppearanceSection({
@@ -796,6 +841,7 @@ function AppearanceSection({
   onOpenThemeEditor,
   onDeleteUserTheme,
   onImportUserTheme,
+  onImportUserThemeFromUrl,
 }: AppearanceSectionProps) {
   const { t } = useTranslation('settings')
   const currentAccent =
@@ -1109,6 +1155,27 @@ function AppearanceSection({
               })}
             >
               {t('appearanceSection.import', { defaultValue: 'Import…' })}
+            </button>
+            {/* PR-polish: Import from URL. Sibling to Import... -
+             *  same security pipeline, just with a fetch step in
+             *  front. Used when someone shares a theme as a
+             *  https://raw.githubusercontent.com/... link rather
+             *  than a downloaded file. */}
+            <button
+              type="button"
+              onClick={() => {
+                console.info('[glyph settings] import-from-url clicked')
+                onImportUserThemeFromUrl()
+              }}
+              className="px-3 py-1.5 text-sm rounded border border-default font-medium text-fg-1 hover:bg-surface-2"
+              title={t('appearanceSection.importFromUrlHint', {
+                defaultValue:
+                  'Fetch and install a theme from an https:// URL (e.g. a raw GitHub link)',
+              })}
+            >
+              {t('appearanceSection.importFromUrl', {
+                defaultValue: 'Import from URL…',
+              })}
             </button>
             <button
               type="button"
@@ -2046,6 +2113,161 @@ const ACCOUNT_PALETTE: ReadonlyArray<string> = [
   '#06b6d4', // cyan
   '#a855f7', // purple
 ]
+
+// ──────────────────────────────────────────────────────────────────────
+// Privacy & Updates — Phase 1 trust floor. Three opt-in send toggles +
+// auto-update behavior. Everything send-side is OFF by default; the
+// passive update-check defaults ON because it transmits nothing about
+// the user (HEAD on a public manifest). Backend wiring lands in Days 4+
+// (crash hook → atomic log; updater plugin → signed manifest). For now
+// this section is the consent contract: nothing the later phases add
+// can send anything unless one of these flags is true. See
+// _plans/2026-05-19-glyph-v1-phase1-trust-floor.md.
+// ──────────────────────────────────────────────────────────────────────
+
+interface PrivacySectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+  defaultPrivacy: PrivacySettingsShape
+}
+
+function PrivacySection({
+  settings,
+  onPatch,
+  defaultPrivacy,
+}: PrivacySectionProps) {
+  const { t } = useTranslation('settings')
+  const current = settings.privacy ?? defaultPrivacy
+  const patchPrivacy = useCallback(
+    (patch: Partial<PrivacySettingsShape>) => {
+      console.info('[glyph privacy] changed', { patch })
+      onPatch({ privacy: { ...current, ...patch } })
+    },
+    [current, onPatch]
+  )
+  const APPLY_VALUES: ReadonlyArray<AutoUpdateApplyShape> = [
+    'never',
+    'ask',
+    'auto',
+  ]
+  return (
+    <section aria-labelledby="settings-privacy-heading">
+      <header className="mb-5">
+        <h2
+          id="settings-privacy-heading"
+          className="text-lg font-semibold text-fg-1"
+        >
+          {t('privacySection.title')}
+        </h2>
+        <p className="text-sm text-fg-2 mt-1">
+          {t('privacySection.subtitle')}
+        </p>
+      </header>
+      <div className="rounded-lg border border-default bg-surface-0">
+        <SettingRow
+          label={t('privacySection.autoUpdateCheck')}
+          hint={t('privacySection.autoUpdateCheckHint')}
+          resetDisabled={
+            current.autoUpdateCheck === defaultPrivacy.autoUpdateCheck
+          }
+          onReset={() =>
+            patchPrivacy({ autoUpdateCheck: defaultPrivacy.autoUpdateCheck })
+          }
+        >
+          <ToggleSwitch
+            checked={current.autoUpdateCheck}
+            onChange={(v) => patchPrivacy({ autoUpdateCheck: v })}
+            label={
+              current.autoUpdateCheck
+                ? t('common.enabled')
+                : t('common.disabled')
+            }
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('privacySection.autoUpdateApply')}
+          hint={t('privacySection.autoUpdateApplyHint')}
+          resetDisabled={
+            current.autoUpdateApply === defaultPrivacy.autoUpdateApply
+          }
+          onReset={() =>
+            patchPrivacy({ autoUpdateApply: defaultPrivacy.autoUpdateApply })
+          }
+        >
+          <div
+            role="radiogroup"
+            aria-label={t('privacySection.autoUpdateApply')}
+            className="inline-flex rounded-md border border-strong overflow-hidden"
+          >
+            {APPLY_VALUES.map((v) => {
+              const picked = v === current.autoUpdateApply
+              return (
+                <button
+                  key={v}
+                  type="button"
+                  role="radio"
+                  aria-checked={picked}
+                  onClick={() => patchPrivacy({ autoUpdateApply: v })}
+                  title={t(`privacySection.autoUpdateApplyOptions.${v}.hint`)}
+                  className={
+                    'px-3 py-1.5 text-sm transition-colors ' +
+                    (picked
+                      ? 'bg-fg-1 text-white'
+                      : 'bg-surface-0 text-fg-1 hover:bg-surface-1')
+                  }
+                >
+                  {t(`privacySection.autoUpdateApplyOptions.${v}.label`)}
+                </button>
+              )
+            })}
+          </div>
+        </SettingRow>
+        <SettingRow
+          label={t('privacySection.sendCrashReports')}
+          hint={t('privacySection.sendCrashReportsHint')}
+          resetDisabled={
+            current.sendCrashReports === defaultPrivacy.sendCrashReports
+          }
+          onReset={() =>
+            patchPrivacy({ sendCrashReports: defaultPrivacy.sendCrashReports })
+          }
+        >
+          <ToggleSwitch
+            checked={current.sendCrashReports}
+            onChange={(v) => patchPrivacy({ sendCrashReports: v })}
+            label={
+              current.sendCrashReports
+                ? t('common.enabled')
+                : t('common.disabled')
+            }
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('privacySection.sendAnonymousUsage')}
+          hint={t('privacySection.sendAnonymousUsageHint')}
+          resetDisabled={
+            current.sendAnonymousUsage === defaultPrivacy.sendAnonymousUsage
+          }
+          onReset={() =>
+            patchPrivacy({
+              sendAnonymousUsage: defaultPrivacy.sendAnonymousUsage,
+            })
+          }
+        >
+          <ToggleSwitch
+            checked={current.sendAnonymousUsage}
+            onChange={(v) => patchPrivacy({ sendAnonymousUsage: v })}
+            label={
+              current.sendAnonymousUsage
+                ? t('common.enabled')
+                : t('common.disabled')
+            }
+          />
+        </SettingRow>
+      </div>
+    </section>
+  )
+}
 
 function AccountsSection() {
   const { t } = useTranslation('settings')

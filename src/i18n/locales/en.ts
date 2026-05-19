@@ -280,6 +280,7 @@ const en: HeResources = {
       window: { label: 'Window', hint: 'Always on top, startup behavior' },
       keybindings: { label: 'Keyboard shortcuts', hint: 'Read-only view of shortcuts' },
       diagnostics: { label: 'Diagnostics', hint: 'File location, reset, schema version' },
+      privacy: { label: 'Privacy & updates', hint: 'Auto-update, crash reports, anonymous usage' },
       accounts: { label: 'Accounts', hint: 'Manage multiple Claude accounts side-by-side' },
     },
     language: {
@@ -317,6 +318,28 @@ const en: HeResources = {
       rescueTitle: 'Locked yourself out?',
       rescueBody:
         "If you picked an unreadable value (e.g. too-low contrast) that makes Glyph unusable, you can launch Glyph from a terminal with the rescue flag. The current file will be saved as a dated backup and Glyph will load with defaults.",
+    },
+    privacySection: {
+      title: 'Privacy & updates',
+      subtitle:
+        'Glyph keeps everything local by default. Nothing about your prompts, conversations, or files ever leaves this machine unless you turn an option on below.',
+      autoUpdateCheck: 'Check for updates',
+      autoUpdateCheckHint:
+        'When enabled: Glyph asks a public manifest whether a newer signed build is available. The check is anonymous — nothing about your machine, account, or usage is transmitted. Turn off to stay completely silent.',
+      autoUpdateApply: 'When an update is available',
+      autoUpdateApplyHint:
+        "How Glyph behaves once an update has been found. 'Ask' is the safe default and never installs anything without your click.",
+      autoUpdateApplyOptions: {
+        never: { label: 'Never install', hint: 'Found updates are listed in Diagnostics, but never installed. Pick this on air-gapped machines.' },
+        ask: { label: 'Ask first', hint: 'Glyph shows a small notice with release notes; install only after you click Install.' },
+        auto: { label: 'Install in background', hint: 'Glyph downloads and applies the signed update on the next idle moment. Opt in only if you trust the channel.' },
+      },
+      sendCrashReports: 'Send crash reports',
+      sendCrashReportsHint:
+        'If Glyph crashes, send a redacted crash log to the maintainer (panic message, backtrace, app and CLI versions, OS string). Never sends prompts, transcripts, file contents, or API keys. Off by default — you stay in full control.',
+      sendAnonymousUsage: 'Send anonymous usage',
+      sendAnonymousUsageHint:
+        'Send rare, anonymous "Glyph started," "feature used N times" events. No content, no identifiers, no IP retention. Off by default. Separate toggle from crash reports so you can opt into one without the other.',
     },
     accounts: {
       title: 'Claude accounts',
@@ -452,6 +475,9 @@ const en: HeResources = {
         'Forks the active theme as a starting point. Your changes save to a new theme — bundled themes stay untouched. Import to load a theme JSON shared by someone else.',
       import: 'Import…',
       importHint: 'Load a theme JSON file shared by someone else',
+      importFromUrl: 'Import from URL…',
+      importFromUrlHint:
+        'Fetch and install a theme from an https:// URL (e.g. a raw GitHub link)',
       editTheme: 'Edit this theme',
       deleteTheme: 'Delete this theme',
       deleteThemeConfirm: 'Delete theme "{{label}}"? This cannot be undone.',

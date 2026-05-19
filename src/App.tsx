@@ -1238,6 +1238,21 @@ interface WindowSettings {
   restoreLastSessions: boolean
 }
 
+// Phase 1 trust floor (_plans/2026-05-19-glyph-v1-phase1-trust-floor.md).
+// All three send-side toggles default OFF and stay OFF unless the user
+// flips them. `autoUpdateCheck` is the only passive default: when ON, the
+// app fetches a public update manifest at startup but transmits nothing
+// about the user. `autoUpdateApply` is the *active* gate — never silent
+// in v1.0 ('ask' default). 'auto' is opt-in for users who want
+// quiet upgrades; 'never' is the air-gapped escape hatch.
+type AutoUpdateApply = 'never' | 'ask' | 'auto'
+interface PrivacySettings {
+  autoUpdateCheck: boolean
+  autoUpdateApply: AutoUpdateApply
+  sendCrashReports: boolean
+  sendAnonymousUsage: boolean
+}
+
 // PR-3.5: editable keybindings. Scope is intentionally the actions
 // routed through App's central global keydown handler - rebinding
 // those is a single-site refactor. Three categories stay hard-coded
@@ -1343,6 +1358,10 @@ interface GlyphSettings {
   defaults?: SessionDefaultsSettings
   codeViewer?: CodeViewerSettings
   window?: WindowSettings
+  // Phase 1 trust floor. Optional so existing settings files parse
+  // forward-compatibly and pick up DEFAULT_PRIVACY on first load via
+  // the deep-merge in the load effect.
+  privacy?: PrivacySettings
   // PR-3.5: user keybinding overrides. Sparse - missing entries use
   // DEFAULT_KEYBINDINGS at lookup time.
   keybindings?: KeybindingsSettings
@@ -1475,6 +1494,17 @@ const DEFAULT_WINDOW: WindowSettings = {
   // restored from the JSON snapshot). Turning either off is opt-out.
   rememberWindowState: true,
   restoreLastSessions: true,
+}
+
+// Phase 1 trust floor defaults. Three send-side toggles are OFF.
+// autoUpdateCheck is ON because it's passive (no data transmitted about
+// the user); autoUpdateApply is 'ask' because v1.0 never installs
+// silently. Flip these and Glyph still works fully air-gapped.
+const DEFAULT_PRIVACY: PrivacySettings = {
+  autoUpdateCheck: true,
+  autoUpdateApply: 'ask',
+  sendCrashReports: false,
+  sendAnonymousUsage: false,
 }
 
 // PR-3.5: defaults + utilities for editable keybindings.
@@ -13456,6 +13486,82 @@ function App() {
     [glyphSettings.themeId]
   )
 
+  // PR-polish: import a theme JSON file by URL (HTTPS only). Sibling
+  // to importUserTheme below - same validation + save pipeline, just
+  // with a fetch step in front instead of a file dialog. Security
+  // gauntlet (rule 13):
+  //   1. URL parse + https:// check (rejects http://, file://,
+  //      javascript:, data: and every other scheme)
+  //   2. fetch with Accept: application/json + cache:'no-store'
+  //   3. Content-Length cap (16 KiB) before reading body if the
+  //      server provides it
+  //   4. Length cap on the read body (some servers don't send
+  //      Content-Length)
+  //   5. parseUserTheme - same schema gate as file import
+  //   6. saveUserTheme - round-trip + Rust persistence
+  // Failures throw and the caller's onClick handler surfaces them
+  // via alert() (matches the existing import-from-file UX).
+  const importUserThemeFromUrl = useCallback(
+    async (rawUrl: string): Promise<void> => {
+      let parsed: URL
+      try {
+        parsed = new URL(rawUrl.trim())
+      } catch {
+        throw new Error('Invalid URL')
+      }
+      if (parsed.protocol !== 'https:') {
+        throw new Error(
+          'Only https:// URLs are allowed. http://, file://, javascript:, data:, and other schemes are blocked.'
+        )
+      }
+      console.info('[glyph themes] fetch theme URL', {
+        host: parsed.host,
+        path: parsed.pathname,
+      })
+      const response = await fetch(parsed.toString(), {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      })
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status} ${response.statusText}`)
+      }
+      const contentLengthHeader = response.headers.get('content-length')
+      if (contentLengthHeader) {
+        const declared = parseInt(contentLengthHeader, 10)
+        if (Number.isFinite(declared) && declared > 16 * 1024) {
+          throw new Error(
+            `Theme file exceeds 16 KiB cap (server declared ${declared} bytes)`
+          )
+        }
+      }
+      const text = await response.text()
+      if (text.length > 16 * 1024) {
+        throw new Error(
+          `Theme file exceeds 16 KiB cap (${text.length} bytes after read)`
+        )
+      }
+      const parsedTheme = parseUserTheme(text)
+      if (!parsedTheme.ok) {
+        throw new Error(parsedTheme.reason)
+      }
+      const saveResult = await saveUserTheme(parsedTheme.theme)
+      if (!saveResult.ok) {
+        throw new Error(saveResult.reason)
+      }
+      updateGlyphSettings({
+        themeId: parsedTheme.theme.id,
+        themeAutoPair: undefined,
+      })
+      console.info('[glyph themes] imported from URL', {
+        url: parsed.toString(),
+        slug: parsedTheme.theme.id,
+      })
+    },
+    // saveUserTheme + updateGlyphSettings are stable via useCallback.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [saveUserTheme]
+  )
+
   // PR3: import a theme JSON file from arbitrary disk via the Tauri open
   // dialog. Two-step pipeline:
   //   1. open dialog -> Rust reads (with 16 KiB cap) -> raw JSON string
@@ -20292,6 +20398,7 @@ function App() {
           defaultSessionDefaults={DEFAULT_SESSION_DEFAULTS}
           defaultCodeViewer={DEFAULT_CODE_VIEWER}
           defaultWindow={DEFAULT_WINDOW}
+          defaultPrivacy={DEFAULT_PRIVACY}
           keybindingActions={(
             Object.keys(DEFAULT_KEYBINDINGS) as KeybindingActionId[]
           ).map((id) => ({
@@ -20345,6 +20452,23 @@ function App() {
           }}
           onImportUserTheme={() => {
             void importUserTheme()
+          }}
+          onImportUserThemeFromUrl={() => {
+            // Prompt for the URL via the native dialog. Not the
+            // prettiest UX but it doesn't require a new modal
+            // component; the simpler path delivers the value. A
+            // proper inline input is a future polish.
+            const raw = window.prompt(
+              'Paste an HTTPS URL to a Glyph theme JSON file:'
+            )
+            if (!raw) {
+              console.info('[glyph themes] import-from-url cancelled')
+              return
+            }
+            void importUserThemeFromUrl(raw).catch((e) => {
+              console.warn('[glyph themes] import-from-url failed', e)
+              alert(`Import from URL failed: ${e.message ?? e}`)
+            })
           }}
         />
       )}
