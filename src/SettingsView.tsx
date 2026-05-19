@@ -300,6 +300,34 @@ interface SettingsViewProps {
   // PR-4: when true, DiagnosticsSection's reset-all confirmation is
   // pre-armed (one click destroys settings). Used by Ctrl+Shift+R.
   initialResetArmed?: boolean
+  // PR2 (custom themes): user-defined themes loaded from
+  // app_local_data_dir/themes/. Rendered alongside BUNDLED_THEMES in
+  // the Theme card grid (with a "Yours" header). Empty array on first
+  // mount until the App-side hydrate effect completes.
+  userThemes: ReadonlyArray<ThemeMetaShape>
+  // PR2: id of the currently-active theme. Drives the Edit affordance
+  // on user cards (only the active one isn't disabled) and is what the
+  // editor's "Start from..." dropdown defaults to.
+  activeThemeId: string
+  // PR2: open the editor modal. Passing a ThemeMeta loads it for
+  // editing; passing undefined opens with the currently-active theme
+  // forked as the starting palette.
+  onOpenThemeEditor: (initialTheme: ThemeMetaShape | undefined) => void
+  // PR2: delete a user theme by slug. Fires confirmation in the host
+  // (App-side handler) and updates userThemes once persisted.
+  onDeleteUserTheme: (slug: string) => void
+}
+
+// Shape mirror for the ThemeMeta passed in from App.tsx via userThemes.
+// Kept narrow - SettingsView only renders id/label/appearance/swatches.
+// Match the ThemeMeta shape in src/themes/registry.ts.
+export interface ThemeMetaShape {
+  id: string
+  labelKey: string
+  family: string
+  appearance: 'light' | 'dark'
+  swatches: readonly [string, string, string, string]
+  aaContrastVerified: boolean
 }
 
 // Small, distinct hues sampled at the same saturation/value so each is
@@ -370,6 +398,10 @@ export function SettingsView({
   modelOptions,
   initialCategory,
   initialResetArmed,
+  userThemes,
+  activeThemeId,
+  onOpenThemeEditor,
+  onDeleteUserTheme,
 }: SettingsViewProps) {
   const { t } = useTranslation(['settings', 'common', 'chrome'])
   const categories = useCategories(t as (key: string) => string)
@@ -527,6 +559,10 @@ export function SettingsView({
                 defaultAppearance={defaultAppearance}
                 presets={presets}
                 onApplyPreset={onApplyPreset}
+                userThemes={userThemes}
+                activeThemeId={activeThemeId}
+                onOpenThemeEditor={onOpenThemeEditor}
+                onDeleteUserTheme={onDeleteUserTheme}
               />
             )}
             {activeCategory === 'typography' && (
@@ -771,6 +807,10 @@ interface AppearanceSectionProps {
   defaultAppearance: AppearanceSettingsShape
   presets: ReadonlyArray<SettingsPresetShape>
   onApplyPreset: (presetId: string) => void
+  userThemes: ReadonlyArray<ThemeMetaShape>
+  activeThemeId: string
+  onOpenThemeEditor: (initialTheme: ThemeMetaShape | undefined) => void
+  onDeleteUserTheme: (slug: string) => void
 }
 
 function AppearanceSection({
@@ -779,6 +819,10 @@ function AppearanceSection({
   defaultAppearance,
   presets,
   onApplyPreset,
+  userThemes,
+  activeThemeId,
+  onOpenThemeEditor,
+  onDeleteUserTheme,
 }: AppearanceSectionProps) {
   const { t } = useTranslation('settings')
   const currentAccent =
@@ -909,7 +953,7 @@ function AppearanceSection({
           />
         </div>
 
-        {/* Card grid */}
+        {/* Card grid - bundled themes */}
         <div className="p-4 grid grid-cols-2 gap-3">
           {BUNDLED_THEMES.map((theme) => {
             const isActive =
@@ -960,6 +1004,132 @@ function AppearanceSection({
               </button>
             )
           })}
+        </div>
+
+        {/* PR2: user themes section. Rendered below bundled with a header
+         *  divider when any custom themes exist. Each card has a primary
+         *  click target (apply the theme) and a small Edit / Delete pair
+         *  on hover. Per the council resolution: bundled themes are
+         *  forks-only and immutable; user themes are the editable surface. */}
+        {userThemes.length > 0 && (
+          <>
+            <div className="px-4 pt-2 pb-1 border-t border-default text-xs font-semibold uppercase tracking-wider text-fg-2">
+              {t('appearanceSection.userThemes', { defaultValue: 'Your themes' })}
+            </div>
+            <div className="p-4 pt-2 grid grid-cols-2 gap-3">
+              {userThemes.map((theme) => {
+                const isActive =
+                  !isFollowingSystem && theme.id === activeThemeId
+                return (
+                  <div key={theme.id} className="relative group">
+                    <button
+                      type="button"
+                      disabled={isFollowingSystem}
+                      onClick={() => pickTheme(theme.id)}
+                      aria-pressed={isActive}
+                      className={
+                        'w-full rounded-md border p-3 text-start transition-colors ' +
+                        (isActive
+                          ? 'border-fg-1 bg-surface-1 ring-2 ring-fg-1'
+                          : 'border-default bg-surface-0 hover:bg-surface-1') +
+                        (isFollowingSystem ? ' opacity-50 cursor-not-allowed' : '')
+                      }
+                    >
+                      <div className="flex gap-1 mb-2" aria-hidden>
+                        {theme.swatches.map((c, i) => (
+                          <span
+                            key={i}
+                            className="w-6 h-6 rounded-sm border border-default"
+                            style={{ backgroundColor: c }}
+                          />
+                        ))}
+                      </div>
+                      <div className="text-sm font-medium text-fg-1 truncate">
+                        {theme.labelKey}
+                      </div>
+                      <div className="text-xs text-fg-2 mt-0.5 flex items-center gap-1.5">
+                        <span aria-hidden>{theme.appearance === 'dark' ? '🌙' : '☀'}</span>
+                        <span className="truncate text-fg-3">{theme.id}.json</span>
+                      </div>
+                    </button>
+                    {/* Edit / Delete affordances - always visible to keep
+                     *  the lazy-user discovery bar (rule 10) low. */}
+                    <div className="absolute top-2 end-2 flex gap-1">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          console.info('[glyph settings] edit user theme', {
+                            id: theme.id,
+                          })
+                          onOpenThemeEditor(theme)
+                        }}
+                        className="w-6 h-6 rounded text-fg-2 bg-surface-0/80 hover:bg-surface-2 hover:text-fg-1 inline-flex items-center justify-center text-xs"
+                        title={t('appearanceSection.editTheme', {
+                          defaultValue: 'Edit this theme',
+                        })}
+                      >
+                        ✎
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (
+                            confirm(
+                              t('appearanceSection.deleteThemeConfirm', {
+                                defaultValue: `Delete theme "${theme.labelKey}"? This cannot be undone.`,
+                              })
+                            )
+                          ) {
+                            console.info('[glyph settings] delete user theme', {
+                              id: theme.id,
+                            })
+                            onDeleteUserTheme(theme.id)
+                          }
+                        }}
+                        className="w-6 h-6 rounded text-fg-2 bg-surface-0/80 hover:bg-red-100 hover:text-red-700 inline-flex items-center justify-center text-xs"
+                        title={t('appearanceSection.deleteTheme', {
+                          defaultValue: 'Delete this theme',
+                        })}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </>
+        )}
+
+        {/* PR2: Customize button. Always renders below the grid (not
+         *  per-card) so the affordance for "make a new theme" is
+         *  predictable - users don't have to hunt across cards. The
+         *  editor opens with the active theme forked as the baseline. */}
+        <div className="px-4 py-3 border-t border-default flex items-center justify-between gap-3">
+          <div className="min-w-0 flex-1 text-xs text-fg-2">
+            {t('appearanceSection.customizeHint', {
+              defaultValue:
+                'Forks the active theme as a starting point. Your changes save to a new theme — bundled themes stay untouched.',
+            })}
+          </div>
+          <button
+            type="button"
+            disabled={isFollowingSystem}
+            onClick={() => {
+              console.info('[glyph settings] customize clicked')
+              onOpenThemeEditor(undefined)
+            }}
+            className={
+              'shrink-0 px-3 py-1.5 text-sm rounded border border-default font-medium ' +
+              (isFollowingSystem
+                ? 'opacity-50 cursor-not-allowed text-fg-3'
+                : 'text-fg-1 hover:bg-surface-2')
+            }
+          >
+            {t('appearanceSection.customize', { defaultValue: 'Customize…' })}
+          </button>
         </div>
 
         {/* Lightness offset slider */}

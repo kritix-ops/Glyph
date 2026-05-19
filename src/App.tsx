@@ -63,9 +63,16 @@ import {
   FALLBACK_THEME_ID,
   SLOT_KEYS,
   findBundledTheme,
+  findThemeInCatalog,
+  parseUserTheme,
+  serializeUserTheme,
   type SlotKey,
   type ThemeMeta,
 } from './themes/registry'
+
+// PR2: in-app theme editor (modal lives in its own file to keep
+// SettingsView lean - it's already over 3500 lines).
+import { ThemeEditor } from './ThemeEditor'
 
 // Display labels for the /theme QuickPicker. Hardcoded English here -
 // SettingsView keeps its own parallel table for the card grid. Both
@@ -2108,7 +2115,8 @@ function applyTheme(
   themeId: string,
   autoPair: ThemeAutoPair | undefined,
   lightnessOffset: number,
-  accentOverride: string | undefined
+  accentOverride: string | undefined,
+  userThemes: readonly ThemeMeta[] = []
 ): void {
   if (typeof document === 'undefined') return
   const root = document.documentElement
@@ -2116,7 +2124,7 @@ function applyTheme(
   const fromAutoPair = !!autoPair
   const resolved = resolveThemeId(themeId, autoPair)
   const theme: ThemeMeta =
-    findBundledTheme(resolved) ?? findBundledTheme(FALLBACK_THEME_ID)!
+    findThemeInCatalog(resolved, userThemes) ?? findBundledTheme(FALLBACK_THEME_ID)!
 
   const clampedOffset = clampSettingNumber(lightnessOffset, -10, 10, 0)
 
@@ -12908,6 +12916,19 @@ function App() {
     )
     return findBundledTheme(resolved)?.appearance ?? 'light'
   })
+
+  // PR2: user-defined themes loaded from app_local_data_dir/themes/ at mount.
+  // Hydrated by the effect just below the settings-load effect. The picker
+  // grid in SettingsView and the /theme QuickPicker read from BUNDLED_THEMES
+  // PLUS this array so user themes appear alongside bundled. Empty until the
+  // first hydration completes (lazy-user safe: the picker just shows bundled).
+  const [userThemes, setUserThemes] = useState<ThemeMeta[]>([])
+  // Editor modal state. `null` = closed; otherwise carries the theme being
+  // edited (undefined `initialTheme` = creating a new one from a fork of the
+  // currently active theme).
+  const [themeEditorState, setThemeEditorState] = useState<{
+    initialTheme: ThemeMeta | undefined
+  } | null>(null)
   const [keybindingsModalOpen, setKeybindingsModalOpen] = useState(false)
   const [statuslineModalOpen, setStatuslineModalOpen] = useState(false)
   const [renameModalOpen, setRenameModalOpen] = useState(false)
@@ -13235,6 +13256,134 @@ function App() {
     )
   }, [glyphSettings])
 
+  // PR2: hydrate user themes on mount. Each .json file in
+  // app_local_data_dir/themes/ becomes a ThemeMeta in userThemes, available
+  // in the picker grid + /theme QuickPicker alongside the bundled catalog.
+  // Per-theme parse failures are logged + skipped (rule 14: namespaced),
+  // not fatal - one bad file doesn't lock the user out of their others.
+  // If the active themeId happens to be a user theme, applyTheme re-fires
+  // here so the rendered output picks up the now-loaded palette (the
+  // earlier settings-load applyTheme ran before userThemes was populated
+  // and would have fallen through to FALLBACK_THEME_ID).
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        const slugs = await invoke<string[]>('glyph_list_user_themes')
+        if (cancelled) return
+        console.info('[glyph themes] hydrate start', { count: slugs.length })
+        const loaded: ThemeMeta[] = []
+        for (const slug of slugs) {
+          try {
+            const raw = await invoke<string>('glyph_load_user_theme', { slug })
+            const parsed = parseUserTheme(raw)
+            if (parsed.ok) {
+              loaded.push(parsed.theme)
+            } else {
+              console.warn('[glyph themes] reject user theme', {
+                slug,
+                reason: parsed.reason,
+              })
+            }
+          } catch (e) {
+            console.warn('[glyph themes] load failed', { slug, error: e })
+          }
+        }
+        if (cancelled) return
+        setUserThemes(loaded)
+        console.info('[glyph themes] hydrated', {
+          loaded: loaded.length,
+          skipped: slugs.length - loaded.length,
+        })
+        // Re-apply the theme if the active id is in the freshly-loaded
+        // user catalog. settingsLoadedRef gates the first re-apply so
+        // we don't fight the initial settings-load applyTheme.
+        if (settingsLoadedRef.current && loaded.some((t) => t.id === glyphSettings.themeId)) {
+          console.info('[glyph themes] re-apply with user catalog', {
+            themeId: glyphSettings.themeId,
+          })
+          applyTheme(
+            glyphSettings.themeId,
+            glyphSettings.themeAutoPair,
+            glyphSettings.themeLightnessOffset,
+            glyphSettings.appearance?.accentColor,
+            loaded
+          )
+        }
+      } catch (e) {
+        console.error('[glyph themes] hydrate failed:', e)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // PR2: save a user theme to disk. Mirrors the validation gauntlet in
+  // parseUserTheme (the editor's onSave passes us a fully-built ThemeMeta;
+  // we serialize + invoke the Rust command + update local state).
+  // Returns a promise the editor awaits so the modal can stay open while
+  // we persist and surface failures inline.
+  const saveUserTheme = useCallback(
+    async (theme: ThemeMeta): Promise<{ ok: true } | { ok: false; reason: string }> => {
+      try {
+        const json = serializeUserTheme(theme)
+        // Round-trip the JSON through the parser as a sanity check before
+        // touching disk - catches anything the editor missed that would
+        // make the saved file un-loadable on next launch.
+        const parsed = parseUserTheme(json)
+        if (!parsed.ok) {
+          console.warn('[glyph themes] save aborted (parse round-trip failed)', {
+            id: theme.id,
+            reason: parsed.reason,
+          })
+          return { ok: false, reason: parsed.reason }
+        }
+        await invoke('glyph_save_user_theme', { slug: theme.id, json })
+        setUserThemes((prev) => {
+          const filtered = prev.filter((t) => t.id !== theme.id)
+          return [...filtered, parsed.theme].sort((a, b) => a.id.localeCompare(b.id))
+        })
+        console.info('[glyph themes] saved', { id: theme.id })
+        return { ok: true }
+      } catch (e) {
+        console.error('[glyph themes] save failed', e)
+        return { ok: false, reason: String(e) }
+      }
+    },
+    []
+  )
+
+  // PR2: delete a user theme. If the active themeId IS the one being
+  // deleted, fall back to the default before removing - otherwise the
+  // running app would render with a missing palette for one frame.
+  const deleteUserTheme = useCallback(
+    async (slug: string): Promise<void> => {
+      try {
+        if (glyphSettings.themeId === slug) {
+          console.info('[glyph themes] active theme deleted, falling back', {
+            from: slug,
+            to: FALLBACK_THEME_ID,
+          })
+          updateGlyphSettings({
+            themeId: FALLBACK_THEME_ID,
+            themeAutoPair: { ...DEFAULT_THEME_AUTO_PAIR },
+          })
+        }
+        await invoke('glyph_delete_user_theme', { slug })
+        setUserThemes((prev) => prev.filter((t) => t.id !== slug))
+        console.info('[glyph themes] deleted', { slug })
+      } catch (e) {
+        console.error('[glyph themes] delete failed', e)
+      }
+    },
+    // updateGlyphSettings is stable via useCallback below; including it
+    // for completeness.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [glyphSettings.themeId]
+  )
+
   // Reflect OS color-scheme changes when themeAutoPair is set. Re-applies
   // the theme through the full pipeline so the new sibling's palette
   // (different from `.dark` flipping alone) lands in one frame. No-op
@@ -13249,7 +13398,8 @@ function App() {
         glyphSettings.themeId,
         glyphSettings.themeAutoPair,
         glyphSettings.themeLightnessOffset,
-        glyphSettings.appearance?.accentColor
+        glyphSettings.appearance?.accentColor,
+        userThemes
       )
     }
     mq.addEventListener('change', onChange)
@@ -13259,6 +13409,7 @@ function App() {
     glyphSettings.themeAutoPair,
     glyphSettings.themeLightnessOffset,
     glyphSettings.appearance?.accentColor,
+    userThemes,
   ])
 
   // Mirror the resolved theme's appearance into local state so the header
@@ -13273,7 +13424,7 @@ function App() {
         glyphSettings.themeAutoPair
       )
       const next: 'light' | 'dark' =
-        findBundledTheme(resolvedId)?.appearance ?? 'light'
+        findThemeInCatalog(resolvedId, userThemes)?.appearance ?? 'light'
       setResolvedTheme((prev) => {
         if (prev !== next) {
           console.info('[glyph theme] resolved changed', {
@@ -13296,7 +13447,7 @@ function App() {
       mq.addEventListener('change', update)
       return () => mq.removeEventListener('change', update)
     }
-  }, [glyphSettings.themeId, glyphSettings.themeAutoPair])
+  }, [glyphSettings.themeId, glyphSettings.themeAutoPair, userThemes])
 
   // Merge a partial patch into the current settings. Pure: persistence is
   // handled by the effect above that watches glyphSettings. applyTheme,
@@ -13326,7 +13477,8 @@ function App() {
             next.themeId,
             next.themeAutoPair,
             next.themeLightnessOffset,
-            next.appearance?.accentColor
+            next.appearance?.accentColor,
+            userThemes
           )
         }
         // Each nested section is deep-merged so a caller can pass a
@@ -13404,7 +13556,11 @@ function App() {
         return next
       })
     },
-    []
+    // userThemes is read by the themeChanged branch above so applyTheme
+    // can resolve user theme ids through the unified catalog. Deps array
+    // must include it or React's exhaustive-deps lint flags + a new
+    // user theme wouldn't render correctly on first pick after creation.
+    [userThemes]
   )
 
   // Apply a named preset by merging its multi-section patch through
@@ -20029,6 +20185,65 @@ function App() {
             if (found) applyPreset(found)
             else console.warn('[glyph settings] unknown preset id', { id })
           }}
+          userThemes={userThemes}
+          activeThemeId={glyphSettings.themeId}
+          // The Customize button forks the currently-active theme as
+          // the editor's starting palette. Editing an existing user
+          // theme is initiated by clicking the per-card Edit affordance,
+          // which passes a ThemeMetaShape (narrow id+swatches view).
+          // We resolve back to the full ThemeMeta from userThemes so
+          // the editor gets the palette + cmKey on first render.
+          onOpenThemeEditor={(initialThemeShape) => {
+            const initialTheme = initialThemeShape
+              ? userThemes.find((t) => t.id === initialThemeShape.id)
+              : undefined
+            console.info('[glyph themes] editor opened', {
+              source: initialTheme ? 'edit-existing' : 'customize-button',
+              initialId: initialTheme?.id,
+            })
+            setThemeEditorState({ initialTheme })
+          }}
+          onDeleteUserTheme={(slug) => {
+            void deleteUserTheme(slug)
+          }}
+        />
+      )}
+      {themeEditorState && (
+        <ThemeEditor
+          initialTheme={themeEditorState.initialTheme}
+          activeThemeId={glyphSettings.themeId}
+          bundledThemes={BUNDLED_THEMES}
+          userThemes={userThemes}
+          onSave={async (theme) => {
+            const result = await saveUserTheme(theme)
+            if (result.ok) {
+              // Switch the live theme to the just-saved one so the
+              // user immediately sees their work as the active theme.
+              updateGlyphSettings({
+                themeId: theme.id,
+                themeAutoPair: undefined,
+              })
+              setThemeEditorState(null)
+            }
+            return result
+          }}
+          onDelete={async (slug) => {
+            await deleteUserTheme(slug)
+            setThemeEditorState(null)
+          }}
+          onClose={() => {
+            console.info('[glyph themes] editor closed')
+            setThemeEditorState(null)
+            // Re-apply the persisted theme on cancel so any live-preview
+            // overrides made during editing are reverted.
+            applyTheme(
+              glyphSettings.themeId,
+              glyphSettings.themeAutoPair,
+              glyphSettings.themeLightnessOffset,
+              glyphSettings.appearance?.accentColor,
+              userThemes
+            )
+          }}
         />
       )}
       {themePickerOpen && (
@@ -20052,6 +20267,16 @@ function App() {
               description: `${
                 t.family.charAt(0).toUpperCase() + t.family.slice(1)
               } · ${t.appearance} · code: ${t.codeMirrorThemeKey}`,
+            })),
+            // PR2: user themes appear at the bottom of the picker so
+            // the bundled set stays the visual default. Description
+            // carries the "yours" prefix so the user can tell their
+            // own themes apart from the bundled set without color.
+            ...userThemes.map((t) => ({
+              value: t.id,
+              label:
+                (t.appearance === 'dark' ? '🌙 ' : '☀ ') + t.labelKey,
+              description: `Yours · ${t.appearance} · code: ${t.codeMirrorThemeKey}`,
             })),
           ]}
           // 'current' resolves: auto-pair set -> sentinel, else themeId.

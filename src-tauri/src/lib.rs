@@ -1811,6 +1811,193 @@ async fn glyph_reset_settings_now(
     Ok(backup.display().to_string())
 }
 
+// ───────────────────────────────────────────────────────────────────────
+// User themes (PR2 of _plans/2026-05-19-custom-themes.md).
+//
+// Theme files live in <app_local_data_dir>/themes/<slug>.json. The TS
+// side owns the slot allowlist + per-value CSS.supports gate; this Rust
+// side enforces the perimeter checks that prevent the basic attacks:
+//
+//   - Slug pattern: ^[a-z][a-z0-9-]{1,59}$ blocks path traversal,
+//     hidden files, weird characters, and absurd lengths. This is the
+//     load-bearing safety check - reject before we ever PathBuf::push.
+//   - File size cap: 16 KiB. Theme JSON is ~3 KB at the upper bound
+//     (44 slots * ~25 bytes + metadata + JSON overhead); the cap leaves
+//     plenty of headroom for description text but blocks pathological
+//     inputs that would slow down parse / send time.
+//   - JSON parse: we parse to serde_json::Value to validate it's
+//     well-formed JSON before persisting. Schema-level validation
+//     (required slots, value patterns) happens in TS so the failure
+//     point is closest to the editor UI.
+//
+// We deliberately do NOT validate the slot set or value patterns in Rust.
+// Reasons: (1) the slot list is owned by TS and changes when SLOT_KEYS
+// grows, and duplicating it here would create drift; (2) malformed
+// content still produces a renderable error in the TS load path; (3)
+// keeping Rust's surface narrow makes future audits easier.
+// ───────────────────────────────────────────────────────────────────────
+
+// Validate the slug against the strict pattern. Returns true only for
+// safe-to-use filenames. Defense-in-depth: this is checked BEFORE the
+// PathBuf::push, so a malicious slug can never produce a path outside
+// <themes_dir>/<slug>.json.
+fn is_valid_user_theme_slug(slug: &str) -> bool {
+    let len = slug.len();
+    if !(2..=60).contains(&len) {
+        return false;
+    }
+    let bytes = slug.as_bytes();
+    // First char must be ASCII lowercase letter.
+    if !(b'a'..=b'z').contains(&bytes[0]) {
+        return false;
+    }
+    // Remaining chars: ASCII lowercase letter, digit, or hyphen.
+    for &b in &bytes[1..] {
+        let ok = matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-');
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+// Per-theme file size cap. Theme JSON is ~3KB in practice; 16KB leaves
+// headroom for descriptions + future slot growth without enabling DoS.
+const USER_THEME_MAX_BYTES: usize = 16 * 1024;
+
+fn glyph_user_themes_dir(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let mut dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("no app local data dir: {}", e))?;
+    dir.push("themes");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("could not create themes dir: {}", e))?;
+    Ok(dir)
+}
+
+fn glyph_user_theme_path(
+    app: &tauri::AppHandle,
+    slug: &str,
+) -> Result<std::path::PathBuf, String> {
+    if !is_valid_user_theme_slug(slug) {
+        return Err(format!("invalid theme slug: {:?}", slug));
+    }
+    let mut path = glyph_user_themes_dir(app)?;
+    path.push(format!("{}.json", slug));
+    Ok(path)
+}
+
+// List the slugs of every user theme on disk. Slug = filename without
+// the .json suffix. Slugs that fail the pattern check are skipped (and
+// logged) - they can't have been written by us, so they're orphans from
+// manual edits or an old version.
+#[tauri::command]
+async fn glyph_list_user_themes(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    let dir = glyph_user_themes_dir(&app)?;
+    let mut entries = tokio::fs::read_dir(&dir)
+        .await
+        .map_err(|e| format!("could not read themes dir: {}", e))?;
+    let mut slugs: Vec<String> = Vec::new();
+    while let Some(entry) = entries
+        .next_entry()
+        .await
+        .map_err(|e| format!("themes dir iteration failed: {}", e))?
+    {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.ends_with(".json") {
+            continue;
+        }
+        let slug = &name[..name.len() - 5];
+        if !is_valid_user_theme_slug(slug) {
+            eprintln!(
+                "[glyph themes] skipping orphan file {:?} (invalid slug)",
+                name
+            );
+            continue;
+        }
+        slugs.push(slug.to_string());
+    }
+    slugs.sort();
+    Ok(slugs)
+}
+
+// Load a single user theme as raw JSON. Returns the file content
+// verbatim so the TS side parses and applies its own schema validation.
+// Enforces the size cap and slug pattern.
+#[tauri::command]
+async fn glyph_load_user_theme(
+    app: tauri::AppHandle,
+    slug: String,
+) -> Result<String, String> {
+    let path = glyph_user_theme_path(&app, &slug)?;
+    let metadata = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("could not stat {}: {}", path.display(), e))?;
+    if metadata.len() as usize > USER_THEME_MAX_BYTES {
+        return Err(format!(
+            "theme file exceeds {} byte cap: {} bytes",
+            USER_THEME_MAX_BYTES,
+            metadata.len()
+        ));
+    }
+    let content = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| format!("could not read {}: {}", path.display(), e))?;
+    Ok(content)
+}
+
+// Save a user theme. Parses the JSON to validate well-formedness before
+// writing - a parse failure aborts the save and leaves any existing
+// file untouched. Size cap enforced on the INCOMING json, not the path
+// (the file might not exist yet on first save).
+#[tauri::command]
+async fn glyph_save_user_theme(
+    app: tauri::AppHandle,
+    slug: String,
+    json: String,
+) -> Result<(), String> {
+    if json.len() > USER_THEME_MAX_BYTES {
+        return Err(format!(
+            "theme JSON exceeds {} byte cap: {} bytes",
+            USER_THEME_MAX_BYTES,
+            json.len()
+        ));
+    }
+    // Well-formedness check. Schema validation happens in TS; here we
+    // only care that it parses as JSON so the file is readable later.
+    let _parsed: Value = serde_json::from_str(&json)
+        .map_err(|e| format!("theme JSON failed to parse: {}", e))?;
+    let path = glyph_user_theme_path(&app, &slug)?;
+    tokio::fs::write(&path, json.as_bytes())
+        .await
+        .map_err(|e| format!("could not write {}: {}", path.display(), e))?;
+    eprintln!("[glyph themes] saved user theme {:?}", slug);
+    Ok(())
+}
+
+// Delete a user theme. No backup is taken (theme files are small, easy
+// to recreate). Returns Ok with `false` if the file didn't exist
+// (idempotent delete), `true` if it was removed.
+#[tauri::command]
+async fn glyph_delete_user_theme(
+    app: tauri::AppHandle,
+    slug: String,
+) -> Result<bool, String> {
+    let path = glyph_user_theme_path(&app, &slug)?;
+    if !path.exists() {
+        return Ok(false);
+    }
+    tokio::fs::remove_file(&path)
+        .await
+        .map_err(|e| format!("could not delete {}: {}", path.display(), e))?;
+    eprintln!("[glyph themes] deleted user theme {:?}", slug);
+    Ok(true)
+}
+
 // Phase 2.5 "chat-prompt" backend: spawns claude in --print text mode with a
 // single prompt, captures stdout, returns it. Used by Glyph-native command
 // modals (e.g. /init) that need claude to do an intelligent task in the
@@ -5859,6 +6046,10 @@ pub fn run() {
             glyph_backup_corrupt_settings,
             glyph_backup_settings_for_migration,
             glyph_reset_settings_now,
+            glyph_list_user_themes,
+            glyph_load_user_theme,
+            glyph_save_user_theme,
+            glyph_delete_user_theme,
             glyph_git_diff,
             glyph_run_shell,
             glyph_git_branches,

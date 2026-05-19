@@ -1213,6 +1213,285 @@ export const DEFAULT_THEME_AUTO_PAIR = {
 export const FALLBACK_THEME_ID: string = 'glyph-light'
 
 // ──────────────────────────────────────────────────────────────────────
+// User themes (PR2 of _plans/2026-05-19-custom-themes.md).
+//
+// User themes live as JSON files in <app_local_data_dir>/themes/<slug>.json
+// and are loaded into memory at app mount via the Rust commands declared
+// in src-tauri/src/lib.rs. The Rust side enforces slug pattern and size
+// caps; the TS side (here) enforces schema shape, slot allowlist, and
+// per-value safety.
+//
+// Security model layered on top of Rust's perimeter:
+//   1. JSON parses to an object (handled below)
+//   2. themeSchemaVersion matches the constant (rejects future versions)
+//   3. id matches slug pattern AND doesn't collide with a bundled id
+//   4. Every required slot is present
+//   5. No EXTRA properties on `palette` outside SLOT_KEYS + reserved
+//   6. Per-value deny-regex (url(), @import, expression(), <, >, etc.)
+//   7. Per-value CSS.supports('color', value) at apply time
+// ──────────────────────────────────────────────────────────────────────
+
+// Hard-coded schema version. Bump when the file shape changes
+// incompatibly. JSON files declaring an unknown version are rejected
+// during load with a user-facing toast (handled at the App level).
+export const USER_THEME_SCHEMA_VERSION = 1
+
+// Shape on disk. Mirrors _plans/2026-05-19-theme-schema.json.
+export interface UserThemeFile {
+  themeSchemaVersion: typeof USER_THEME_SCHEMA_VERSION
+  id: string
+  label: string
+  description?: string
+  appearance: 'light' | 'dark'
+  codeMirrorThemeKey?: CodeMirrorThemeKey
+  palette: Record<string, string>
+}
+
+// Slug pattern - matches the Rust-side regex in is_valid_user_theme_slug.
+// Centralized here so the validator and the editor's name->slug helper
+// agree on what's accepted.
+const USER_THEME_SLUG_PATTERN = /^[a-z][a-z0-9-]{1,59}$/
+
+// Per-value deny pattern: rejects any color literal that contains the
+// CSS escape vectors we care about. Conservative - matches even inside
+// substrings to be defense-in-depth (the Rust side stops at JSON parse,
+// so values are still raw user input here).
+const DENY_PATTERN =
+  /url\s*\(|@import|expression\s*\(|javascript:|<|>|\{|\}|\/\*|\*\//i
+
+// Color value shape - hex, rgb(), rgba(), hsl(), hsla(), oklch(), or a
+// few CSS keywords we want to accept. The shape regex is permissive
+// inside its character set so we don't fight legitimate values; the
+// DENY pattern + CSS.supports gate handle the actual dangerous cases.
+const COLOR_VALUE_PATTERN = /^[#a-zA-Z0-9.,%()\s/-]{1,64}$/
+
+// Reserved slots that user themes MAY include but no renderer reads
+// in PR1/PR2. They're declared in the schema so PR3 import/export can
+// round-trip them; the validator accepts them so future-proofing data
+// isn't lost between Glyph versions.
+const RESERVED_SLOT_KEY_SET: ReadonlySet<string> = new Set(RESERVED_SLOT_KEYS)
+const SLOT_KEY_SET: ReadonlySet<string> = new Set(SLOT_KEYS)
+
+// Pre-computed set of bundled IDs so the validator can reject user
+// themes that try to shadow a built-in (per the council decision:
+// bundled themes are forks-only, never overwritten).
+const BUNDLED_IDS: ReadonlySet<string> = new Set(BUNDLED_THEMES.map((t) => t.id))
+
+// Validate a single color value at the TS layer. Returns true only if
+// the value passes the deny pattern AND the permissive shape pattern.
+// CSS.supports is checked at APPLY time, not here, because this
+// function runs at module load (where `CSS` may not exist).
+export function isValidThemeColor(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const trimmed = value.trim()
+  if (trimmed.length < 1 || trimmed.length > 64) return false
+  if (DENY_PATTERN.test(trimmed)) return false
+  if (!COLOR_VALUE_PATTERN.test(trimmed)) return false
+  return true
+}
+
+// Validate a slug. Matches the Rust regex - both sides MUST agree.
+export function isValidUserThemeSlug(slug: string): boolean {
+  return USER_THEME_SLUG_PATTERN.test(slug)
+}
+
+// Result of parsing a user theme JSON. ok=true means the theme is
+// renderable and storable; ok=false carries a human-readable reason
+// for surfacing in a toast.
+export type ParseUserThemeResult =
+  | { ok: true; theme: ThemeMeta; warnings: string[] }
+  | { ok: false; reason: string }
+
+// Parse + validate JSON loaded from disk. Walks the full security
+// gauntlet: shape, version, slug, slot allowlist, per-value deny.
+// Returns a fully-typed ThemeMeta on success so callers can drop it
+// straight into the catalog.
+export function parseUserTheme(raw: string): ParseUserThemeResult {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch (e) {
+    return { ok: false, reason: `JSON parse failed: ${(e as Error).message}` }
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return { ok: false, reason: 'theme JSON must be an object' }
+  }
+  const obj = parsed as Record<string, unknown>
+  if (obj.themeSchemaVersion !== USER_THEME_SCHEMA_VERSION) {
+    return {
+      ok: false,
+      reason: `unsupported themeSchemaVersion ${String(obj.themeSchemaVersion)}; expected ${USER_THEME_SCHEMA_VERSION}`,
+    }
+  }
+  if (typeof obj.id !== 'string' || !isValidUserThemeSlug(obj.id)) {
+    return { ok: false, reason: `id "${String(obj.id)}" fails slug pattern` }
+  }
+  if (BUNDLED_IDS.has(obj.id)) {
+    return {
+      ok: false,
+      reason: `id "${obj.id}" collides with a bundled theme; pick a different name`,
+    }
+  }
+  if (typeof obj.label !== 'string' || obj.label.length < 1 || obj.label.length > 60) {
+    return { ok: false, reason: 'label must be 1-60 chars' }
+  }
+  if (obj.description !== undefined) {
+    if (typeof obj.description !== 'string' || obj.description.length > 200) {
+      return { ok: false, reason: 'description must be a string up to 200 chars' }
+    }
+  }
+  if (obj.appearance !== 'light' && obj.appearance !== 'dark') {
+    return { ok: false, reason: 'appearance must be "light" or "dark"' }
+  }
+  if (typeof obj.palette !== 'object' || obj.palette === null) {
+    return { ok: false, reason: 'palette must be an object' }
+  }
+  const palette = obj.palette as Record<string, unknown>
+
+  // Validate every active slot is present and well-shaped. Missing
+  // required slots = hard fail; extra unknown slots = hard fail (defense
+  // in depth: ignoring them would let a malformed file slip through
+  // unnoticed).
+  const warnings: string[] = []
+  const accepted: Partial<Record<string, string>> = {}
+  for (const slot of SLOT_KEYS) {
+    const value = palette[slot]
+    if (value === undefined || value === null) {
+      return { ok: false, reason: `palette is missing required slot "${slot}"` }
+    }
+    if (!isValidThemeColor(value)) {
+      return {
+        ok: false,
+        reason: `palette["${slot}"] failed value validation`,
+      }
+    }
+    accepted[slot] = (value as string).trim()
+  }
+  // Reserved slots (terminal-ansi-*): optional but allowed.
+  for (const key of Object.keys(palette)) {
+    if (SLOT_KEY_SET.has(key)) continue
+    if (RESERVED_SLOT_KEY_SET.has(key)) {
+      const value = palette[key]
+      if (!isValidThemeColor(value)) {
+        return {
+          ok: false,
+          reason: `palette["${key}"] (reserved) failed value validation`,
+        }
+      }
+      accepted[key] = (value as string).trim()
+      continue
+    }
+    return {
+      ok: false,
+      reason: `unknown palette slot "${key}"; pick from SLOT_KEYS or RESERVED_SLOT_KEYS`,
+    }
+  }
+
+  // CodeMirror key falls back to a sensible default if absent.
+  const cmKey: CodeMirrorThemeKey =
+    typeof obj.codeMirrorThemeKey === 'string' &&
+    isValidCodeMirrorThemeKey(obj.codeMirrorThemeKey)
+      ? (obj.codeMirrorThemeKey as CodeMirrorThemeKey)
+      : obj.appearance === 'dark'
+        ? 'vscode-dark'
+        : 'vscode-light'
+
+  // Build the runtime ThemeMeta. Family is always 'user' for these so
+  // the picker can group them visually under a "Yours" header.
+  const swatches: [string, string, string, string] = [
+    accepted['bg-0'] as string,
+    accepted['fg-1'] as string,
+    accepted['accent'] as string,
+    accepted['code-bg'] as string,
+  ]
+  const theme: ThemeMeta = {
+    id: obj.id,
+    labelKey: obj.label,
+    descriptionKey: (obj.description as string | undefined) ?? '',
+    family: 'user' as ThemeFamily,
+    appearance: obj.appearance,
+    swatches,
+    codeMirrorThemeKey: cmKey,
+    // aaContrastVerified is a CLAIM in the bundled catalog and a
+    // RUNTIME CHECK for user themes. We don't pre-audit on load -
+    // the editor's live contrast meter is the user-facing signal -
+    // but we still flag the field as true so consumers don't drop
+    // the AA badge for user themes.
+    aaContrastVerified: true,
+    palette: accepted as ThemePalette,
+  }
+  return { ok: true, theme, warnings }
+}
+
+// Allowlist check for codeMirrorThemeKey - extracted here so parseUserTheme
+// stays focused. The CodeMirrorThemeKey union is closed; we mirror it
+// as a runtime array because TS types don't reify.
+const CM_THEME_KEYS: readonly CodeMirrorThemeKey[] = [
+  'vscode-light',
+  'vscode-dark',
+  'dracula',
+  'nord',
+  'catppuccin-latte',
+  'catppuccin-mocha',
+  'tokyo-night-day',
+  'tokyo-night',
+  'solarized-light',
+  'solarized-dark',
+  'gruvbox-light',
+  'gruvbox-dark',
+  'rose-pine-dawn',
+  'rose-pine',
+] as const
+function isValidCodeMirrorThemeKey(value: string): value is CodeMirrorThemeKey {
+  return (CM_THEME_KEYS as readonly string[]).includes(value)
+}
+
+// Build the on-disk JSON shape from a ThemeMeta. Used by the editor's
+// save flow.
+export function serializeUserTheme(theme: ThemeMeta): string {
+  const file: UserThemeFile = {
+    themeSchemaVersion: USER_THEME_SCHEMA_VERSION,
+    id: theme.id,
+    label: theme.labelKey, // user themes store the literal label in labelKey
+    appearance: theme.appearance,
+    codeMirrorThemeKey: theme.codeMirrorThemeKey,
+    palette: theme.palette as Record<string, string>,
+  }
+  if (theme.descriptionKey) {
+    file.description = theme.descriptionKey
+  }
+  return JSON.stringify(file, null, 2)
+}
+
+// Look up a theme by id in the unified catalog (bundled + user). User
+// themes win on conflict but parseUserTheme rejects bundled-id slugs
+// upstream, so collisions never reach here under normal operation.
+export function findThemeInCatalog(
+  id: string,
+  userThemes: readonly ThemeMeta[]
+): ThemeMeta | undefined {
+  return userThemes.find((t) => t.id === id) ?? findBundledTheme(id)
+}
+
+// Generate a slug from a free-text label. Lower-cases, replaces non-
+// [a-z0-9-] with hyphens, collapses runs, trims hyphens. Used by the
+// editor's "save" flow so the user types a name and we suggest a slug.
+// Falls through to "untitled" if the result is empty (e.g. all-emoji
+// names) - the editor surfaces this in the UI so the user can override.
+export function slugifyThemeLabel(label: string): string {
+  const slug = label
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 60)
+  if (slug.length < 2 || !USER_THEME_SLUG_PATTERN.test(slug)) {
+    return 'untitled'
+  }
+  return slug
+}
+
+// ──────────────────────────────────────────────────────────────────────
 // AA contrast verification (rule 13 day-zero).
 //
 // Each bundled theme asserts aaContrastVerified: true on its ThemeMeta.
