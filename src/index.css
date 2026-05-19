@@ -61,6 +61,19 @@
   --color-error-fg: var(--glyph-error-fg);
   --color-info: var(--glyph-info);
   --color-info-fg: var(--glyph-info-fg);
+
+  /* PR2: interaction tokens exposed as Tailwind utilities so the
+   *  ThemeEditor's modal backdrop (bg-scrim), focus-ring outline
+   *  (ring-focus-ring), selection chrome and hover wash render
+   *  through the same per-theme runtime layer as everything else.
+   *  Previously these existed only as --glyph-* runtime vars but no
+   *  Tailwind utility - bg-scrim resolved to nothing and the modal
+   *  shipped with a transparent backdrop. */
+  --color-scrim: var(--glyph-scrim);
+  --color-focus-ring: var(--glyph-focus-ring);
+  --color-selection-bg: var(--glyph-selection-bg);
+  --color-selection-fg: var(--glyph-selection-fg);
+  --color-hover-overlay: var(--glyph-hover-overlay);
 }
 
 /* ──────────────────────────────────────────────────────────────────

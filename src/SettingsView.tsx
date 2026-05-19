@@ -1105,8 +1105,12 @@ function AppearanceSection({
 
         {/* PR2: Customize button. Always renders below the grid (not
          *  per-card) so the affordance for "make a new theme" is
-         *  predictable - users don't have to hunt across cards. The
-         *  editor opens with the active theme forked as the baseline. */}
+         *  predictable - users don't have to hunt across cards.
+         *  Always enabled - the editor forks from whichever theme is
+         *  resolved at click time (auto-pair-following users get the
+         *  current OS-pref sibling). Saving the result clears the
+         *  auto-pair via App-side updateGlyphSettings so the click
+         *  doesn't fight the toggle. */}
         <div className="px-4 py-3 border-t border-default flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1 text-xs text-fg-2">
             {t('appearanceSection.customizeHint', {
@@ -1116,17 +1120,14 @@ function AppearanceSection({
           </div>
           <button
             type="button"
-            disabled={isFollowingSystem}
             onClick={() => {
-              console.info('[glyph settings] customize clicked')
+              console.info('[glyph settings] customize clicked', {
+                followSystem: isFollowingSystem,
+                themeId: currentThemeId,
+              })
               onOpenThemeEditor(undefined)
             }}
-            className={
-              'shrink-0 px-3 py-1.5 text-sm rounded border border-default font-medium ' +
-              (isFollowingSystem
-                ? 'opacity-50 cursor-not-allowed text-fg-3'
-                : 'text-fg-1 hover:bg-surface-2')
-            }
+            className="shrink-0 px-3 py-1.5 text-sm rounded border border-default font-medium text-fg-1 hover:bg-surface-2"
           >
             {t('appearanceSection.customize', { defaultValue: 'Customize…' })}
           </button>
