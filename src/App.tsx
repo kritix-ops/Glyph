@@ -23,6 +23,21 @@ import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import CodeMirror from '@uiw/react-codemirror'
 import { vscodeLight, vscodeDark } from '@uiw/codemirror-theme-vscode'
+// PR-polish: per-theme CodeMirror packages. Six of the 15 bundled themes
+// have matching @uiw CM exports; the rest fall through to vscode-light
+// or vscode-dark via resolveCodeMirrorTheme below (so the code viewer
+// still flips per theme appearance, just without the per-palette syntax
+// fidelity for Catppuccin / Rose Pine / Glyph / High Contrast).
+import { dracula as cmDracula } from '@uiw/codemirror-theme-dracula'
+import { nord as cmNord } from '@uiw/codemirror-theme-nord'
+import { tokyoNight as cmTokyoNight } from '@uiw/codemirror-theme-tokyo-night'
+import { tokyoNightDay as cmTokyoNightDay } from '@uiw/codemirror-theme-tokyo-night-day'
+import { gruvboxDark as cmGruvboxDark } from '@uiw/codemirror-theme-gruvbox-dark'
+import {
+  solarizedLight as cmSolarizedLight,
+  solarizedDark as cmSolarizedDark,
+} from '@uiw/codemirror-theme-solarized'
+import type { Extension } from '@codemirror/state'
 // PR-3: imported transitively via @uiw/react-codemirror's peer deps -
 // resolvable in node_modules but not pinned in package.json. Used by
 // the code viewer settings to toggle line wrap and set tab size.
@@ -2073,6 +2088,60 @@ function isTextSlot(slot: SlotKey): boolean {
   return (
     slot === 'fg-1' || slot === 'fg-2' || slot === 'fg-3' || slot === 'code-fg'
   )
+}
+
+// PR-polish: resolve a CodeMirror Extension from a theme's
+// codeMirrorThemeKey. Six bundled keys map 1:1 to installed @uiw
+// packages (dracula, nord, tokyo-night, tokyo-night-day, gruvbox-dark,
+// solarized-light/dark). The rest fall back to vscode-light /
+// vscode-dark via the `appearance` argument so the code viewer still
+// flips correctly per theme.
+//
+// Catppuccin and Rose Pine don't ship as @uiw packages (different
+// upstream maintainers); for now those themes use tokyo-night /
+// vscode-light as visual approximations. A community PR could swap
+// in @catppuccin/codemirror or rose-pine/codemirror later - the
+// fallback table is the only thing to touch.
+function resolveCodeMirrorTheme(
+  cmKey: ThemeMeta['codeMirrorThemeKey'],
+  appearance: 'light' | 'dark'
+): Extension {
+  switch (cmKey) {
+    case 'vscode-light':
+      return vscodeLight
+    case 'vscode-dark':
+      return vscodeDark
+    case 'dracula':
+      return cmDracula
+    case 'nord':
+      return cmNord
+    case 'tokyo-night':
+      return cmTokyoNight
+    case 'tokyo-night-day':
+      return cmTokyoNightDay
+    case 'gruvbox-dark':
+      return cmGruvboxDark
+    case 'gruvbox-light':
+      // No light variant in @uiw - fall through to vscode-light so
+      // the editor doesn't render dark-on-dark.
+      return vscodeLight
+    case 'solarized-light':
+      return cmSolarizedLight
+    case 'solarized-dark':
+      return cmSolarizedDark
+    case 'catppuccin-latte':
+    case 'rose-pine-dawn':
+      return vscodeLight
+    case 'catppuccin-mocha':
+      // Visually closest installed dark theme (purple-mauve accent
+      // family). Tokyo Night > vscode-dark for Catppuccin Mocha
+      // because the keyword/string hues are nearer.
+      return cmTokyoNight
+    case 'rose-pine':
+      return cmTokyoNight
+    default:
+      return appearance === 'dark' ? vscodeDark : vscodeLight
+  }
 }
 
 // Apply a resolved theme to the document. Replaces the legacy applyTheme
@@ -9256,6 +9325,7 @@ function FileViewerModal({
   onClose,
   codeViewer,
   resolvedTheme,
+  activeCodeMirrorThemeKey,
 }: {
   path: string
   initialEdit?: boolean
@@ -9267,6 +9337,13 @@ function FileViewerModal({
   // light/dark resolution. Passed through rather than read via context
   // so the modal stays prop-driven.
   resolvedTheme?: 'light' | 'dark'
+  // PR-polish: the active theme's codeMirrorThemeKey. When 'auto' is
+  // selected AND this is set, the editor uses resolveCodeMirrorTheme
+  // so the syntax colors match the active theme (Dracula's pink
+  // keywords, Nord's frost-blue, etc.) instead of falling through to
+  // vscode-light/dark. Optional - the modal stays self-sufficient if
+  // no key is provided.
+  activeCodeMirrorThemeKey?: ThemeMeta['codeMirrorThemeKey']
 }) {
   const [content, setContent] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
@@ -9435,14 +9512,26 @@ function FileViewerModal({
               // line-numbers, soft-wrap, tab-size, font-size are all
               // independently customizable in Settings > Code viewer.
               const cv = codeViewer ?? DEFAULT_CODE_VIEWER
+              // PR-polish: 'auto' resolves to the active theme's CM key
+              // when provided (so Dracula gets Dracula syntax, Nord gets
+              // Nord, etc.); falls through to vscode-light/dark for
+              // themes without a matching @uiw CM package (Catppuccin,
+              // Rose Pine, Glyph defaults, High Contrast). The legacy
+              // 'vscode-light' / 'vscode-dark' explicit overrides still
+              // win when the user picks them in Settings.
               const themeResolved =
                 cv.theme === 'auto'
-                  ? resolvedTheme === 'dark'
+                  ? activeCodeMirrorThemeKey
+                    ? resolveCodeMirrorTheme(
+                        activeCodeMirrorThemeKey,
+                        resolvedTheme ?? 'light'
+                      )
+                    : resolvedTheme === 'dark'
+                      ? vscodeDark
+                      : vscodeLight
+                  : cv.theme === 'vscode-dark'
                     ? vscodeDark
                     : vscodeLight
-                  : cv.theme === 'vscode-dark'
-                  ? vscodeDark
-                  : vscodeLight
               const exts = [
                 ...(lang ? [lang] : []),
                 // EditorView.lineWrapping is the canonical "soft wrap"
@@ -20716,6 +20805,12 @@ function App() {
           onClose={() => setViewerState(null)}
           codeViewer={glyphSettings.codeViewer ?? DEFAULT_CODE_VIEWER}
           resolvedTheme={resolvedTheme}
+          activeCodeMirrorThemeKey={
+            findThemeInCatalog(
+              resolveThemeId(glyphSettings.themeId, glyphSettings.themeAutoPair),
+              userThemes
+            )?.codeMirrorThemeKey
+          }
         />
       )}
       {/* File-tree context menu is now NATIVE - built and popped
