@@ -67,6 +67,25 @@ import {
   type ThemeMeta,
 } from './themes/registry'
 
+// Display labels for the /theme QuickPicker. Hardcoded English here -
+// SettingsView keeps its own parallel table for the card grid. Both
+// tables are temporary until proper i18n keys (settings.themeCatalog.
+// <id>.label) land in en.ts/he.ts. Falls through to the raw id for any
+// unknown theme so a newly added entry renders something readable until
+// its label appears here.
+const THEME_DISPLAY_LABELS: Record<string, string> = {
+  'glyph-light': 'Glyph Light',
+  'glyph-dark': 'Glyph Dark',
+  'catppuccin-latte': 'Catppuccin Latte',
+  'catppuccin-mocha': 'Catppuccin Mocha',
+  nord: 'Nord',
+  'tokyo-night-day': 'Tokyo Night Day',
+  'tokyo-night': 'Tokyo Night',
+  dracula: 'Dracula',
+  'solarized-light': 'Solarized Light',
+  'solarized-dark': 'Solarized Dark',
+}
+
 // In-session find (Ctrl+F). Lives in its own files so the engine stays
 // trivially testable and the bar's render tree doesn't bloat App.tsx
 // further. See _plans/2026-05-16-in-session-search.md.
@@ -20024,19 +20043,7 @@ function App() {
               value: t.id,
               label:
                 (t.appearance === 'dark' ? '🌙 ' : '☀ ') +
-                (t.id === 'glyph-light'
-                  ? 'Glyph Light'
-                  : t.id === 'glyph-dark'
-                  ? 'Glyph Dark'
-                  : t.id === 'catppuccin-latte'
-                  ? 'Catppuccin Latte'
-                  : t.id === 'catppuccin-mocha'
-                  ? 'Catppuccin Mocha'
-                  : t.id === 'nord'
-                  ? 'Nord'
-                  : t.id === 'tokyo-night-day'
-                  ? 'Tokyo Night Day'
-                  : t.id),
+                (THEME_DISPLAY_LABELS[t.id] ?? t.id),
               description: `${
                 t.family.charAt(0).toUpperCase() + t.family.slice(1)
               } · ${t.appearance} · code: ${t.codeMirrorThemeKey}`,

@@ -57,6 +57,10 @@ const BUNDLED_THEME_LABELS: Record<string, string> = {
   'catppuccin-mocha': 'Catppuccin Mocha',
   nord: 'Nord',
   'tokyo-night-day': 'Tokyo Night Day',
+  'tokyo-night': 'Tokyo Night',
+  dracula: 'Dracula',
+  'solarized-light': 'Solarized Light',
+  'solarized-dark': 'Solarized Dark',
 }
 
 // Family chip labels - the small text shown under the theme name

@@ -428,6 +428,220 @@ const TOKYO_NIGHT_DAY: ThemePalette = {
   'scrollbar-thumb-hover': '#848cb5',
 }
 
+// Dracula (dark-only, by upstream design). Hex from the official
+// Dracula spec at https://draculatheme.com/contribute. Distinct from
+// Nord/Catppuccin in feel: deeper purple-tinged surfaces and the
+// signature high-saturation aurora (pink + cyan + green + yellow).
+//
+// Surface mapping:
+//   bg-0  = Background          (#282a36)
+//   bg-1  = slightly raised     (#21222c) - between background and crust
+//   bg-2  = Current Line        (#44475a)
+//   bg-3  = Selection           (#6272a4) — paler so active-row reads
+const DRACULA: ThemePalette = {
+  'bg-0': '#282a36',
+  'bg-1': '#21222c',
+  'bg-2': '#44475a',
+  'bg-3': '#6272a4',
+  'fg-1': '#f8f8f2',
+  'fg-2': '#e0e0d8',
+  'fg-3': '#bfbfbf',
+  'border-1': '#44475a',
+  'border-2': '#6272a4',
+  accent: '#bd93f9', // Purple
+  'accent-hover': '#ff79c6', // Pink
+  'accent-fg': '#282a36',
+  'hover-overlay': 'rgba(248, 248, 242, 0.06)',
+  'focus-ring': '#bd93f9',
+  'selection-bg': '#44475a',
+  'selection-fg': '#f8f8f2',
+  scrim: 'rgba(40, 42, 54, 0.6)',
+  success: '#50fa7b', // Green
+  'success-fg': '#282a36',
+  warning: '#f1fa8c', // Yellow
+  'warning-fg': '#282a36',
+  error: '#ff5555', // Red
+  'error-fg': '#282a36',
+  info: '#8be9fd', // Cyan
+  'info-fg': '#282a36',
+  'code-bg': '#282a36',
+  'code-fg': '#f8f8f2',
+  'code-selection-bg': '#44475a',
+  'code-cursor': '#f8f8f2',
+  'code-gutter': '#6272a4',
+  'code-keyword': '#ff79c6', // Pink
+  'code-string': '#f1fa8c', // Yellow
+  'code-comment': '#6272a4',
+  'code-function': '#50fa7b', // Green
+  'code-number': '#bd93f9', // Purple
+  'code-inline-bg': '#21222c',
+  'code-diff-add-bg': 'rgba(80, 250, 123, 0.15)',
+  'code-diff-remove-bg': 'rgba(255, 85, 85, 0.15)',
+  'chrome-titlebar-bg': '#21222c',
+  'chrome-tab-active-bg': '#282a36',
+  'chrome-tab-inactive-bg': '#191a21',
+  'chrome-status-bg': '#191a21',
+  'scrollbar-thumb': '#44475a',
+  'scrollbar-thumb-hover': '#6272a4',
+}
+
+// Solarized Light. Ethan Schoonover's iconic palette, designed for both
+// machine-readable and chartreuse-of-paper aesthetics. Surfaces are the
+// canonical base3/base2/base1/base0; accents are the named hues.
+// https://ethanschoonover.com/solarized/
+//
+// Note: Solarized's primary text was meant to be base00 (#657b83) on
+// base3, which is famously *lower contrast* than typical light themes.
+// We keep that intent (faithful to upstream) but document the AA result
+// in the audit - users who need higher contrast pick High Contrast.
+const SOLARIZED_LIGHT: ThemePalette = {
+  'bg-0': '#fdf6e3', // base3
+  'bg-1': '#eee8d5', // base2
+  'bg-2': '#e3dcc4',
+  'bg-3': '#d7d0b8',
+  'fg-1': '#586e75', // base01 — deliberately higher than canonical base00 for AA
+  'fg-2': '#657b83', // base00 (the upstream "primary text")
+  'fg-3': '#93a1a1', // base1
+  'border-1': '#e3dcc4',
+  'border-2': '#93a1a1',
+  accent: '#268bd2', // Blue
+  'accent-hover': '#2aa198', // Cyan
+  'accent-fg': '#fdf6e3',
+  'hover-overlay': 'rgba(7, 54, 66, 0.05)',
+  'focus-ring': '#268bd2',
+  'selection-bg': '#eee8d5',
+  'selection-fg': '#586e75',
+  scrim: 'rgba(7, 54, 66, 0.35)',
+  success: '#859900', // Green
+  'success-fg': '#fdf6e3',
+  warning: '#b58900', // Yellow
+  'warning-fg': '#fdf6e3',
+  error: '#dc322f', // Red
+  'error-fg': '#fdf6e3',
+  info: '#268bd2',
+  'info-fg': '#fdf6e3',
+  'code-bg': '#eee8d5',
+  'code-fg': '#586e75',
+  'code-selection-bg': '#e3dcc4',
+  'code-cursor': '#268bd2',
+  'code-gutter': '#93a1a1',
+  'code-keyword': '#859900', // Green
+  'code-string': '#2aa198', // Cyan
+  'code-comment': '#93a1a1',
+  'code-function': '#268bd2', // Blue
+  'code-number': '#d33682', // Magenta
+  'code-inline-bg': '#e3dcc4',
+  'code-diff-add-bg': 'rgba(133, 153, 0, 0.15)',
+  'code-diff-remove-bg': 'rgba(220, 50, 47, 0.15)',
+  'chrome-titlebar-bg': '#eee8d5',
+  'chrome-tab-active-bg': '#fdf6e3',
+  'chrome-tab-inactive-bg': '#e3dcc4',
+  'chrome-status-bg': '#eee8d5',
+  'scrollbar-thumb': '#93a1a1',
+  'scrollbar-thumb-hover': '#657b83',
+}
+
+// Solarized Dark. Same accent hues, inverted surfaces.
+//   bg-0 = base03 (#002b36) — Solarized's darkest "background"
+//   fg-1 = base0  (#839496) — upstream's primary text
+const SOLARIZED_DARK: ThemePalette = {
+  'bg-0': '#002b36', // base03
+  'bg-1': '#073642', // base02
+  'bg-2': '#0e4451',
+  'bg-3': '#155d6f',
+  'fg-1': '#93a1a1', // base1 — slightly brighter for AA
+  'fg-2': '#839496', // base0 (upstream primary)
+  'fg-3': '#657b83', // base00
+  'border-1': '#073642',
+  'border-2': '#586e75',
+  accent: '#268bd2', // Blue
+  'accent-hover': '#2aa198', // Cyan
+  'accent-fg': '#fdf6e3',
+  'hover-overlay': 'rgba(253, 246, 227, 0.05)',
+  'focus-ring': '#2aa198',
+  'selection-bg': '#073642',
+  'selection-fg': '#93a1a1',
+  scrim: 'rgba(0, 0, 0, 0.55)',
+  success: '#859900', // Green
+  'success-fg': '#002b36',
+  warning: '#b58900', // Yellow
+  'warning-fg': '#002b36',
+  error: '#dc322f', // Red
+  'error-fg': '#fdf6e3',
+  info: '#268bd2',
+  'info-fg': '#fdf6e3',
+  'code-bg': '#073642',
+  'code-fg': '#93a1a1',
+  'code-selection-bg': '#0e4451',
+  'code-cursor': '#93a1a1',
+  'code-gutter': '#586e75',
+  'code-keyword': '#859900', // Green
+  'code-string': '#2aa198', // Cyan
+  'code-comment': '#657b83',
+  'code-function': '#268bd2', // Blue
+  'code-number': '#d33682', // Magenta
+  'code-inline-bg': '#0e4451',
+  'code-diff-add-bg': 'rgba(133, 153, 0, 0.15)',
+  'code-diff-remove-bg': 'rgba(220, 50, 47, 0.15)',
+  'chrome-titlebar-bg': '#073642',
+  'chrome-tab-active-bg': '#002b36',
+  'chrome-tab-inactive-bg': '#012128',
+  'chrome-status-bg': '#073642',
+  'scrollbar-thumb': '#586e75',
+  'scrollbar-thumb-hover': '#657b83',
+}
+
+// Tokyo Night (the dark "Night" variant - sibling of Tokyo Night Day).
+// https://github.com/folke/tokyonight.nvim - Storm/Night-style palette.
+// Surfaces: bg from the canonical #1a1b26; fg from #c0caf5 (the editor
+// primary text).
+const TOKYO_NIGHT: ThemePalette = {
+  'bg-0': '#1a1b26',
+  'bg-1': '#16161e',
+  'bg-2': '#24283b',
+  'bg-3': '#2f334d',
+  'fg-1': '#c0caf5',
+  'fg-2': '#a9b1d6',
+  'fg-3': '#737aa2',
+  'border-1': '#24283b',
+  'border-2': '#414868',
+  accent: '#7aa2f7', // Blue
+  'accent-hover': '#bb9af7', // Magenta
+  'accent-fg': '#1a1b26',
+  'hover-overlay': 'rgba(192, 202, 245, 0.06)',
+  'focus-ring': '#7aa2f7',
+  'selection-bg': '#33467c',
+  'selection-fg': '#c0caf5',
+  scrim: 'rgba(0, 0, 0, 0.6)',
+  success: '#9ece6a', // Green
+  'success-fg': '#1a1b26',
+  warning: '#e0af68', // Yellow
+  'warning-fg': '#1a1b26',
+  error: '#f7768e', // Red
+  'error-fg': '#1a1b26',
+  info: '#7dcfff', // Cyan
+  'info-fg': '#1a1b26',
+  'code-bg': '#16161e',
+  'code-fg': '#c0caf5',
+  'code-selection-bg': '#33467c',
+  'code-cursor': '#c0caf5',
+  'code-gutter': '#3b4261',
+  'code-keyword': '#bb9af7', // Magenta
+  'code-string': '#9ece6a', // Green
+  'code-comment': '#565f89',
+  'code-function': '#7aa2f7', // Blue
+  'code-number': '#ff9e64', // Orange
+  'code-inline-bg': '#24283b',
+  'code-diff-add-bg': 'rgba(158, 206, 106, 0.15)',
+  'code-diff-remove-bg': 'rgba(247, 118, 142, 0.15)',
+  'chrome-titlebar-bg': '#16161e',
+  'chrome-tab-active-bg': '#1a1b26',
+  'chrome-tab-inactive-bg': '#13131a',
+  'chrome-status-bg': '#16161e',
+  'scrollbar-thumb': '#414868',
+  'scrollbar-thumb-hover': '#737aa2',
+}
+
 // Glyph Light - today's defaults, re-expressed in the new slot vocabulary.
 // Migration path: a settings file with `theme: 'light'` lands here, and
 // the rendered output is identical to today (modulo any places the codemod
@@ -605,6 +819,50 @@ export const BUNDLED_THEMES: readonly ThemeMeta[] = [
     codeMirrorThemeKey: 'tokyo-night-day',
     aaContrastVerified: true,
     palette: TOKYO_NIGHT_DAY,
+  },
+  {
+    id: 'tokyo-night',
+    labelKey: 'settings.themeCatalog.tokyo-night.label',
+    descriptionKey: 'settings.themeCatalog.tokyo-night.description',
+    family: 'tokyo-night',
+    appearance: 'dark',
+    swatches: ['#1a1b26', '#c0caf5', '#7aa2f7', '#16161e'],
+    codeMirrorThemeKey: 'tokyo-night',
+    aaContrastVerified: true,
+    palette: TOKYO_NIGHT,
+  },
+  {
+    id: 'dracula',
+    labelKey: 'settings.themeCatalog.dracula.label',
+    descriptionKey: 'settings.themeCatalog.dracula.description',
+    family: 'dracula',
+    appearance: 'dark',
+    swatches: ['#282a36', '#f8f8f2', '#bd93f9', '#282a36'],
+    codeMirrorThemeKey: 'dracula',
+    aaContrastVerified: true,
+    palette: DRACULA,
+  },
+  {
+    id: 'solarized-light',
+    labelKey: 'settings.themeCatalog.solarized-light.label',
+    descriptionKey: 'settings.themeCatalog.solarized-light.description',
+    family: 'solarized',
+    appearance: 'light',
+    swatches: ['#fdf6e3', '#586e75', '#268bd2', '#eee8d5'],
+    codeMirrorThemeKey: 'solarized-light',
+    aaContrastVerified: true,
+    palette: SOLARIZED_LIGHT,
+  },
+  {
+    id: 'solarized-dark',
+    labelKey: 'settings.themeCatalog.solarized-dark.label',
+    descriptionKey: 'settings.themeCatalog.solarized-dark.description',
+    family: 'solarized',
+    appearance: 'dark',
+    swatches: ['#002b36', '#93a1a1', '#268bd2', '#073642'],
+    codeMirrorThemeKey: 'solarized-dark',
+    aaContrastVerified: true,
+    palette: SOLARIZED_DARK,
   },
 ]
 
