@@ -186,41 +186,26 @@ body,
 /* ──────────────────────────────────────────────────────────────────
  * Dark-mode foundation (resolved-mode hook).
  *
- * Two responsibilities, both PR1a-bounded:
+ * One responsibility post-PR1b: FOUC fallback. If applyTheme hasn't
+ * yet written inline-style vars on <html>, .dark provides "Glyph Dark"
+ * defaults so the first paint isn't a white flash on dark-themed users.
  *
- *   1) FOUC fallback: if applyTheme hasn't yet written inline-style
- *      vars on <html>, .dark provides "Glyph Dark" defaults so the
- *      first paint isn't a white flash on dark-themed users.
+ * PR1a's transitional --color-white / --color-gray-* rebinding was
+ * removed in PR1b once the JSX codemod moved every neutral utility
+ * class onto the bg-surface-* / text-fg-* / border-default / border-
+ * strong semantic layer. Tailwind's defaults stay untouched now; bg-white
+ * means literal white again, and "current theme's window" is bg-surface-0.
  *
- *   2) Transitional --color-* rebinding: PR1a's applyTheme writes
- *      --color-white and --color-gray-* to inline style for whichever
- *      theme is active. .dark below sets the same vars to Glyph Dark
- *      values so existing bg-white / bg-gray-* JSX continues to flip
- *      to dark on OS-pref users even before applyTheme runs. PR1b's
- *      codemod removes the need for both layers.
- *
- * Accent palettes (blue/red/green/amber/emerald/purple/rose) are NOT
- * overridden because they read fine on both light and dark surfaces.
- * The few accent-bg + neutral-text collisions are fixed surgically
- * via the `dark:` utility variant.
+ * `.dark` itself stays as the resolved-mode hook because:
+ *   - the `dark:` Tailwind utility variant is still useful at the few
+ *     accent-collision sites that need a hand-tuned dark-mode override
+ *     (e.g. selection rings, focused-row tints) on top of the
+ *     auto-flipping semantic neutrals;
+ *   - applyTheme uses it to communicate the resolved appearance to
+ *     prefers-color-scheme listeners and accessibility consumers.
  * ──────────────────────────────────────────────────────────────────*/
 .dark {
   color-scheme: dark;
-
-  /* Transitional: --color-* overrides so existing bg-white / bg-gray-*
-   * JSX flips to dark. Removed in PR1b after the codemod migrates JSX
-   * to bg-surface-* / text-fg-*. */
-  --color-white: #0e0e12;
-  --color-gray-50: #16161b;
-  --color-gray-100: #1c1c22;
-  --color-gray-200: #27272e;
-  --color-gray-300: #36363f;
-  --color-gray-400: #6b6b78;
-  --color-gray-500: #9090a0;
-  --color-gray-600: #c5c5d2;
-  --color-gray-700: #d9d9e1;
-  --color-gray-800: #ececf1;
-  --color-gray-900: #f5f5f7;
 
   /* --glyph-* tokens flipped to the "Glyph Dark" palette for FOUC. */
   --glyph-bg-0: #0e0e12;

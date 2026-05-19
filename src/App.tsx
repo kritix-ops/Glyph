@@ -1,10 +1,12 @@
 import {
+  Component,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type ErrorInfo,
   type ReactNode,
 } from 'react'
 import { invoke, convertFileSrc } from '@tauri-apps/api/core'
@@ -51,6 +53,20 @@ import { RightSidebar } from './RightSidebar'
 // sections inside this file without touching App.tsx beyond prop wiring.
 import { SettingsView } from './SettingsView'
 
+// Theme catalog (PR1a of _plans/2026-05-19-custom-themes.md). Imports the
+// locked slot set, the bundled palettes, and the default theme pair that
+// settings migration falls back on. Loaders + the applyTheme pipeline
+// below treat this module as the source of truth.
+import {
+  BUNDLED_THEMES,
+  DEFAULT_THEME_AUTO_PAIR,
+  FALLBACK_THEME_ID,
+  SLOT_KEYS,
+  findBundledTheme,
+  type SlotKey,
+  type ThemeMeta,
+} from './themes/registry'
+
 // In-session find (Ctrl+F). Lives in its own files so the engine stays
 // trivially testable and the bar's render tree doesn't bloat App.tsx
 // further. See _plans/2026-05-16-in-session-search.md.
@@ -66,6 +82,14 @@ import {
   type ScanStatus as FindStatus,
   type SearchField as FindField,
 } from './searchEngine'
+// Step 3b: nested resizable panels for the in-tab layout tree. v4 API
+// is Group/Panel/Separator (not the older PanelGroup/PanelResizeHandle).
+// Group orientation is 'horizontal' (= dir 'row') or 'vertical' (= dir 'col').
+import {
+  Group as RrpGroup,
+  Panel as RrpPanel,
+  Separator as RrpSeparator,
+} from 'react-resizable-panels'
 import { rehypeHighlightMatches } from './highlightRehype'
 
 // Cross-window drag-out detection. WebView2 stopped firing document-
@@ -186,7 +210,7 @@ interface TokenUsage {
   cacheCreation: number
 }
 
-interface ChatMessage {
+export interface ChatMessage {
   id: string
   role: Role
   text: string
@@ -236,8 +260,15 @@ interface ChatMessage {
   }
 }
 
-interface Session {
+export interface Session {
   uid: string
+  // Step 3b of _plans/2026-05-18-split-panes-per-tab.md. When set, this
+  // session is a *secondary pane* attached to the tab whose id matches
+  // `parentTabId`; it doesn't appear in the tab strip. Undefined / missing
+  // means the session IS the tab's primary (creates a tab in the strip).
+  // Backwards compatible because every pre-step-3b session lacks the
+  // field — they all become primaries on load.
+  parentTabId?: string
   // Phase 0.5 PR4: which Glyph account "owns" this session. Drives the
   // CLAUDE_CONFIG_DIR the backend uses when spawning `claude`, so all
   // assistant traffic for this tab is billed to the right account.
@@ -353,6 +384,250 @@ interface Session {
   }
 }
 
+// Step 2 of _plans/2026-05-18-split-panes-per-tab.md. Runtime contract for
+// the tab-as-layout-container model. v1 (this commit): single-leaf layouts
+// only, derived from sessions[] — the on-disk shape is unchanged. Step 3
+// introduces actual splits + reads `kind: 'container'`; persistence
+// migration to v2 lands with step 3 when there's pane-tree data worth
+// versioning.
+type PaneId = string
+type TabId = string
+type ContainerId = string
+
+type LayoutNode =
+  | { kind: 'leaf'; paneId: PaneId }
+  | {
+      kind: 'container'
+      id: ContainerId
+      dir: 'row' | 'col'
+      // Invariant: children.length === ratios.length; ratios sum to 1;
+      // every ratio is in (0, 1). N-ary on purpose — three panes in a row
+      // is one Container, not nested same-direction splits.
+      children: LayoutNode[]
+      ratios: number[]
+    }
+
+interface Tab {
+  id: TabId
+  name: string
+  color?: string
+  pinned?: boolean
+  muted?: boolean
+  archivedAt?: number
+  // Always exactly one root node. In step 2 always `{ kind: 'leaf' }`
+  // because no UI can split yet.
+  layout: LayoutNode
+  // The pane inside this tab that owns keyboard focus, voice dispatch,
+  // and stream-event render target. In step 2 == layout.paneId since
+  // there's only one pane per tab.
+  activePaneId: PaneId
+  // When set, the layout tree is hidden and only this pane renders
+  // fullscreen. Step 2 keeps it null; step 4 wires the Alt+Z chord.
+  zoomedPaneId: PaneId | null
+}
+
+// Step 3a: per-tab override that customizes the layout away from the
+// single-leaf default. Empty `tabLayouts` map means every tab inherits
+// the leaf-of-its-session layout the derivation produces. step 3b's
+// splitPane writes an override; step 3c persists this slot.
+interface TabLayoutOverride {
+  layout: LayoutNode
+  activePaneId: PaneId
+  zoomedPaneId: PaneId | null
+}
+
+// Walk a LayoutNode tree and check whether any leaf references the given
+// pane id. Used by the orphan-promote effect to decide if a Session with
+// parentTabId still belongs in its claimed tab's layout.
+function layoutReferencesPane(node: LayoutNode, paneId: PaneId): boolean {
+  if (node.kind === 'leaf') return node.paneId === paneId
+  return node.children.some((c) => layoutReferencesPane(c, paneId))
+}
+
+// Pure layout mutators used by splitActivePane / closeActivePane / drag-
+// resize capture in step 4. All return a new tree (immutable) so React
+// can diff the override map cleanly; original input is never mutated.
+
+// Replace the leaf with `targetPaneId` by a 2-child container of (target,
+// newLeaf) in the given direction. `position` controls where newLeaf
+// goes relative to the target: 'after' (default, Split right/down) puts
+// the new pane to the right or below; 'before' (Split left/up) puts it
+// to the left or above. Returns the unchanged tree if the target
+// wasn't found.
+function splitLeafInLayout(
+  node: LayoutNode,
+  targetPaneId: PaneId,
+  newLeaf: LayoutNode,
+  dir: 'row' | 'col',
+  containerId: ContainerId,
+  position: 'before' | 'after' = 'after',
+): LayoutNode {
+  if (node.kind === 'leaf') {
+    if (node.paneId !== targetPaneId) return node
+    return {
+      kind: 'container',
+      id: containerId,
+      dir,
+      children: position === 'before' ? [newLeaf, node] : [node, newLeaf],
+      ratios: [0.5, 0.5],
+    }
+  }
+  return {
+    ...node,
+    children: node.children.map((c) =>
+      splitLeafInLayout(c, targetPaneId, newLeaf, dir, containerId, position),
+    ),
+  }
+}
+
+// Remove the leaf with `targetPaneId`. Returns the new tree, or null if
+// the tree is now empty (the closed leaf was the only one). Same-id
+// containers with one surviving child collapse to that child, and the
+// remaining sibling ratios are renormalized to sum to 1.
+function removeLeafFromLayout(
+  node: LayoutNode,
+  targetPaneId: PaneId,
+): LayoutNode | null {
+  if (node.kind === 'leaf') {
+    return node.paneId === targetPaneId ? null : node
+  }
+  const newChildren: LayoutNode[] = []
+  const newRatios: number[] = []
+  let touched = false
+  node.children.forEach((c, i) => {
+    const next = removeLeafFromLayout(c, targetPaneId)
+    if (next === null) {
+      touched = true
+    } else {
+      if (next !== c) touched = true
+      newChildren.push(next)
+      newRatios.push(node.ratios[i] ?? 1 / node.children.length)
+    }
+  })
+  if (!touched) return node
+  if (newChildren.length === 0) return null
+  if (newChildren.length === 1) return newChildren[0]
+  const sum = newRatios.reduce((a, b) => a + b, 0)
+  const normalized =
+    sum > 0
+      ? newRatios.map((r) => r / sum)
+      : newRatios.map(() => 1 / newRatios.length)
+  return { ...node, children: newChildren, ratios: normalized }
+}
+
+// First (left/top-most) leaf in the tree. Used to pick a survivor on
+// close: when the closing pane was the tab's primary, the survivor is
+// promoted to primary and the tab is re-keyed under its uid.
+function firstLeafInLayout(node: LayoutNode): PaneId | null {
+  if (node.kind === 'leaf') return node.paneId
+  for (const c of node.children) {
+    const r = firstLeafInLayout(c)
+    if (r) return r
+  }
+  return null
+}
+
+// Tree depth: 0 for a leaf, 1 + max(child depths) for a container. Used
+// to enforce the step-4 cap of 3 (a layout with 3 levels of containers,
+// e.g. container(container(container(leaf, leaf), leaf), leaf)).
+function layoutDepth(node: LayoutNode): number {
+  if (node.kind === 'leaf') return 0
+  return 1 + Math.max(0, ...node.children.map(layoutDepth))
+}
+
+// Set the ratios of the container with `containerId` to the given array.
+// Caller is responsible for ensuring length matches the container's
+// children count and the values sum to 1 (or close — react-resizable-
+// panels normalizes internally for its own use, so we mirror the same).
+function setContainerRatios(
+  node: LayoutNode,
+  containerId: ContainerId,
+  ratios: number[],
+): LayoutNode {
+  if (node.kind === 'leaf') return node
+  if (node.id === containerId && node.children.length === ratios.length) {
+    return { ...node, ratios }
+  }
+  return {
+    ...node,
+    children: node.children.map((c) =>
+      setContainerRatios(c, containerId, ratios),
+    ),
+  }
+}
+
+// Step 4 depth cap (matches the plan). Splitting is allowed when the
+// resulting tree has depth <= MAX_LAYOUT_DEPTH.
+const MAX_LAYOUT_DEPTH = 3
+
+// Symmetric counterpart to firstLeafInLayout — used when navigating
+// leftward/upward so the focused pane lands on the rightmost/bottommost
+// leaf of the destination subtree (mirrors how Warp / iTerm2 do it).
+function lastLeafInLayout(node: LayoutNode): PaneId | null {
+  if (node.kind === 'leaf') return node.paneId
+  for (let i = node.children.length - 1; i >= 0; i--) {
+    const r = lastLeafInLayout(node.children[i])
+    if (r) return r
+  }
+  return null
+}
+
+// Find the path (sequence of child indices) from root to the leaf with
+// `paneId`. Returns null when the leaf isn't in the tree. The path is
+// the address used by findPaneInDirection to walk back up to a
+// directionally-matching ancestor.
+function findPathToLeaf(
+  node: LayoutNode,
+  paneId: PaneId,
+  path: number[] = [],
+): number[] | null {
+  if (node.kind === 'leaf') {
+    return node.paneId === paneId ? path : null
+  }
+  for (let i = 0; i < node.children.length; i++) {
+    const found = findPathToLeaf(node.children[i], paneId, [...path, i])
+    if (found) return found
+  }
+  return null
+}
+
+// Directional pane focus: given the layout tree, the currently-focused
+// pane, and a direction, return the pane id of the "next pane in that
+// direction" or null if there isn't one. Walks up the path from the
+// focused leaf looking for an ancestor whose `dir` matches the requested
+// axis ('row' for left/right, 'col' for up/down) AND has a sibling
+// of the path-child in the requested step direction.
+function findPaneInDirection(
+  layout: LayoutNode,
+  currentPaneId: PaneId,
+  dir: 'left' | 'right' | 'up' | 'down',
+): PaneId | null {
+  const path = findPathToLeaf(layout, currentPaneId)
+  if (!path) return null
+  const wantedAxis: 'row' | 'col' =
+    dir === 'left' || dir === 'right' ? 'row' : 'col'
+  const step = dir === 'right' || dir === 'down' ? +1 : -1
+
+  for (let depth = path.length - 1; depth >= 0; depth--) {
+    let ancestor: LayoutNode = layout
+    for (let i = 0; i < depth; i++) {
+      if (ancestor.kind !== 'container') return null
+      ancestor = ancestor.children[path[i]]
+    }
+    if (ancestor.kind !== 'container') continue
+    if (ancestor.dir !== wantedAxis) continue
+    const childIdx = path[depth]
+    const siblingIdx = childIdx + step
+    if (siblingIdx < 0 || siblingIdx >= ancestor.children.length) continue
+    const sibling = ancestor.children[siblingIdx]
+    // Descend into the sibling: stepping forward picks the leftmost
+    // leaf, stepping backward picks the rightmost. Mirrors what a
+    // sighted user expects when moving the cursor across a 2-D grid.
+    return step > 0 ? firstLeafInLayout(sibling) : lastLeafInLayout(sibling)
+  }
+  return null
+}
+
 // Composer history entry. One per submitted prompt or `!`-shell command,
 // stored exactly as the user typed it (so `!ls -la` survives recall as `!ls
 // -la`, not as the stripped `ls -la`). Persisted per-workspace in
@@ -372,7 +647,7 @@ const HISTORY_MAX_PER_WORKSPACE = 1000
 // whether they're picking a built-in command, a skill, an agent, a plugin, or
 // an MCP-provided action.
 type PaletteKind = 'command' | 'skill' | 'agent' | 'plugin' | 'mcp'
-interface PaletteItem {
+export interface PaletteItem {
   // The string actually inserted into the input on selection (typically the
   // command name including any namespace prefix). Comparison is case-sensitive
   // because Claude's slash command identifiers are case-sensitive.
@@ -761,7 +1036,12 @@ const EXTERNAL_SHORTCUTS: Record<string, { url: string | null; label: string }> 
 // via the load_glyph_settings / save_glyph_settings Rust commands. Keep the
 // shape narrow and well-defaulted - every consumer should tolerate missing
 // fields and write back the merged result.
-type ThemeChoice = 'light' | 'dark' | 'auto'
+//
+// PR1a (custom themes - _plans/2026-05-19-custom-themes.md): the legacy
+// `theme: 'light' | 'dark' | 'auto'` field is gone, replaced by themeId
+// + optional themeAutoPair + themeLightnessOffset on GlyphSettings (see
+// below). The settings-load migration reads `parsed.theme` via inline
+// typed-access only - no top-level alias needed anymore.
 
 // Play a brief two-note "done" chime via the Web Audio API. No asset
 // bundled - synthesised in-process to keep the binary lean. Triggered
@@ -961,16 +1241,53 @@ type KeybindingActionId =
   // Implementation routes through a window event the Composer listens
   // to, so the voice state stays owned by the Composer.
   | 'toggleVoice'
+  // Step 5d: panes — promoted out of the standalone Alt+* useEffect
+  // into the rebindable system so users can re-bind these chords from
+  // Settings just like any other action. Defaults match what 4b
+  // shipped (Windows Terminal convention).
+  | 'togglePaneZoom'
+  | 'closePane'
+  | 'focusPaneLeft'
+  | 'focusPaneRight'
+  | 'focusPaneUp'
+  | 'focusPaneDown'
+  | 'splitPaneRight'
+  | 'splitPaneDown'
+  | 'splitPaneLeft'
+  | 'splitPaneUp'
 // Stored as a partial map - missing entries fall back to the
 // hard-coded default for that action. Keeps glyph-settings.json tiny
 // for users who haven't rebound anything.
 type KeybindingsSettings = Partial<Record<KeybindingActionId, string>>
+// Light/dark pair that drives "follow OS preference". Both fields are
+// theme ids that resolve through findBundledTheme; the pair shape lets
+// the user keep a different favorite for light vs dark sessions while
+// the OS toggle still works. Cleared automatically when the user picks
+// a specific theme in the picker (see updateGlyphSettings).
+type ThemeAutoPair = { light: string; dark: string }
+
 interface GlyphSettings {
   // Bumped on incompatible schema changes. Missing or older versions
   // trigger a migration backup (glyph-settings.backup-<iso>.json) before
   // the in-memory upgrade is persisted. See load effect below.
   schemaVersion: number
-  theme: ThemeChoice
+  // PR1a (custom themes - _plans/2026-05-19-custom-themes.md):
+  //   themeId       - picked theme slug (bundled in PR1a, may be a user
+  //                   theme slug from app_local_data_dir/themes/ in PR3).
+  //                   Replaces the legacy `theme: 'light'|'dark'|'auto'`
+  //                   field; migration in the load effect derives this.
+  //   themeAutoPair - optional. When set, OS pref drives which sibling
+  //                   theme renders (Glyph defaults set this so the
+  //                   legacy "follow OS" UX persists). Cleared when the
+  //                   user picks a specific theme in the picker.
+  //   themeLightnessOffset - [-10, +10]. Per-user tweak applied AFTER
+  //                   the theme's palette. Mitigation for shipping
+  //                   PR1a without the full editor (the Contrarian's
+  //                   "users get themes but zero customization for
+  //                   weeks" critique).
+  themeId: string
+  themeAutoPair?: ThemeAutoPair
+  themeLightnessOffset: number
   statusBar: StatusBarConfig
   // Persisted drag-resized width of the right-side session sidebar (CSS
   // pixels). Optional so settings files written before M1.5 still parse
@@ -1008,10 +1325,16 @@ interface GlyphSettings {
 }
 // Bump when a schema change is incompatible with the previous shape (i.e.
 // requires more than a forward-compatible deep-merge with defaults).
-// Today: 1 = PR-1 spine. PR-2 added three optional sections which deep-
-// merge cleanly, so no version bump. i18n added the `language` field
-// as another optional, also no bump needed.
-const CURRENT_GLYPH_SETTINGS_SCHEMA_VERSION = 1
+//   1 = PR-1 spine. PR-2 added three optional sections that deep-merge
+//       cleanly, so no version bump. i18n added the `language` field
+//       as another optional, also no bump needed.
+//   2 = PR1a of _plans/2026-05-19-custom-themes.md. The legacy
+//       `theme: 'light' | 'dark' | 'auto'` field is replaced by
+//       `themeId` + optional `themeAutoPair` + `themeLightnessOffset`.
+//       The load effect migrates `theme` into the new fields and drops
+//       it, then writes back. Backup is taken before the in-memory
+//       upgrade is persisted.
+const CURRENT_GLYPH_SETTINGS_SCHEMA_VERSION = 2
 const DEFAULT_STATUS_BAR: StatusBarConfig = {
   showModel: true,
   showTokens: true,
@@ -1150,6 +1473,20 @@ const DEFAULT_KEYBINDINGS: Record<KeybindingActionId, string> = {
   // mute-toggle. Glyph repurposes it as voice-mode toggle; close
   // enough mental model (mic on/off) for muscle memory.
   toggleVoice: 'Ctrl+Shift+M',
+  // Step 5d: pane chords. Alt+* matches Windows Terminal / Warp
+  // conventions per the council's Outsider voice. Alt+Arrow is gated
+  // at dispatch-time to skip when focus is in an editable element so
+  // composer word-navigation keeps working.
+  togglePaneZoom: 'Alt+Z',
+  closePane: 'Alt+W',
+  focusPaneLeft: 'Alt+ArrowLeft',
+  focusPaneRight: 'Alt+ArrowRight',
+  focusPaneUp: 'Alt+ArrowUp',
+  focusPaneDown: 'Alt+ArrowDown',
+  splitPaneRight: 'Alt+Shift+ArrowRight',
+  splitPaneDown: 'Alt+Shift+ArrowDown',
+  splitPaneLeft: 'Alt+Shift+ArrowLeft',
+  splitPaneUp: 'Alt+Shift+ArrowUp',
 }
 
 // User-facing action label keys. The actual labels live in the
@@ -1170,6 +1507,16 @@ const KEYBINDING_ACTION_I18N_KEYS = {
   findInSession: 'settings:keybindingsSection.globalFind',
   clearChat: 'settings:keybindingsSection.globalClear',
   toggleVoice: 'settings:keybindingsSection.globalToggleVoice',
+  togglePaneZoom: 'settings:keybindingsSection.paneToggleZoom',
+  closePane: 'settings:keybindingsSection.paneClose',
+  focusPaneLeft: 'settings:keybindingsSection.paneFocusLeft',
+  focusPaneRight: 'settings:keybindingsSection.paneFocusRight',
+  focusPaneUp: 'settings:keybindingsSection.paneFocusUp',
+  focusPaneDown: 'settings:keybindingsSection.paneFocusDown',
+  splitPaneRight: 'settings:keybindingsSection.paneSplitRight',
+  splitPaneDown: 'settings:keybindingsSection.paneSplitDown',
+  splitPaneLeft: 'settings:keybindingsSection.paneSplitLeft',
+  splitPaneUp: 'settings:keybindingsSection.paneSplitUp',
 } as const satisfies Record<KeybindingActionId, string>
 
 // Compute the canonical chord string from a KeyboardEvent. Modifiers
@@ -1262,7 +1609,13 @@ const DENSITY_GAP_PX: Record<DensityChoice, number> = {
 
 const DEFAULT_GLYPH_SETTINGS: GlyphSettings = {
   schemaVersion: CURRENT_GLYPH_SETTINGS_SCHEMA_VERSION,
-  theme: 'auto',
+  // PR1a defaults preserve the legacy "follow OS" UX: themeAutoPair is
+  // set so the matchMedia listener picks glyph-light or glyph-dark per
+  // prefers-color-scheme, with themeId initialized to the light sibling
+  // (the first-paint fallback before applyTheme resolves).
+  themeId: FALLBACK_THEME_ID,
+  themeAutoPair: { ...DEFAULT_THEME_AUTO_PAIR },
+  themeLightnessOffset: 0,
   statusBar: DEFAULT_STATUS_BAR,
   rightSidebarWidth: RIGHT_SIDEBAR_INITIAL_WIDTH,
   claudePins: {},
@@ -1299,11 +1652,19 @@ interface GlyphPreset {
   id: GlyphPresetId
   patch: Partial<GlyphSettings>
 }
+// PR1a: presets are now "theme + typography + density bundles" per the
+// council resolution. Each preset patches `themeId` instead of the legacy
+// `theme + accent` pair. The catppuccin-mocha preset (council blind spot:
+// it was a lie - dark + purple accent, not real Catppuccin colors) now
+// points at the actual Catppuccin Mocha palette via the bundled theme.
+// `appearance.accentColor` stays as an explicit OVERRIDE for the few
+// presets that want a custom accent (high-contrast picks pure black).
 const GLYPH_PRESETS: ReadonlyArray<GlyphPreset> = [
   {
     id: 'glyph-light',
     patch: {
-      theme: 'light',
+      themeId: 'glyph-light',
+      themeAutoPair: undefined,
       appearance: { accentColor: '#3b82f6' },
       typography: DEFAULT_TYPOGRAPHY,
       layout: DEFAULT_LAYOUT,
@@ -1312,7 +1673,8 @@ const GLYPH_PRESETS: ReadonlyArray<GlyphPreset> = [
   {
     id: 'glyph-dark',
     patch: {
-      theme: 'dark',
+      themeId: 'glyph-dark',
+      themeAutoPair: undefined,
       appearance: { accentColor: '#3b82f6' },
       typography: DEFAULT_TYPOGRAPHY,
       layout: DEFAULT_LAYOUT,
@@ -1321,7 +1683,12 @@ const GLYPH_PRESETS: ReadonlyArray<GlyphPreset> = [
   {
     id: 'high-contrast',
     patch: {
-      theme: 'light',
+      // PR1a: high-contrast theme is deferred to PR1b (proper AAA tuning
+      // + forced-colors testing needed). The preset still works as a
+      // typography/density macro on top of glyph-light + a pure-black
+      // accent, which delivers most of the legibility intent.
+      themeId: 'glyph-light',
+      themeAutoPair: undefined,
       appearance: { accentColor: '#000000' },
       typography: {
         chatFontSize: 17,
@@ -1336,8 +1703,13 @@ const GLYPH_PRESETS: ReadonlyArray<GlyphPreset> = [
   {
     id: 'catppuccin-mocha',
     patch: {
-      theme: 'dark',
-      appearance: { accentColor: '#cba6f7' },
+      // Was a lie in PR-1: theme: 'dark' + accent: '#cba6f7'. Now points
+      // at the real Catppuccin Mocha palette via the bundled themeId.
+      // Accent override cleared so the theme's actual accent (Blue
+      // #89b4fa) shines through.
+      themeId: 'catppuccin-mocha',
+      themeAutoPair: undefined,
+      appearance: { accentColor: '#89b4fa' },
       typography: DEFAULT_TYPOGRAPHY,
       layout: DEFAULT_LAYOUT,
     },
@@ -1345,7 +1717,8 @@ const GLYPH_PRESETS: ReadonlyArray<GlyphPreset> = [
   {
     id: 'hebrew-reading',
     patch: {
-      theme: 'light',
+      themeId: 'glyph-light',
+      themeAutoPair: undefined,
       appearance: { accentColor: '#3b82f6' },
       typography: {
         chatFontSize: 17,
@@ -1544,66 +1917,268 @@ function capArchive(entries: Session[]): Session[] {
   return [...pinned, ...unpinned]
 }
 
-// Resolve 'auto' to a concrete light/dark based on the OS preference. Lets
-// the rest of the app treat the theme as a binary regardless of user choice.
-function resolveTheme(choice: ThemeChoice): 'light' | 'dark' {
-  if (choice === 'light' || choice === 'dark') return choice
-  if (typeof window !== 'undefined' && window.matchMedia) {
-    return window.matchMedia('(prefers-color-scheme: dark)').matches
-      ? 'dark'
-      : 'light'
+// Resolve the active theme id, honoring an optional auto-pair against
+// prefers-color-scheme. Themes are flat siblings (no mode axis) so
+// resolution is the entire path between the user's setting and the
+// rendered palette.
+function resolveThemeId(
+  themeId: string,
+  autoPair: ThemeAutoPair | undefined
+): string {
+  if (autoPair && typeof window !== 'undefined' && window.matchMedia) {
+    const dark = window.matchMedia('(prefers-color-scheme: dark)').matches
+    return dark ? autoPair.dark : autoPair.light
   }
-  return 'light'
+  return themeId
 }
 
-// Apply / remove the `.dark` class on <html>. Tailwind v4's neutral colour
-// variables (white / gray-*) are overridden under `.dark` in index.css, so
-// flipping this class re-themes every existing bg-white / text-gray-900 /
-// border-gray-200 utility automatically.
-function applyTheme(choice: ThemeChoice) {
+// Parse a #rrggbb or #rgb hex literal into 8-bit RGB. Returns null for any
+// other CSS color shape (rgb(), rgba(), hsl(), oklch(), system tokens) -
+// the window-bg sync just skips itself if it can't parse; the OS brush
+// stays at its last value. Flash protection only matters during theme
+// swaps among hex-defined bundled palettes, so the degradation is fine.
+function parseHexToRGB(value: string): [number, number, number] | null {
+  const m = value.trim().match(/^#([0-9a-fA-F]{3,8})$/)
+  if (!m) return null
+  let hex = m[1]
+  if (hex.length === 3) hex = hex.split('').map((c) => c + c).join('')
+  if (hex.length !== 6 && hex.length !== 8) return null
+  const r = parseInt(hex.slice(0, 2), 16)
+  const g = parseInt(hex.slice(2, 4), 16)
+  const b = parseInt(hex.slice(4, 6), 16)
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null
+  return [r, g, b]
+}
+
+// HSL-space lightness shift. Used by applyTheme's lightness-offset knob
+// (PR1a stranding-mitigation) and by accent-hover derivation when the
+// user sets an explicit accent override. Operates only on hex literals;
+// rgba/hsl/oklch values pass through unchanged so semi-transparent slots
+// (hover-overlay, scrim) stay stable.
+//
+// offsetPercent is a percentage-point delta in [-100, +100]: +5 means
+// "5pp lighter" (closer to 100% L), -5 means "5pp darker". OKLCH would be
+// more perceptually correct but adds noticeable bundle weight for a knob
+// that's primarily cosmetic.
+function shiftLightness(value: string, offsetPercent: number): string {
+  if (offsetPercent === 0) return value
+  const rgb = parseHexToRGB(value)
+  if (!rgb) return value
+  const [r8, g8, b8] = rgb
+  const r = r8 / 255
+  const g = g8 / 255
+  const b = b8 / 255
+  const max = Math.max(r, g, b)
+  const min = Math.min(r, g, b)
+  const l0 = (max + min) / 2
+  let s: number
+  let h: number
+  if (max === min) {
+    s = 0
+    h = 0
+  } else {
+    const d = max - min
+    s = l0 > 0.5 ? d / (2 - max - min) : d / (max + min)
+    switch (max) {
+      case r:
+        h = (g - b) / d + (g < b ? 6 : 0)
+        break
+      case g:
+        h = (b - r) / d + 2
+        break
+      default:
+        h = (r - g) / d + 4
+    }
+    h /= 6
+  }
+  const l1 = Math.max(0, Math.min(1, l0 + offsetPercent / 100))
+  const hue2rgb = (p: number, q: number, t: number): number => {
+    if (t < 0) t += 1
+    if (t > 1) t -= 1
+    if (t < 1 / 6) return p + (q - p) * 6 * t
+    if (t < 1 / 2) return q
+    if (t < 2 / 3) return p + (q - p) * (2 / 3 - t) * 6
+    return p
+  }
+  let r1: number
+  let g1: number
+  let b1: number
+  if (s === 0) {
+    r1 = l1
+    g1 = l1
+    b1 = l1
+  } else {
+    const q = l1 < 0.5 ? l1 * (1 + s) : l1 + s - l1 * s
+    const p = 2 * l1 - q
+    r1 = hue2rgb(p, q, h + 1 / 3)
+    g1 = hue2rgb(p, q, h)
+    b1 = hue2rgb(p, q, h - 1 / 3)
+  }
+  const toHex = (v: number): string =>
+    Math.round(v * 255)
+      .toString(16)
+      .padStart(2, '0')
+  return `#${toHex(r1)}${toHex(g1)}${toHex(b1)}`
+}
+
+// Pick a sensible foreground for text on top of an arbitrary accent. The
+// theme's bundled palette provides accent-fg explicitly; this helper only
+// fires when the user sets an accent OVERRIDE that has no paired fg.
+// WCAG 2.x relative-luminance formula.
+function pickAccentFg(accent: string): string {
+  const rgb = parseHexToRGB(accent)
+  if (!rgb) return '#ffffff'
+  const channel = (c: number): number => {
+    const s = c / 255
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+  }
+  const [r, g, b] = rgb
+  const lum = 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+  return lum > 0.5 ? '#0e0e12' : '#ffffff'
+}
+
+// Slot classification for lightness-offset routing. Surfaces get +offset
+// (lighter at positive values), text gets -offset (so contrast stays
+// roughly stable). Accent and code-syntax slots are untouched so theme
+// identity is preserved across the slider range.
+function isSurfaceSlot(slot: SlotKey): boolean {
+  return (
+    slot === 'bg-0' ||
+    slot === 'bg-1' ||
+    slot === 'bg-2' ||
+    slot === 'bg-3' ||
+    slot === 'chrome-titlebar-bg' ||
+    slot === 'chrome-tab-active-bg' ||
+    slot === 'chrome-tab-inactive-bg' ||
+    slot === 'chrome-status-bg' ||
+    slot === 'code-bg' ||
+    slot === 'code-inline-bg'
+  )
+}
+function isTextSlot(slot: SlotKey): boolean {
+  return (
+    slot === 'fg-1' || slot === 'fg-2' || slot === 'fg-3' || slot === 'code-fg'
+  )
+}
+
+// Apply a resolved theme to the document. Replaces the legacy applyTheme
+// (which only knew light | dark | auto). Now takes the full picker state
+// plus the accent override and lightness offset.
+//
+// Responsibilities, in order:
+//   1. Resolve themeId via the auto-pair if set.
+//   2. Look up the bundled palette; fall back to glyph-light if unknown
+//      (e.g. a user theme slug from PR3 that's not yet on disk).
+//   3. Write every --glyph-* slot to inline style on <html>, applying
+//      surface +offset / text -offset lightness shift.
+//   4. Transitional PR1a behavior: also override --color-white and
+//      --color-gray-* so existing bg-surface-0 / bg-gray-* JSX flips per
+//      theme until PR1b's codemod replaces those classes.
+//   5. Add/remove .dark on <html> matching the resolved theme's
+//      appearance. Existing `dark:` utility sites keep working.
+//   6. Sync the Tauri window's setBackgroundColor + Win32 hbrBackground
+//      to the theme's bg-0 so the sidebar toggle's per-frame window
+//      resize doesn't expose a stale strip.
+//   7. Emit one namespaced log per apply (rule 14).
+function applyTheme(
+  themeId: string,
+  autoPair: ThemeAutoPair | undefined,
+  lightnessOffset: number,
+  accentOverride: string | undefined
+): void {
   if (typeof document === 'undefined') return
   const root = document.documentElement
-  const resolved = resolveTheme(choice)
-  if (resolved === 'dark') root.classList.add('dark')
+  const inputThemeId = themeId
+  const fromAutoPair = !!autoPair
+  const resolved = resolveThemeId(themeId, autoPair)
+  const theme: ThemeMeta =
+    findBundledTheme(resolved) ?? findBundledTheme(FALLBACK_THEME_ID)!
+
+  const clampedOffset = clampSettingNumber(lightnessOffset, -10, 10, 0)
+
+  const overrideValid =
+    accentOverride !== undefined &&
+    accentOverride !== null &&
+    accentOverride !== '' &&
+    isValidCssColor(accentOverride)
+  const effectiveAccent = overrideValid
+    ? (accentOverride as string)
+    : theme.palette.accent
+  const effectiveAccentHover = overrideValid
+    ? shiftLightness(
+        accentOverride as string,
+        theme.appearance === 'dark' ? +8 : -8
+      )
+    : theme.palette['accent-hover']
+  const effectiveAccentFg = overrideValid
+    ? pickAccentFg(accentOverride as string)
+    : theme.palette['accent-fg']
+
+  root.setAttribute('data-glyph-settings', '')
+  root.setAttribute('data-glyph-theme', resolved)
+
+  // Walk the full slot list. Each slot routes through one of: accent
+  // override (3 slots), surface lightness shift, text lightness shift,
+  // or passthrough. focus-ring follows the effective accent when
+  // overridden so the keyboard-focus outline stays consistent.
+  for (const slot of SLOT_KEYS) {
+    let value: string
+    if (slot === 'accent') value = effectiveAccent
+    else if (slot === 'accent-hover') value = effectiveAccentHover
+    else if (slot === 'accent-fg') value = effectiveAccentFg
+    else if (slot === 'focus-ring' && overrideValid) value = effectiveAccent
+    else if (isSurfaceSlot(slot))
+      value = shiftLightness(theme.palette[slot], clampedOffset)
+    else if (isTextSlot(slot))
+      value = shiftLightness(theme.palette[slot], -clampedOffset)
+    else value = theme.palette[slot]
+    root.style.setProperty(`--glyph-${slot}`, value)
+  }
+
+  // PR1b finish: removed the transitional --color-white / --color-gray-*
+  // rebinding here once the JSX codemod moved every neutral utility class
+  // (bg-white, bg-gray-*, text-gray-*, border-gray-*, divide-gray-*) onto
+  // the semantic class layer (bg-surface-*, text-fg-*, border-default /
+  // border-strong, divide-border-default). The Contrarian's "permanent
+  // trap" concern is closed: nothing in JSX reads from Tailwind's neutral
+  // palette anymore, so we no longer need to override those vars per theme.
+  // The @theme block in src/index.css resolves bg-surface-0 -> --glyph-bg-0
+  // directly; one var write per slot in the loop above is the entire
+  // application surface.
+
+  if (theme.appearance === 'dark') root.classList.add('dark')
   else root.classList.remove('dark')
-  // Sync the OS window's background color to the rendered page bg so the
-  // sidebar toggle's per-frame window resize doesn't expose a visible
-  // vertical strip at the right edge. Three layers must agree:
-  //   1. body CSS bg (= var(--color-white) → #0e0e12 dark, #fff light).
-  //   2. WebView2 control DefaultBackgroundColor (set via Tauri API).
-  //   3. OS window class brush (hbrBackground) - set via Win32 in the
-  //      glyph_set_window_class_bg Rust command. Tauri's setBackgroundColor
-  //      is supposed to handle this on Windows but in our testing the
-  //      flash persisted with just that API; the direct Win32 path is
-  //      what actually eliminates it.
-  // Fire-and-forget on both - a failure only degrades the toggle's polish.
-  const [r, g, b]: [number, number, number] =
-    resolved === 'dark' ? [14, 14, 18] : [255, 255, 255]
-  const bg: [number, number, number, number] = [r, g, b, 255]
-  getCurrentWebviewWindow()
-    .setBackgroundColor(bg)
-    .catch((e) => {
-      // eslint-disable-next-line no-console
-      console.error('[glyph theme] setBackgroundColor failed:', e)
-    })
-  invoke('glyph_set_window_class_bg', { r, g, b }).catch((e) => {
-    // eslint-disable-next-line no-console
-    console.error('[glyph theme] glyph_set_window_class_bg failed:', e)
-  })
-  // Diagnostic: confirm the class actually landed and that the cascade is
-  // picking up our override. If --color-gray-50 doesn't change between
-  // light/dark resolutions, the override isn't reaching the document and the
-  // CSS-variable approach is misconfigured at build time.
-  // eslint-disable-next-line no-console
-  console.info(
-    '[glyph theme]',
-    'choice=', choice,
-    'resolved=', resolved,
-    'html classList=', root.className,
-    'window bg=', bg,
-    '--color-gray-50=',
-    getComputedStyle(root).getPropertyValue('--color-gray-50').trim()
+
+  // Window-bg sync (titlebar + WebView2 + Win32 hbrBackground) reads
+  // bg-0 from the resolved theme, with the lightness offset applied so
+  // the rendered chat surface and the OS window class brush stay in
+  // exact agreement during the sidebar's per-frame resize animation.
+  const bgRGB = parseHexToRGB(
+    shiftLightness(theme.palette['bg-0'], clampedOffset)
   )
+  if (bgRGB) {
+    const [r, g, b] = bgRGB
+    const tauriBg: [number, number, number, number] = [r, g, b, 255]
+    getCurrentWebviewWindow()
+      .setBackgroundColor(tauriBg)
+      .catch((e) => {
+        console.error('[glyph theme] setBackgroundColor failed:', e)
+      })
+    invoke('glyph_set_window_class_bg', { r, g, b }).catch((e) => {
+      console.error('[glyph theme] glyph_set_window_class_bg failed:', e)
+    })
+  }
+
+  console.info('[glyph theme] applied', {
+    input: inputThemeId,
+    resolved,
+    fromAutoPair,
+    appearance: theme.appearance,
+    family: theme.family,
+    codeMirrorThemeKey: theme.codeMirrorThemeKey,
+    lightnessOffset: clampedOffset,
+    accentOverride: overrideValid ? accentOverride : null,
+  })
 }
 
 // Apply a language choice. Resolves 'system' to the navigator locale,
@@ -1677,7 +2252,7 @@ function detectDir(text: string): 'rtl' | 'ltr' {
 // non-active matches read distinctly against the surrounding dark
 // transcript surface.
 const FIND_MARK_OTHER_CLASS =
-  'glyph-find-mark bg-yellow-200 text-gray-900 dark:bg-amber-300 dark:text-gray-900 rounded-sm px-0.5'
+  'glyph-find-mark bg-yellow-200 text-fg-1 dark:bg-amber-300 dark:text-fg-1 rounded-sm px-0.5'
 const FIND_MARK_ACTIVE_CLASS =
   'glyph-find-mark glyph-find-mark-active bg-sky-500 text-white ring-2 ring-sky-300 dark:ring-sky-400 rounded-sm px-0.5'
 
@@ -2042,7 +2617,7 @@ function AttachmentChip({
       attachment.kind === 'image' ? '🖼️' : attachment.kind === 'video' ? '🎬' : '📄'
     return (
       <div
-        className={`${dim} flex items-center justify-center rounded bg-white border border-gray-200 text-2xl`}
+        className={`${dim} flex items-center justify-center rounded bg-surface-0 border border-default text-2xl`}
       >
         {icon}
       </div>
@@ -2051,18 +2626,18 @@ function AttachmentChip({
   return (
     <div
       dir="ltr"
-      className="inline-flex items-center gap-2 rounded-lg border border-gray-200 bg-gray-50 p-1.5 text-xs font-mono"
+      className="inline-flex items-center gap-2 rounded-lg border border-default bg-surface-1 p-1.5 text-xs font-mono"
       title={attachment.path}
     >
       {renderPreview()}
       <div className="flex flex-col min-w-0 max-w-[140px]">
-        <span className="truncate text-gray-900">{attachment.name}</span>
-        <span className="truncate text-gray-400 text-[10px]">{attachment.kind}</span>
+        <span className="truncate text-fg-1">{attachment.name}</span>
+        <span className="truncate text-fg-3 text-[10px]">{attachment.kind}</span>
       </div>
       {onRemove && (
         <button
           onClick={onRemove}
-          className="text-gray-400 hover:text-red-600 px-1 leading-none"
+          className="text-fg-3 hover:text-red-600 px-1 leading-none"
           aria-label="הסר קובץ מצורף"
         >
           ×
@@ -2122,14 +2697,14 @@ function UserBubble({
             dir="rtl"
             className="text-[11px] font-semibold mb-1 opacity-90 flex items-center gap-1.5"
           >
-            <span className="inline-block w-1.5 h-1.5 rounded-full bg-white/80 animate-pulse shrink-0" />
+            <span className="inline-block w-1.5 h-1.5 rounded-full bg-surface-0/80 animate-pulse shrink-0" />
             <span>ממתין בתור</span>
             {onPendingAction && (
               <span className="ml-auto flex items-center gap-1">
                 <button
                   type="button"
                   onClick={() => onPendingAction('fire')}
-                  className="text-[10px] uppercase tracking-wide font-semibold bg-white/20 hover:bg-white/30 rounded px-2 py-0.5"
+                  className="text-[10px] uppercase tracking-wide font-semibold bg-surface-0/20 hover:bg-surface-0/30 rounded px-2 py-0.5"
                   title="עצור את התשובה הנוכחית ושלח הודעה זו עכשיו"
                 >
                   שלח עכשיו
@@ -2137,7 +2712,7 @@ function UserBubble({
                 <button
                   type="button"
                   onClick={() => onPendingAction('cancel')}
-                  className="text-[12px] leading-none hover:bg-white/20 rounded px-1.5 py-0.5"
+                  className="text-[12px] leading-none hover:bg-surface-0/20 rounded px-1.5 py-0.5"
                   title="הסר מהתור"
                   aria-label="הסר מהתור"
                 >
@@ -2235,7 +2810,7 @@ function AssistantBubble({
     <div dir="rtl" className="flex justify-end">
       <div
         dir={overallDir}
-        className="glyph-chat-bubble max-w-2xl rounded-2xl px-4 py-3 bg-white text-gray-900 border border-gray-200 shadow-sm"
+        className="glyph-chat-bubble max-w-2xl rounded-2xl px-4 py-3 bg-surface-0 text-fg-1 border border-default shadow-sm"
         style={{ textAlign }}
       >
         <ReactMarkdown
@@ -2245,7 +2820,7 @@ function AssistantBubble({
             pre: ({ children }) => (
               <pre
                 dir="ltr"
-                className="my-2 overflow-x-auto rounded-lg bg-gray-100 p-3 text-[13px] font-mono leading-relaxed text-gray-900"
+                className="my-2 overflow-x-auto rounded-lg bg-surface-2 p-3 text-[13px] font-mono leading-relaxed text-fg-1"
                 style={{ textAlign: 'left' }}
               >
                 {children}
@@ -2263,7 +2838,7 @@ function AssistantBubble({
               return (
                 <code
                   dir="ltr"
-                  className="rounded bg-gray-100 px-1 py-0.5 text-[13px] font-mono text-gray-900"
+                  className="rounded bg-surface-2 px-1 py-0.5 text-[13px] font-mono text-fg-1"
                 >
                   {children}
                 </code>
@@ -2328,7 +2903,7 @@ function AssistantBubble({
             em: ({ children }) => <em className="italic">{children}</em>,
             blockquote: ({ children }) => (
               <blockquote
-                className="my-2 border-s-4 border-gray-300 ps-3 text-gray-700"
+                className="my-2 border-s-4 border-strong ps-3 text-fg-1"
                 style={{ textAlign }}
               >
                 {children}
@@ -2340,7 +2915,7 @@ function AssistantBubble({
             // and the custom class survive verbatim and gives the find
             // bar's querySelector something stable to target.
             mark: ({ children, ...props }) => <mark {...props}>{children}</mark>,
-            hr: () => <hr className="my-3 border-gray-200" />,
+            hr: () => <hr className="my-3 border-default" />,
             table: ({ children }) => (
               <div className="my-2 overflow-x-auto">
                 <table className="text-sm border-collapse" dir="ltr">
@@ -2349,12 +2924,12 @@ function AssistantBubble({
               </div>
             ),
             th: ({ children }) => (
-              <th className="border border-gray-300 px-2 py-1 bg-gray-50 font-semibold text-left">
+              <th className="border border-strong px-2 py-1 bg-surface-1 font-semibold text-left">
                 {children}
               </th>
             ),
             td: ({ children }) => (
-              <td className="border border-gray-300 px-2 py-1">{children}</td>
+              <td className="border border-strong px-2 py-1">{children}</td>
             ),
           }}
         >
@@ -2417,13 +2992,13 @@ function ThinkingBubble({
       <details
         open={open}
         onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
-        className="max-w-2xl w-full rounded-2xl border border-dashed border-gray-300 bg-gray-50 text-gray-600"
+        className="max-w-2xl w-full rounded-2xl border border-dashed border-strong bg-surface-1 text-fg-2"
       >
         <summary
           dir="rtl"
-          className="cursor-pointer select-none px-4 py-2 text-xs flex items-center gap-2 hover:bg-gray-100 rounded-2xl"
+          className="cursor-pointer select-none px-4 py-2 text-xs flex items-center gap-2 hover:bg-surface-2 rounded-2xl"
         >
-          <span className="text-gray-400">💭</span>
+          <span className="text-fg-3">💭</span>
           <span className="font-semibold">{isRedacted ? 'חשיבה (מקוצרת)' : 'חשיבה'}</span>
           {/* Match-count badge when this collapsed bubble contains search hits.
               Auto-expand above handles the active-match case; this is for
@@ -2441,27 +3016,27 @@ function ThinkingBubble({
           {!open && (
             <span
               dir={overallDir}
-              className="truncate flex-1 text-gray-500"
+              className="truncate flex-1 text-fg-2"
               style={{ textAlign: overallDir === 'rtl' ? 'right' : 'left' }}
             >
               {preview}
               {!isRedacted && message.text.length > 80 ? '…' : ''}
             </span>
           )}
-          <span className="text-gray-400 text-[10px]">{open ? '▼' : '◀'}</span>
+          <span className="text-fg-3 text-[10px]">{open ? '▼' : '◀'}</span>
         </summary>
         <div
           dir="rtl"
-          className="px-4 py-3 text-[13px] leading-relaxed border-t border-dashed border-gray-300"
+          className="px-4 py-3 text-[13px] leading-relaxed border-t border-dashed border-strong"
         >
           {isRedacted ? (
-            <div className="text-gray-500 space-y-1">
+            <div className="text-fg-2 space-y-1">
               <p>
                 Claude השתמש בחשיבה מורחבת לפני שענה. בגרסה זו של ה-CLI, התוכן עצמו לא
                 מועבר דרך <code dir="ltr" className="font-mono">--output-format stream-json</code>{' '}
                 - רק חתימה מוצפנת לאימות.
               </p>
-              <p className="text-gray-400">
+              <p className="text-fg-3">
                 כדי לראות חשיבה גלויה צריך מצב אינטראקטיבי (PTY) של Claude Code - זה
                 מתוכנן בשלב 2 של Glyph.
               </p>
@@ -2553,7 +3128,7 @@ function ToolBubble({
           />
         </span>
         {summary && (
-          <span className="truncate text-gray-600 max-w-[400px]">{summary}</span>
+          <span className="truncate text-fg-2 max-w-[400px]">{summary}</span>
         )}
         {hiddenMatchCount > 0 && (
           <span
@@ -2683,16 +3258,16 @@ function InitModal({
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-lg w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden"
+        className="max-w-lg w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden"
       >
-        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-gray-900">
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-fg-1">
             ⚙ אתחל פרויקט · /init
           </h2>
           <button
             onClick={onClose}
             disabled={busy}
-            className="text-gray-400 hover:text-gray-700 text-xl leading-none disabled:opacity-40"
+            className="text-fg-3 hover:text-fg-1 text-xl leading-none disabled:opacity-40"
             aria-label="סגור"
           >
             ×
@@ -2700,63 +3275,63 @@ function InitModal({
         </div>
 
         <div className="px-6 py-4 space-y-3 text-sm">
-          <p className="text-xs text-gray-500 leading-relaxed">
+          <p className="text-xs text-fg-2 leading-relaxed">
             Glyph ישלח את הפרטים האלה ל-Claude וייצור{' '}
-            <code className="bg-gray-100 px-1 rounded font-mono">CLAUDE.md</code>{' '}
+            <code className="bg-surface-2 px-1 rounded font-mono">CLAUDE.md</code>{' '}
             בתיקיית סביבת העבודה. אפשר להשאיר שדות ריקים - Claude ימלא TODO לפי הצורך.
           </p>
 
           <label className="block">
-            <span className="text-xs text-gray-600 block mb-1">שם הפרויקט</span>
+            <span className="text-xs text-fg-2 block mb-1">שם הפרויקט</span>
             <input
               ref={firstFieldRef}
               dir="auto"
               value={projectName}
               onChange={(e) => setProjectName(e.target.value)}
               disabled={busy}
-              className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-gray-50"
+              className="w-full border border-strong rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-surface-1"
             />
           </label>
 
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
-              <span className="text-xs text-gray-600 block mb-1">שפה ראשית</span>
+              <span className="text-xs text-fg-2 block mb-1">שפה ראשית</span>
               <input
                 dir="auto"
                 value={language}
                 onChange={(e) => setLanguage(e.target.value)}
                 disabled={busy}
                 placeholder="TypeScript / Rust / Python..."
-                className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-gray-50"
+                className="w-full border border-strong rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-surface-1"
               />
             </label>
             <label className="block">
-              <span className="text-xs text-gray-600 block mb-1">פריימוורק / סטאק</span>
+              <span className="text-xs text-fg-2 block mb-1">פריימוורק / סטאק</span>
               <input
                 dir="auto"
                 value={framework}
                 onChange={(e) => setFramework(e.target.value)}
                 disabled={busy}
                 placeholder="React / Vite / Tauri..."
-                className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-gray-50"
+                className="w-full border border-strong rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-surface-1"
               />
             </label>
           </div>
 
           <label className="block">
-            <span className="text-xs text-gray-600 block mb-1">תיאור קצר (לא חובה)</span>
+            <span className="text-xs text-fg-2 block mb-1">תיאור קצר (לא חובה)</span>
             <textarea
               dir="auto"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               disabled={busy}
               rows={2}
-              className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none resize-none disabled:bg-gray-50"
+              className="w-full border border-strong rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none resize-none disabled:bg-surface-1"
             />
           </label>
 
           <label className="block">
-            <span className="text-xs text-gray-600 block mb-1">
+            <span className="text-xs text-fg-2 block mb-1">
               קונבנציות שתרצה שיאכפו (לא חובה)
             </span>
             <textarea
@@ -2766,7 +3341,7 @@ function InitModal({
               disabled={busy}
               rows={3}
               placeholder="לדוגמה: tabs, lowercase identifiers, no semicolons..."
-              className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none resize-none disabled:bg-gray-50"
+              className="w-full border border-strong rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none resize-none disabled:bg-surface-1"
             />
           </label>
 
@@ -2777,18 +3352,18 @@ function InitModal({
           )}
         </div>
 
-        <div className="px-6 py-3 border-t border-gray-200 bg-gray-50 flex justify-start gap-2">
+        <div className="px-6 py-3 border-t border-default bg-surface-1 flex justify-start gap-2">
           <button
             onClick={onClose}
             disabled={busy}
-            className="text-sm px-4 py-1.5 rounded-lg border border-gray-300 hover:bg-white disabled:opacity-50"
+            className="text-sm px-4 py-1.5 rounded-lg border border-strong hover:bg-surface-0 disabled:opacity-50"
           >
             ביטול
           </button>
           <button
             onClick={handleGenerate}
             disabled={busy}
-            className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-gray-300"
+            className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-border-strong"
           >
             {busy ? 'מייצר...' : 'יצירת CLAUDE.md'}
           </button>
@@ -2857,9 +3432,9 @@ function CommandPalette({ items, onPick, onClose }: CommandPaletteProps) {
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-xl w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden flex flex-col max-h-[70vh]"
+        className="max-w-xl w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden flex flex-col max-h-[70vh]"
       >
-        <div className="px-4 py-3 border-b border-gray-200">
+        <div className="px-4 py-3 border-b border-default">
           <input
             ref={inputRef}
             value={query}
@@ -2882,12 +3457,12 @@ function CommandPalette({ items, onPick, onClose }: CommandPaletteProps) {
               }
             }}
             placeholder="חפש פקודה…"
-            className="w-full bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+            className="w-full bg-surface-1 border border-default rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
           />
         </div>
         <div className="overflow-y-auto flex-1" role="listbox">
           {filtered.length === 0 ? (
-            <div className="px-4 py-6 text-sm text-gray-500 text-center">
+            <div className="px-4 py-6 text-sm text-fg-2 text-center">
               לא נמצאו פקודות.
             </div>
           ) : (
@@ -2906,7 +3481,7 @@ function CommandPalette({ items, onPick, onClose }: CommandPaletteProps) {
                     submit()
                   }}
                   className={`w-full text-right flex items-center gap-3 px-4 py-2 text-sm ${
-                    isSelected ? 'bg-blue-50 dark:bg-blue-900/40' : 'hover:bg-gray-50'
+                    isSelected ? 'bg-blue-50 dark:bg-blue-900/40' : 'hover:bg-surface-1'
                   }`}
                 >
                   <span
@@ -2914,11 +3489,11 @@ function CommandPalette({ items, onPick, onClose }: CommandPaletteProps) {
                   >
                     {style.label}
                   </span>
-                  <span dir="ltr" className="font-mono text-gray-900 shrink-0">
+                  <span dir="ltr" className="font-mono text-fg-1 shrink-0">
                     /{item.label}
                   </span>
                   {item.description && (
-                    <span dir="auto" className="text-gray-500 text-[12px] truncate">
+                    <span dir="auto" className="text-fg-2 text-[12px] truncate">
                       {item.description}
                     </span>
                   )}
@@ -2927,7 +3502,7 @@ function CommandPalette({ items, onPick, onClose }: CommandPaletteProps) {
             })
           )}
         </div>
-        <div className="px-4 py-2 border-t border-gray-200 bg-gray-50 text-[11px] text-gray-500 flex items-center justify-between" dir="ltr">
+        <div className="px-4 py-2 border-t border-default bg-surface-1 text-[11px] text-fg-2 flex items-center justify-between" dir="ltr">
           <span>↑↓ navigate · Enter to run · Esc to close</span>
           <span className="font-mono">{filtered.length} / {items.length}</span>
         </div>
@@ -2990,9 +3565,9 @@ function SessionSwitcher({ items, onPick, onClose }: SessionSwitcherProps) {
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-xl w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden flex flex-col max-h-[70vh]"
+        className="max-w-xl w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden flex flex-col max-h-[70vh]"
       >
-        <div className="px-4 py-3 border-b border-gray-200">
+        <div className="px-4 py-3 border-b border-default">
           <input
             ref={inputRef}
             value={query}
@@ -3015,12 +3590,12 @@ function SessionSwitcher({ items, onPick, onClose }: SessionSwitcherProps) {
               }
             }}
             placeholder="חפש שיחה (פתוחה או בארכיון)…"
-            className="w-full bg-gray-50 border border-gray-200 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+            className="w-full bg-surface-1 border border-default rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
           />
         </div>
         <div className="overflow-y-auto flex-1" role="listbox">
           {filtered.length === 0 ? (
-            <div className="px-4 py-6 text-sm text-gray-500 text-center">
+            <div className="px-4 py-6 text-sm text-fg-2 text-center">
               לא נמצאו שיחות.
             </div>
           ) : (
@@ -3038,22 +3613,22 @@ function SessionSwitcher({ items, onPick, onClose }: SessionSwitcherProps) {
                     submit()
                   }}
                   className={`w-full text-right flex items-center gap-3 px-4 py-2 text-sm ${
-                    isSelected ? 'bg-blue-50 dark:bg-blue-900/40' : 'hover:bg-gray-50'
+                    isSelected ? 'bg-blue-50 dark:bg-blue-900/40' : 'hover:bg-surface-1'
                   }`}
                 >
                   <span
                     className={`inline-block min-w-[60px] text-center text-[10px] font-medium uppercase tracking-wide rounded px-1.5 py-0.5 shrink-0 ${
                       item.kind === 'open'
                         ? 'bg-emerald-100 text-emerald-700'
-                        : 'bg-gray-200 text-gray-600'
+                        : 'bg-surface-3 text-fg-2'
                     }`}
                   >
                     {item.kind === 'open' ? 'פעיל' : 'ארכיון'}
                   </span>
-                  <span dir="auto" className="text-gray-900 font-medium truncate flex-1">
+                  <span dir="auto" className="text-fg-1 font-medium truncate flex-1">
                     {item.title}
                   </span>
-                  <span dir="ltr" className="text-[11px] text-gray-400 font-mono shrink-0">
+                  <span dir="ltr" className="text-[11px] text-fg-3 font-mono shrink-0">
                     {item.subtitle}
                   </span>
                 </button>
@@ -3061,7 +3636,7 @@ function SessionSwitcher({ items, onPick, onClose }: SessionSwitcherProps) {
             })
           )}
         </div>
-        <div className="px-4 py-2 border-t border-gray-200 bg-gray-50 text-[11px] text-gray-500 flex items-center justify-between" dir="ltr">
+        <div className="px-4 py-2 border-t border-default bg-surface-1 text-[11px] text-fg-2 flex items-center justify-between" dir="ltr">
           <span>↑↓ navigate · Enter to switch · Esc to close</span>
           <span className="font-mono">{filtered.length} / {items.length}</span>
         </div>
@@ -3171,15 +3746,15 @@ function KeybindingsModal({ onClose }: KeybindingsModalProps) {
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-2xl w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden flex flex-col max-h-[80vh]"
+        className="max-w-2xl w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden flex flex-col max-h-[80vh]"
       >
-        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-gray-900">
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-fg-1">
             ⌨ קיצורי מקלדת · /keybindings
           </h2>
           <button
             onClick={onClose}
-            className="text-gray-400 hover:text-gray-700 text-2xl leading-none"
+            className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
             aria-label="סגור"
           >
             ×
@@ -3188,19 +3763,19 @@ function KeybindingsModal({ onClose }: KeybindingsModalProps) {
         <div className="px-6 py-3 overflow-y-auto flex-1">
           {groups.map((group) => (
             <section key={group.title} className="mb-5 last:mb-1">
-              <h3 className="text-sm font-semibold text-gray-700 mb-2">
+              <h3 className="text-sm font-semibold text-fg-1 mb-2">
                 {group.title}
               </h3>
               <div className="text-sm">
                 {group.rows.map((row) => (
                   <div
                     key={row.keys}
-                    className="flex items-center justify-between gap-4 py-1.5 border-b border-gray-100 last:border-b-0"
+                    className="flex items-center justify-between gap-4 py-1.5 border-b border-default last:border-b-0"
                   >
-                    <span className="text-gray-700 flex-1">{row.desc}</span>
+                    <span className="text-fg-1 flex-1">{row.desc}</span>
                     <span
                       dir="ltr"
-                      className="font-mono text-xs px-2 py-0.5 rounded bg-gray-100 border border-gray-200 text-gray-800 shrink-0"
+                      className="font-mono text-xs px-2 py-0.5 rounded bg-surface-2 border border-default text-fg-1 shrink-0"
                     >
                       {row.keys}
                     </span>
@@ -3210,7 +3785,7 @@ function KeybindingsModal({ onClose }: KeybindingsModalProps) {
             </section>
           ))}
         </div>
-        <div className="px-6 py-3 border-t border-gray-200 bg-gray-50 text-xs text-gray-500">
+        <div className="px-6 py-3 border-t border-default bg-surface-1 text-xs text-fg-2">
           התאמה אישית של קיצורי מקלדת תגיע בגרסה עתידית. בינתיים - ההגדרות לעיל קבועות.
         </div>
       </div>
@@ -3262,10 +3837,10 @@ function SessionRenameModal({ current, onSubmit, onClose }: SessionRenameModalPr
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-md w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden"
+        className="max-w-md w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden"
       >
-        <div className="px-6 py-4 border-b border-gray-200">
-          <h2 className="text-lg font-semibold text-gray-900">
+        <div className="px-6 py-4 border-b border-default">
+          <h2 className="text-lg font-semibold text-fg-1">
             ✏ שינוי שם שיחה · /rename
           </h2>
         </div>
@@ -3285,21 +3860,21 @@ function SessionRenameModal({ current, onSubmit, onClose }: SessionRenameModalPr
               }
             }}
             dir="auto"
-            className="w-full text-sm border border-gray-300 rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+            className="w-full text-sm border border-strong rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
             placeholder="שם השיחה"
           />
         </div>
-        <div className="px-6 py-3 border-t border-gray-200 bg-gray-50 flex justify-start gap-2">
+        <div className="px-6 py-3 border-t border-default bg-surface-1 flex justify-start gap-2">
           <button
             onClick={onClose}
-            className="text-sm px-4 py-1.5 rounded-lg border border-gray-300 hover:bg-white"
+            className="text-sm px-4 py-1.5 rounded-lg border border-strong hover:bg-surface-0"
           >
             ביטול
           </button>
           <button
             onClick={submit}
             disabled={!value.trim()}
-            className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-gray-300"
+            className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-border-strong"
           >
             שמור
           </button>
@@ -3347,13 +3922,13 @@ function GoalModal({ current, onSubmit, onClose }: GoalModalProps) {
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-lg w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden"
+        className="max-w-lg w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden"
       >
-        <div className="px-6 py-4 border-b border-gray-200">
-          <h2 className="text-lg font-semibold text-gray-900">
+        <div className="px-6 py-4 border-b border-default">
+          <h2 className="text-lg font-semibold text-fg-1">
             🎯 מטרת שיחה · /goal
           </h2>
-          <p className="text-xs text-gray-500 mt-1">
+          <p className="text-xs text-fg-2 mt-1">
             הטקסט הזה יישלח בראש כל פנייה כדי שהמודל יזכור את המטרה הכוללת.
             השאר ריק כדי לאפס.
           </p>
@@ -3375,17 +3950,17 @@ function GoalModal({ current, onSubmit, onClose }: GoalModalProps) {
             }}
             dir="auto"
             rows={4}
-            className="w-full text-sm border border-gray-300 rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 resize-none"
+            className="w-full text-sm border border-strong rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 resize-none"
             placeholder="לדוגמה: לבנות צ׳אטבוט תמיכה לעברית עם RTL מלא ופונקציית הקלטה קולית"
           />
-          <div className="text-[11px] text-gray-400 mt-1">
+          <div className="text-[11px] text-fg-3 mt-1">
             Ctrl/Cmd + Enter לשמירה · Esc לסגירה
           </div>
         </div>
-        <div className="px-6 py-3 border-t border-gray-200 bg-gray-50 flex justify-start gap-2">
+        <div className="px-6 py-3 border-t border-default bg-surface-1 flex justify-start gap-2">
           <button
             onClick={onClose}
-            className="text-sm px-4 py-1.5 rounded-lg border border-gray-300 hover:bg-white"
+            className="text-sm px-4 py-1.5 rounded-lg border border-strong hover:bg-surface-0"
           >
             ביטול
           </button>
@@ -3477,15 +4052,15 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-xl w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden flex flex-col max-h-[80vh]"
+        className="max-w-xl w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden flex flex-col max-h-[80vh]"
       >
-        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-gray-900">
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-fg-1">
             🌿 ענפי Git · /branch
           </h2>
           <button
             onClick={onClose}
-            className="text-gray-400 hover:text-gray-700 text-2xl leading-none"
+            className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
             aria-label="סגור"
           >
             ×
@@ -3498,16 +4073,16 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
             </div>
           )}
           {branches == null && !loadError && (
-            <div className="text-sm text-gray-500">טוען ענפים…</div>
+            <div className="text-sm text-fg-2">טוען ענפים…</div>
           )}
           {branches != null && local.length === 0 && remote.length === 0 && (
-            <div className="text-sm text-gray-500">
+            <div className="text-sm text-fg-2">
               לא נמצאו ענפים - האם זה repo Git תקין?
             </div>
           )}
           {local.length > 0 && (
             <section className="mb-4">
-              <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-1">
+              <h3 className="text-xs font-semibold text-fg-2 uppercase tracking-wide mb-1">
                 מקומי
               </h3>
               <div className="text-sm">
@@ -3527,13 +4102,13 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
                     className={`w-full text-right flex items-center gap-2 px-3 py-2 rounded border border-transparent ${
                       b.is_current
                         ? 'bg-emerald-50 dark:bg-emerald-900/30 cursor-default'
-                        : 'hover:bg-gray-50 hover:border-gray-200'
+                        : 'hover:bg-surface-1 hover:border-default'
                     }`}
                     title={b.upstream ? `מסנכרן עם ${b.upstream}` : 'אין upstream'}
                   >
                     <span
                       className={`font-mono ${
-                        b.is_current ? 'text-emerald-700 font-semibold' : 'text-gray-800'
+                        b.is_current ? 'text-emerald-700 font-semibold' : 'text-fg-1'
                       }`}
                       dir="ltr"
                     >
@@ -3543,12 +4118,12 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
                     {b.upstream && (
                       <span
                         dir="ltr"
-                        className="text-[11px] text-gray-400 font-mono"
+                        className="text-[11px] text-fg-3 font-mono"
                       >
                         → {b.upstream}
                       </span>
                     )}
-                    <span className="ml-auto text-[11px] text-gray-400">
+                    <span className="ml-auto text-[11px] text-fg-3">
                       {b.last_commit_date.slice(0, 10)}
                     </span>
                   </button>
@@ -3558,7 +4133,7 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
           )}
           {remote.length > 0 && (
             <section className="mb-2">
-              <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-1">
+              <h3 className="text-xs font-semibold text-fg-2 uppercase tracking-wide mb-1">
                 Remote
               </h3>
               <div className="text-sm">
@@ -3579,12 +4154,12 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
                       const local = b.name.replace(/^(remotes\/)?[^/]+\//, '')
                       onCheckout(local)
                     }}
-                    className="w-full text-right flex items-center gap-2 px-3 py-2 rounded border border-transparent hover:bg-gray-50 hover:border-gray-200"
+                    className="w-full text-right flex items-center gap-2 px-3 py-2 rounded border border-transparent hover:bg-surface-1 hover:border-default"
                   >
-                    <span className="font-mono text-gray-700" dir="ltr">
+                    <span className="font-mono text-fg-1" dir="ltr">
                       {b.name}
                     </span>
-                    <span className="ml-auto text-[11px] text-gray-400">
+                    <span className="ml-auto text-[11px] text-fg-3">
                       {b.last_commit_date.slice(0, 10)}
                     </span>
                   </button>
@@ -3594,8 +4169,8 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
           )}
         </div>
         {current && (
-          <div className="px-6 py-2 border-t border-gray-200 bg-gray-50 text-xs text-gray-500">
-            כרגע ב-<span dir="ltr" className="font-mono text-gray-700">{current}</span>
+          <div className="px-6 py-2 border-t border-default bg-surface-1 text-xs text-fg-2">
+            כרגע ב-<span dir="ltr" className="font-mono text-fg-1">{current}</span>
           </div>
         )}
       </div>
@@ -3668,15 +4243,15 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-xl w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden flex flex-col max-h-[80vh]"
+        className="max-w-xl w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden flex flex-col max-h-[80vh]"
       >
-        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-gray-900">
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-fg-1">
             🧠 כישורים מותקנים · /skills-editor
           </h2>
           <button
             onClick={onClose}
-            className="text-gray-400 hover:text-gray-700 text-2xl leading-none"
+            className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
             aria-label="סגור"
           >
             ×
@@ -3689,10 +4264,10 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
             </div>
           )}
           {skills == null && !loadError && (
-            <div className="text-sm text-gray-500">טוען רשימת כישורים…</div>
+            <div className="text-sm text-fg-2">טוען רשימת כישורים…</div>
           )}
           {skills != null && skills.length === 0 && (
-            <div className="text-sm text-gray-500">
+            <div className="text-sm text-fg-2">
               אין כישורים מותקנים. הוסף אחד ב-{' '}
               <span dir="ltr" className="font-mono text-xs">
                 {claudeHome}/skills/
@@ -3716,13 +4291,13 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
                       console.info('[glyph skills-editor] pick', { name: s.name, file: skillFile })
                       onOpenFile(skillFile)
                     }}
-                    className="w-full text-right flex items-center gap-3 px-3 py-2 rounded border border-transparent hover:bg-gray-50 hover:border-gray-200"
+                    className="w-full text-right flex items-center gap-3 px-3 py-2 rounded border border-transparent hover:bg-surface-1 hover:border-default"
                   >
                     <span aria-hidden>🧠</span>
-                    <span className="font-mono text-gray-800" dir="ltr">
+                    <span className="font-mono text-fg-1" dir="ltr">
                       {s.name}
                     </span>
-                    <span className="ml-auto text-[11px] text-gray-400" dir="ltr">
+                    <span className="ml-auto text-[11px] text-fg-3" dir="ltr">
                       SKILL.md
                     </span>
                   </button>
@@ -3731,7 +4306,7 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
             </div>
           )}
         </div>
-        <div className="px-6 py-2 border-t border-gray-200 bg-gray-50 text-xs text-gray-500 text-center">
+        <div className="px-6 py-2 border-t border-default bg-surface-1 text-xs text-fg-2 text-center">
           לחיצה תפתח את ה-SKILL.md של הכישור לעריכה.
         </div>
       </div>
@@ -3831,15 +4406,15 @@ function HooksModal({ claudeHome, onOpenSettings, onClose }: HooksModalProps) {
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-2xl w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden flex flex-col max-h-[80vh]"
+        className="max-w-2xl w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden flex flex-col max-h-[80vh]"
       >
-        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-gray-900">
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-fg-1">
             🪝 Hooks · /hooks
           </h2>
           <button
             onClick={onClose}
-            className="text-gray-400 hover:text-gray-700 text-2xl leading-none"
+            className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
             aria-label="סגור"
           >
             ×
@@ -3852,10 +4427,10 @@ function HooksModal({ claudeHome, onOpenSettings, onClose }: HooksModalProps) {
             </div>
           )}
           {hooks == null && !loadError && (
-            <div className="text-sm text-gray-500">טוען הגדרות…</div>
+            <div className="text-sm text-fg-2">טוען הגדרות…</div>
           )}
           {hooks != null && configured.length === 0 && (
-            <div className="text-sm text-gray-500">
+            <div className="text-sm text-fg-2">
               <p>אין hooks מוגדרים ב-{' '}
                 <span dir="ltr" className="font-mono text-xs">
                   {settingsPath}
@@ -3867,7 +4442,7 @@ function HooksModal({ claudeHome, onOpenSettings, onClose }: HooksModalProps) {
                 שימוש בכלי, התחלת סשן, סיום סשן וכו׳. הוסף שדה{' '}
                 <code dir="ltr">hooks</code> ל-settings.json עם מבנה כמו:
               </p>
-              <pre dir="ltr" className="text-[11px] font-mono bg-gray-50 border border-gray-200 rounded p-2 mt-2 overflow-x-auto">
+              <pre dir="ltr" className="text-[11px] font-mono bg-surface-1 border border-default rounded p-2 mt-2 overflow-x-auto">
 {`"hooks": {
   "PostToolUse": [{
     "matcher": "Edit",
@@ -3881,32 +4456,32 @@ function HooksModal({ claudeHome, onOpenSettings, onClose }: HooksModalProps) {
             <div className="text-sm space-y-3">
               {configured.map(([event, matchers]) => (
                 <section key={event}>
-                  <h3 className="text-xs font-semibold text-gray-700 uppercase tracking-wide mb-1" dir="ltr">
+                  <h3 className="text-xs font-semibold text-fg-1 uppercase tracking-wide mb-1" dir="ltr">
                     {event}{' '}
-                    <span className="text-gray-400 normal-case font-normal">
+                    <span className="text-fg-3 normal-case font-normal">
                       ({matchers.length} {matchers.length === 1 ? 'matcher' : 'matchers'})
                     </span>
                   </h3>
-                  <div className="border border-gray-200 rounded">
+                  <div className="border border-default rounded">
                     {matchers.map((m, i) => (
                       <div
                         key={i}
-                        className="px-3 py-2 border-b border-gray-100 last:border-b-0"
+                        className="px-3 py-2 border-b border-default last:border-b-0"
                       >
                         <div className="flex items-baseline gap-2">
-                          <span className="text-[11px] text-gray-500 shrink-0">matcher:</span>
+                          <span className="text-[11px] text-fg-2 shrink-0">matcher:</span>
                           <span
                             dir="ltr"
-                            className="font-mono text-xs text-gray-800 truncate"
+                            className="font-mono text-xs text-fg-1 truncate"
                           >
                             {m.matcher ?? '*'}
                           </span>
                         </div>
-                        <div className="text-[11px] text-gray-500 mt-1" dir="ltr">
+                        <div className="text-[11px] text-fg-2 mt-1" dir="ltr">
                           {(m.hooks ?? []).map((h, j) => (
                             <div key={j} className="truncate">
-                              <span className="text-gray-400">{h.type ?? 'command'}:</span>{' '}
-                              <span className="font-mono text-gray-700">
+                              <span className="text-fg-3">{h.type ?? 'command'}:</span>{' '}
+                              <span className="font-mono text-fg-1">
                                 {h.command ?? h.prompt ?? '(no body)'}
                               </span>
                             </div>
@@ -3920,8 +4495,8 @@ function HooksModal({ claudeHome, onOpenSettings, onClose }: HooksModalProps) {
             </div>
           )}
         </div>
-        <div className="px-6 py-2 border-t border-gray-200 bg-gray-50 flex items-center justify-between">
-          <span className="text-[11px] text-gray-500" dir="ltr">
+        <div className="px-6 py-2 border-t border-default bg-surface-1 flex items-center justify-between">
+          <span className="text-[11px] text-fg-2" dir="ltr">
             {settingsPath}
           </span>
           <button
@@ -4081,16 +4656,16 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-xl w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden flex flex-col max-h-[90vh]"
+        className="max-w-xl w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden flex flex-col max-h-[90vh]"
       >
-        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-gray-900">
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-fg-1">
             ✨ סוכן חדש
           </h2>
           <button
             onClick={onClose}
             disabled={busy}
-            className="text-gray-400 hover:text-gray-700 text-2xl leading-none disabled:opacity-50"
+            className="text-fg-3 hover:text-fg-1 text-2xl leading-none disabled:opacity-50"
             aria-label="סגור"
           >
             ×
@@ -4098,7 +4673,7 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
         </div>
         <div className="px-6 py-3 overflow-y-auto flex-1 space-y-3">
           <label className="block">
-            <span className="text-xs text-gray-600 block mb-1">
+            <span className="text-xs text-fg-2 block mb-1">
               שם (אותיות קטנות ומקפים בלבד) <span className="text-red-500">*</span>
             </span>
             <input
@@ -4108,7 +4683,7 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
               onChange={(e) => setName(e.target.value)}
               disabled={busy}
               placeholder="code-reviewer"
-              className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-sm font-mono focus:border-blue-500 focus:outline-none disabled:bg-gray-50"
+              className="w-full border border-strong rounded-lg px-3 py-1.5 text-sm font-mono focus:border-blue-500 focus:outline-none disabled:bg-surface-1"
             />
             {name && !nameValid && (
               <span className="text-[11px] text-red-600 mt-1 block">
@@ -4117,9 +4692,9 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
             )}
           </label>
           <label className="block">
-            <span className="text-xs text-gray-600 block mb-1">
+            <span className="text-xs text-fg-2 block mb-1">
               תיאור <span className="text-red-500">*</span>
-              <span className="text-gray-400 mr-1">- מתי claude צריך להאציל את העבודה לסוכן הזה</span>
+              <span className="text-fg-3 mr-1">- מתי claude צריך להאציל את העבודה לסוכן הזה</span>
             </span>
             <input
               dir="auto"
@@ -4127,17 +4702,17 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
               onChange={(e) => setDescription(e.target.value)}
               disabled={busy}
               placeholder="בודק קוד מבחינת איכות, אבטחה, ומיטב הפרקטיקות"
-              className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-gray-50"
+              className="w-full border border-strong rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-surface-1"
             />
           </label>
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
-              <span className="text-xs text-gray-600 block mb-1">מודל</span>
+              <span className="text-xs text-fg-2 block mb-1">מודל</span>
               <select
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
                 disabled={busy}
-                className="w-full border border-gray-300 rounded-lg px-2 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-gray-50"
+                className="w-full border border-strong rounded-lg px-2 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-surface-1"
               >
                 {AGENT_MODEL_CHOICES.map((c) => (
                   <option key={c.value} value={c.value}>
@@ -4147,12 +4722,12 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
               </select>
             </label>
             <label className="block">
-              <span className="text-xs text-gray-600 block mb-1">צבע (לא חובה)</span>
+              <span className="text-xs text-fg-2 block mb-1">צבע (לא חובה)</span>
               <select
                 value={color}
                 onChange={(e) => setColor(e.target.value)}
                 disabled={busy}
-                className="w-full border border-gray-300 rounded-lg px-2 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-gray-50"
+                className="w-full border border-strong rounded-lg px-2 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-surface-1"
               >
                 {AGENT_COLOR_CHOICES.map((c) => (
                   <option key={c.value} value={c.value}>
@@ -4163,7 +4738,7 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
             </label>
           </div>
           <label className="block">
-            <span className="text-xs text-gray-600 block mb-1">
+            <span className="text-xs text-fg-2 block mb-1">
               כלים (לא חובה - ריק = יורש את כל הכלים)
             </span>
             <input
@@ -4172,16 +4747,16 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
               onChange={(e) => setTools(e.target.value)}
               disabled={busy}
               placeholder="Read, Glob, Grep, Edit"
-              className="w-full border border-gray-300 rounded-lg px-3 py-1.5 text-sm font-mono focus:border-blue-500 focus:outline-none disabled:bg-gray-50"
+              className="w-full border border-strong rounded-lg px-3 py-1.5 text-sm font-mono focus:border-blue-500 focus:outline-none disabled:bg-surface-1"
             />
-            <span className="text-[11px] text-gray-400 mt-1 block">
+            <span className="text-[11px] text-fg-3 mt-1 block">
               דוגמאות שכיחות: Read, Write, Edit, Glob, Grep, Bash, WebFetch, WebSearch, Skill, Agent
             </span>
           </label>
           <label className="block">
-            <span className="text-xs text-gray-600 block mb-1">
+            <span className="text-xs text-fg-2 block mb-1">
               הנחיות מערכת <span className="text-red-500">*</span>
-              <span className="text-gray-400 mr-1">- הנחיות הסוכן (גוף הקובץ)</span>
+              <span className="text-fg-3 mr-1">- הנחיות הסוכן (גוף הקובץ)</span>
             </span>
             <textarea
               dir="auto"
@@ -4190,7 +4765,7 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
               disabled={busy}
               rows={8}
               placeholder="אתה סוקר קוד. כאשר אתה מופעל, נתח את הקוד וספק משוב ספציפי וניתן ליישום בנושאי איכות, אבטחה, ומיטב הפרקטיקות..."
-              className="w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:border-blue-500 focus:outline-none resize-none disabled:bg-gray-50"
+              className="w-full border border-strong rounded-lg px-3 py-2 text-sm focus:border-blue-500 focus:outline-none resize-none disabled:bg-surface-1"
             />
           </label>
           {error && (
@@ -4199,18 +4774,18 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
             </div>
           )}
         </div>
-        <div className="px-6 py-3 border-t border-gray-200 bg-gray-50 flex justify-start gap-2">
+        <div className="px-6 py-3 border-t border-default bg-surface-1 flex justify-start gap-2">
           <button
             onClick={onClose}
             disabled={busy}
-            className="text-sm px-4 py-1.5 rounded-lg border border-gray-300 hover:bg-white disabled:opacity-50"
+            className="text-sm px-4 py-1.5 rounded-lg border border-strong hover:bg-surface-0 disabled:opacity-50"
           >
             ביטול
           </button>
           <button
             onClick={handleSave}
             disabled={!canSave}
-            className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-gray-300"
+            className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-border-strong"
           >
             {busy ? 'שומר…' : 'צור סוכן'}
           </button>
@@ -4325,15 +4900,15 @@ function AgentsEditorModal({
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-xl w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden flex flex-col max-h-[80vh]"
+        className="max-w-xl w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden flex flex-col max-h-[80vh]"
       >
-        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-gray-900">
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-fg-1">
             🤖 סוכנים מותאמים · /agents-editor
           </h2>
           <button
             onClick={onClose}
-            className="text-gray-400 hover:text-gray-700 text-2xl leading-none"
+            className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
             aria-label="סגור"
           >
             ×
@@ -4357,7 +4932,7 @@ function AgentsEditorModal({
           )}
           {agents != null && agents.length > 0 && (
             <section className="mb-4">
-              <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-1">
+              <h3 className="text-xs font-semibold text-fg-2 uppercase tracking-wide mb-1">
                 שלך (~/.claude/agents/)
               </h3>
               <div className="text-sm">
@@ -4366,13 +4941,13 @@ function AgentsEditorModal({
                     key={a.path}
                     type="button"
                     onClick={() => pickAgent(a)}
-                    className="w-full text-right flex items-center gap-3 px-3 py-2 rounded border border-transparent hover:bg-gray-50 hover:border-gray-200"
+                    className="w-full text-right flex items-center gap-3 px-3 py-2 rounded border border-transparent hover:bg-surface-1 hover:border-default"
                   >
                     <span aria-hidden>{a.is_dir ? '📁' : '📄'}</span>
-                    <span className="font-mono text-gray-800" dir="ltr">
+                    <span className="font-mono text-fg-1" dir="ltr">
                       {a.name}
                     </span>
-                    <span className="ml-auto text-[11px] text-gray-400" dir="ltr">
+                    <span className="ml-auto text-[11px] text-fg-3" dir="ltr">
                       {a.is_dir ? 'folder' : a.name.split('.').pop() ?? ''}
                     </span>
                   </button>
@@ -4381,7 +4956,7 @@ function AgentsEditorModal({
             </section>
           )}
           {agents != null && agents.length === 0 && (
-            <div className="text-sm text-gray-500 mb-3">
+            <div className="text-sm text-fg-2 mb-3">
               אין עדיין סוכנים מותאמים שלך. השתמש בכפתור "צור סוכן חדש" למעלה, או הוסף קובץ ידני ב-{' '}
               <span dir="ltr" className="font-mono text-xs">
                 {agentsDir}
@@ -4390,27 +4965,27 @@ function AgentsEditorModal({
             </div>
           )}
           {agents == null && !loadError && (
-            <div className="text-sm text-gray-500">טוען רשימת סוכנים…</div>
+            <div className="text-sm text-fg-2">טוען רשימת סוכנים…</div>
           )}
           {liveAgents && liveAgents.length > 0 && (
             <section>
-              <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-1">
+              <h3 className="text-xs font-semibold text-fg-2 uppercase tracking-wide mb-1">
                 פעילים בשיחה (פלאגינים / מובנים)
               </h3>
-              <p className="text-[11px] text-gray-400 mb-2">
+              <p className="text-[11px] text-fg-3 mb-2">
                 סוכנים שמופיעים בהודעת ה-init של claude. שמורים לקריאה בלבד מהמודל הזה - לעריכה, השתמש בפלאגין/הסקריפט שמספק אותם.
               </p>
               <div className="text-sm">
                 {liveAgents.map((name) => (
                   <div
                     key={name}
-                    className="flex items-center gap-3 px-3 py-1.5 rounded border-b border-gray-100 last:border-b-0"
+                    className="flex items-center gap-3 px-3 py-1.5 rounded border-b border-default last:border-b-0"
                   >
                     <span aria-hidden>🤖</span>
-                    <span className="font-mono text-gray-700" dir="ltr">
+                    <span className="font-mono text-fg-1" dir="ltr">
                       {name}
                     </span>
-                    <span className="ml-auto text-[11px] text-gray-400" dir="ltr">
+                    <span className="ml-auto text-[11px] text-fg-3" dir="ltr">
                       {name.includes(':') ? 'plugin' : 'built-in'}
                     </span>
                   </div>
@@ -4419,7 +4994,7 @@ function AgentsEditorModal({
             </section>
           )}
         </div>
-        <div className="px-6 py-2 border-t border-gray-200 bg-gray-50 text-xs text-gray-500 text-center">
+        <div className="px-6 py-2 border-t border-default bg-surface-1 text-xs text-fg-2 text-center">
           לחיצה על סוכן שלך תפתח אותו לעריכה. claude יזהה סוכנים חדשים בשיחה הבאה.
         </div>
       </div>
@@ -4507,15 +5082,15 @@ function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: Plugi
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-xl w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden flex flex-col max-h-[80vh]"
+        className="max-w-xl w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden flex flex-col max-h-[80vh]"
       >
-        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-gray-900">
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-fg-1">
             🧩 פלאגינים מותקנים · /plugin
           </h2>
           <button
             onClick={onClose}
-            className="text-gray-400 hover:text-gray-700 text-2xl leading-none"
+            className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
             aria-label="סגור"
           >
             ×
@@ -4528,7 +5103,7 @@ function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: Plugi
             </div>
           )}
           {content == null && !loadError && (
-            <div className="text-sm text-gray-500">טוען…</div>
+            <div className="text-sm text-fg-2">טוען…</div>
           )}
           {parseErr && (
             <div className="text-amber-700 bg-amber-50 border border-amber-200 rounded px-3 py-2 text-xs whitespace-pre-wrap mb-3">
@@ -4536,7 +5111,7 @@ function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: Plugi
             </div>
           )}
           {parsed && Object.keys(parsed).length === 0 && (
-            <div className="text-sm text-gray-500">
+            <div className="text-sm text-fg-2">
               אין פלאגינים מותקנים.
             </div>
           )}
@@ -4545,13 +5120,13 @@ function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: Plugi
               {Object.entries(parsed).map(([name, info]) => (
                 <div
                   key={name}
-                  className="flex items-center gap-3 px-3 py-2 rounded border-b border-gray-100 last:border-b-0"
+                  className="flex items-center gap-3 px-3 py-2 rounded border-b border-default last:border-b-0"
                 >
                   <span aria-hidden>🧩</span>
-                  <span className="font-mono text-gray-800" dir="ltr">
+                  <span className="font-mono text-fg-1" dir="ltr">
                     {name}
                   </span>
-                  <span className="ml-auto text-[11px] text-gray-400 font-mono" dir="ltr">
+                  <span className="ml-auto text-[11px] text-fg-3 font-mono" dir="ltr">
                     {typeof info === 'object' && info !== null
                       ? `${Object.keys(info as Record<string, unknown>).length} fields`
                       : String(info)}
@@ -4561,13 +5136,13 @@ function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: Plugi
             </div>
           )}
           {content && !parsed && !parseErr && (
-            <pre dir="ltr" className="text-[11px] font-mono whitespace-pre-wrap text-gray-700">
+            <pre dir="ltr" className="text-[11px] font-mono whitespace-pre-wrap text-fg-1">
               {content}
             </pre>
           )}
         </div>
-        <div className="px-6 py-2 border-t border-gray-200 bg-gray-50 flex items-center justify-between">
-          <span className="text-xs text-gray-500" dir="ltr">
+        <div className="px-6 py-2 border-t border-default bg-surface-1 flex items-center justify-between">
+          <span className="text-xs text-fg-2" dir="ltr">
             {installedFile}
           </span>
           <div className="flex gap-2">
@@ -4578,7 +5153,7 @@ function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: Plugi
                 console.info('[glyph plugin] reveal folder', { path: pluginsDir })
                 onRevealFolder(pluginsDir)
               }}
-              className="text-xs px-3 py-1 rounded border border-gray-300 hover:bg-gray-100"
+              className="text-xs px-3 py-1 rounded border border-strong hover:bg-surface-2"
             >
               פתח תיקייה
             </button>
@@ -4736,15 +5311,15 @@ function ResumePickerModal({
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-2xl w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden flex flex-col max-h-[80vh]"
+        className="max-w-2xl w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden flex flex-col max-h-[80vh]"
       >
-        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-gray-900">
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-fg-1">
             ↻ שיחות סגורות · /resume
           </h2>
           <button
             onClick={onClose}
-            className="text-gray-400 hover:text-gray-700 text-2xl leading-none"
+            className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
             aria-label="סגור"
           >
             ×
@@ -4752,7 +5327,7 @@ function ResumePickerModal({
         </div>
         <div className="px-6 py-3 overflow-y-auto flex-1">
           {sorted.length === 0 && claudeOnly.length === 0 && (
-            <div className="text-sm text-gray-500 py-6 text-center">
+            <div className="text-sm text-fg-2 py-6 text-center">
               <p>אין עדיין שיחות בארכיון.</p>
               <p className="text-xs mt-2">
                 שיחות נארכבות אוטומטית כשסוגרים טאב שיש לו היסטוריה של claude.
@@ -4766,14 +5341,14 @@ function ResumePickerModal({
           )}
           {sorted.length > 0 && (
             <>
-              <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-2">
+              <h3 className="text-xs font-semibold text-fg-2 uppercase tracking-wide mb-2">
                 ארכיון Glyph (היסטוריה מלאה)
               </h3>
               <div className="text-sm">
                 {sorted.map((entry) => (
                 <div
                   key={entry.uid}
-                  className="border border-gray-200 rounded-lg mb-2 hover:bg-gray-50"
+                  className="border border-default rounded-lg mb-2 hover:bg-surface-1"
                 >
                   <button
                     type="button"
@@ -4790,25 +5365,25 @@ function ResumePickerModal({
                   >
                     <div className="flex items-baseline justify-between gap-3">
                       <span
-                        className="font-medium text-gray-900 truncate"
+                        className="font-medium text-fg-1 truncate"
                         dir="auto"
                       >
                         {entry.title}
                       </span>
                       <span
                         dir="ltr"
-                        className="text-[11px] text-gray-400 font-mono shrink-0"
+                        className="text-[11px] text-fg-3 font-mono shrink-0"
                       >
                         {formatArchivedAt(entry.archivedAt)}
                       </span>
                     </div>
                     <div
-                      className="text-xs text-gray-600 mt-1 truncate"
+                      className="text-xs text-fg-2 mt-1 truncate"
                       dir="auto"
                     >
                       {previewOf(entry)}
                     </div>
-                    <div className="text-[11px] text-gray-400 mt-1 flex items-center gap-3" dir="ltr">
+                    <div className="text-[11px] text-fg-3 mt-1 flex items-center gap-3" dir="ltr">
                       <span>{entry.messages.length} msg</span>
                       <span>·</span>
                       <span>{entry.model}</span>
@@ -4833,7 +5408,7 @@ function ResumePickerModal({
                         console.info('[glyph resume] forget', { uid: entry.uid })
                         onForget(entry.uid)
                       }}
-                      className="text-[11px] text-gray-400 hover:text-red-600"
+                      className="text-[11px] text-fg-3 hover:text-red-600"
                     >
                       שכח
                     </button>
@@ -4845,10 +5420,10 @@ function ResumePickerModal({
           )}
           {claudeOnly.length > 0 && (
             <div className={sorted.length > 0 ? 'mt-5' : ''}>
-              <h3 className="text-xs font-semibold text-gray-500 uppercase tracking-wide mb-2">
+              <h3 className="text-xs font-semibold text-fg-2 uppercase tracking-wide mb-2">
                 סשנים של claude (ללא היסטוריה ב-Glyph)
               </h3>
-              <p className="text-[11px] text-gray-400 mb-2">
+              <p className="text-[11px] text-fg-3 mb-2">
                 סשנים שהתחלת מחוץ ל-Glyph. לחיצה תפתח טאב חדש שמשתמש ב--resume - claude יודע את ההקשר בצד שלו, אבל ההודעות הקודמות לא יוצגו ב-Glyph כי לא ראינו אותן.
               </p>
               <div className="text-sm">
@@ -4865,23 +5440,23 @@ function ResumePickerModal({
                       })
                       onResumeClaude(entry)
                     }}
-                    className="w-full text-right border border-gray-200 rounded-lg mb-2 p-3 hover:bg-gray-50 hover:border-gray-300"
+                    className="w-full text-right border border-default rounded-lg mb-2 p-3 hover:bg-surface-1 hover:border-strong"
                   >
                     <div className="flex items-baseline justify-between gap-3">
                       <span
                         dir="ltr"
-                        className="font-mono text-xs text-gray-700 truncate"
+                        className="font-mono text-xs text-fg-1 truncate"
                       >
                         {entry.cwd ?? '(unknown workspace)'}
                       </span>
                       <span
                         dir="ltr"
-                        className="text-[11px] text-gray-400 font-mono shrink-0"
+                        className="text-[11px] text-fg-3 font-mono shrink-0"
                       >
                         {formatHebrewDate(entry.startedAt ?? null)}
                       </span>
                     </div>
-                    <div className="text-[11px] text-gray-400 mt-1 flex items-center gap-3" dir="ltr">
+                    <div className="text-[11px] text-fg-3 mt-1 flex items-center gap-3" dir="ltr">
                       <span className="font-mono">
                         {entry.sessionId?.slice(0, 8) ?? '-'}
                       </span>
@@ -4910,10 +5485,10 @@ function ResumePickerModal({
             </div>
           )}
           {claudeSessions == null && !claudeLoadError && sorted.length > 0 && (
-            <div className="text-xs text-gray-400 mt-3 text-center">טוען גם סשנים של claude…</div>
+            <div className="text-xs text-fg-3 mt-3 text-center">טוען גם סשנים של claude…</div>
           )}
         </div>
-        <div className="px-6 py-2 border-t border-gray-200 bg-gray-50 text-xs text-gray-500 text-center">
+        <div className="px-6 py-2 border-t border-default bg-surface-1 text-xs text-fg-2 text-center">
           בחירה תפתח טאב חדש - claude ימשיך את הסשן עם --resume.
         </div>
       </div>
@@ -4979,29 +5554,29 @@ function StatuslineModal({ current, onChange, onClose }: StatuslineModalProps) {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="max-w-lg w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden"
+        className="max-w-lg w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden"
       >
-        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-gray-900">
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-fg-1">
             {tr('statusBar.title')}
           </h2>
           <button
             onClick={onClose}
-            className="text-gray-400 hover:text-gray-700 text-2xl leading-none"
+            className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
             aria-label={tr('statusBar.closeAria')}
           >
             ×
           </button>
         </div>
         <div className="px-6 py-3">
-          <p className="text-xs text-gray-500 mb-3">
+          <p className="text-xs text-fg-2 mb-3">
             {tr('statusBar.intro')}
           </p>
           <div className="text-sm">
             {rows.map((row) => (
               <label
                 key={row.key}
-                className="flex items-center gap-3 py-2 border-b border-gray-100 last:border-b-0 cursor-pointer hover:bg-gray-50 px-2 -mx-2 rounded"
+                className="flex items-center gap-3 py-2 border-b border-default last:border-b-0 cursor-pointer hover:bg-surface-1 px-2 -mx-2 rounded"
               >
                 <input
                   type="checkbox"
@@ -5009,10 +5584,10 @@ function StatuslineModal({ current, onChange, onClose }: StatuslineModalProps) {
                   onChange={() => toggle(row.key)}
                   className="w-4 h-4"
                 />
-                <span className="flex-1 text-gray-800">{row.label}</span>
+                <span className="flex-1 text-fg-1">{row.label}</span>
                 <span
                   dir="ltr"
-                  className="font-mono text-xs text-gray-400 shrink-0"
+                  className="font-mono text-xs text-fg-3 shrink-0"
                 >
                   {row.sample}
                 </span>
@@ -5020,7 +5595,7 @@ function StatuslineModal({ current, onChange, onClose }: StatuslineModalProps) {
             ))}
           </div>
         </div>
-        <div className="px-6 py-3 border-t border-gray-200 bg-gray-50 flex justify-end">
+        <div className="px-6 py-3 border-t border-default bg-surface-1 flex justify-end">
           <button
             onClick={onClose}
             className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700"
@@ -5094,13 +5669,13 @@ function QuickPicker({ title, options, current, onSelect, onClose }: QuickPicker
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-md w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden"
+        className="max-w-md w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden"
       >
-        <div className="px-6 py-3 border-b border-gray-200 flex items-center justify-between">
-          <h2 className="text-base font-semibold text-gray-900">{title}</h2>
+        <div className="px-6 py-3 border-b border-default flex items-center justify-between">
+          <h2 className="text-base font-semibold text-fg-1">{title}</h2>
           <button
             onClick={onClose}
-            className="text-gray-400 hover:text-gray-700 text-xl leading-none"
+            className="text-fg-3 hover:text-fg-1 text-xl leading-none"
             aria-label="סגור"
           >
             ×
@@ -5119,13 +5694,13 @@ function QuickPicker({ title, options, current, onSelect, onClose }: QuickPicker
                 onMouseEnter={() => setIdx(i)}
                 onClick={() => onSelect(opt.value)}
                 className={`w-full text-right px-4 py-2 text-sm flex items-center gap-3 ${
-                  isFocused ? 'bg-blue-50 dark:bg-blue-900/40' : 'hover:bg-gray-50'
+                  isFocused ? 'bg-blue-50 dark:bg-blue-900/40' : 'hover:bg-surface-1'
                 }`}
               >
                 <span className="flex-1">
-                  <span className="font-medium text-gray-900">{opt.label}</span>
+                  <span className="font-medium text-fg-1">{opt.label}</span>
                   {opt.description && (
-                    <span className="block text-[11px] text-gray-500 mt-0.5">
+                    <span className="block text-[11px] text-fg-2 mt-0.5">
                       {opt.description}
                     </span>
                   )}
@@ -5176,9 +5751,9 @@ function NoticeBubble({
   let offset = 0
   return (
     <div dir="rtl" className="flex justify-center">
-      <div className="max-w-2xl w-full rounded-xl bg-gray-100 border border-gray-200 px-4 py-2.5 text-[13px] leading-relaxed text-gray-700">
+      <div className="max-w-2xl w-full rounded-xl bg-surface-2 border border-default px-4 py-2.5 text-[13px] leading-relaxed text-fg-1">
         <div className="flex items-start gap-2">
-          <span className="text-gray-400 select-none shrink-0" aria-hidden>
+          <span className="text-fg-3 select-none shrink-0" aria-hidden>
             ℹ
           </span>
           <div className="flex-1 min-w-0">
@@ -5261,10 +5836,10 @@ function DiffBubble({
   const leadingTrim = diff.output.length - diff.output.trimStart().length
   const classifyLine = (line: string): { className: string; label: string } => {
     if (line.startsWith('diff --git ') || line.startsWith('index ')) {
-      return { className: 'text-gray-500 font-semibold', label: 'header' }
+      return { className: 'text-fg-2 font-semibold', label: 'header' }
     }
     if (line.startsWith('--- ') || line.startsWith('+++ ')) {
-      return { className: 'text-gray-700 font-semibold', label: 'filename' }
+      return { className: 'text-fg-1 font-semibold', label: 'filename' }
     }
     if (line.startsWith('@@')) {
       return { className: 'text-blue-600 bg-blue-50', label: 'hunk' }
@@ -5275,7 +5850,7 @@ function DiffBubble({
     if (line.startsWith('-')) {
       return { className: 'text-red-700 bg-red-50', label: 'remove' }
     }
-    return { className: 'text-gray-700', label: 'context' }
+    return { className: 'text-fg-1', label: 'context' }
   }
   // Truncate excessively long diffs to keep the bubble usable; full content
   // is preserved in message.diff.output for copy-to-clipboard.
@@ -5287,12 +5862,12 @@ function DiffBubble({
   }
   return (
     <div dir="ltr" className="flex justify-center">
-      <div className="max-w-3xl w-full rounded-xl border border-gray-200 bg-white overflow-hidden">
+      <div className="max-w-3xl w-full rounded-xl border border-default bg-surface-0 overflow-hidden">
         <div
           dir="rtl"
-          className="px-3 py-2 border-b border-gray-200 bg-gray-50 flex items-center justify-between text-xs"
+          className="px-3 py-2 border-b border-default bg-surface-1 flex items-center justify-between text-xs"
         >
-          <span className="font-mono text-gray-600" dir="ltr">
+          <span className="font-mono text-fg-2" dir="ltr">
             ${' '}
             <HighlightedText
               text={diff.command}
@@ -5311,7 +5886,7 @@ function DiffBubble({
             )}
             <button
               onClick={copy}
-              className="text-gray-500 hover:text-gray-800 text-xs px-2 py-0.5 rounded border border-gray-200 bg-white hover:bg-gray-50"
+              className="text-fg-2 hover:text-fg-1 text-xs px-2 py-0.5 rounded border border-default bg-surface-0 hover:bg-surface-1"
               title="העתק את כל הפלט"
             >
               העתק
@@ -5348,13 +5923,13 @@ function DiffBubble({
               })
             })()}
             {truncated && (
-              <div className="px-3 py-2 text-gray-500 italic">
+              <div className="px-3 py-2 text-fg-2 italic">
                 … ({lines.length - MAX_LINES} שורות נוספות חתוכות - לחץ "העתק" לפלט המלא)
               </div>
             )}
           </pre>
         ) : (
-          <div className="px-4 py-3 text-sm text-gray-500" dir="rtl">
+          <div className="px-4 py-3 text-sm text-fg-2" dir="rtl">
             {diff.exitCode === 0
               ? 'אין שינויים לא מקומיים בעץ העבודה.'
               : 'הפקודה נכשלה - בדוק את שורת הסטטוס.'}
@@ -5452,13 +6027,13 @@ function ShellBubble({
       : `${(shell.durationMs / 1000).toFixed(2)} s`
   return (
     <div dir="ltr" className="flex justify-center">
-      <div className="max-w-3xl w-full rounded-xl border border-gray-200 bg-white overflow-hidden">
+      <div className="max-w-3xl w-full rounded-xl border border-default bg-surface-0 overflow-hidden">
         <div
           dir="rtl"
-          className="px-3 py-2 border-b border-gray-200 bg-gray-50 flex items-center justify-between gap-3 text-xs"
+          className="px-3 py-2 border-b border-default bg-surface-1 flex items-center justify-between gap-3 text-xs"
         >
           <span
-            className="font-mono text-gray-700 truncate min-w-0"
+            className="font-mono text-fg-1 truncate min-w-0"
             dir="ltr"
             title={shell.command}
           >
@@ -5477,7 +6052,7 @@ function ShellBubble({
                 this, "15 ms" rendered as "ms 15" because EN-then-L in an RTL
                 paragraph gets visually flipped. Locking the embedding to LTR
                 keeps the source order. */}
-            <span dir="ltr" className="text-gray-400 font-mono">
+            <span dir="ltr" className="text-fg-3 font-mono">
               {durationLabel}
             </span>
             {shell.timedOut ? (
@@ -5501,7 +6076,7 @@ function ShellBubble({
                 ✓ נשלח לקלוד
               </span>
             ) : (
-              <label className="flex items-center gap-1 text-gray-600 cursor-pointer select-none">
+              <label className="flex items-center gap-1 text-fg-2 cursor-pointer select-none">
                 <input
                   type="checkbox"
                   className="w-3 h-3 cursor-pointer"
@@ -5513,7 +6088,7 @@ function ShellBubble({
             )}
             <button
               onClick={copy}
-              className="text-gray-500 hover:text-gray-800 text-xs px-2 py-0.5 rounded border border-gray-200 bg-white hover:bg-gray-50"
+              className="text-fg-2 hover:text-fg-1 text-xs px-2 py-0.5 rounded border border-default bg-surface-0 hover:bg-surface-1"
               title="העתק את כל הפלט"
             >
               העתק
@@ -5534,7 +6109,7 @@ function ShellBubble({
                   return (
                     <div
                       key={`o${i}`}
-                      className="px-3 text-gray-800 whitespace-pre"
+                      className="px-3 text-fg-1 whitespace-pre"
                     >
                       {line ? (
                         <HighlightedText
@@ -5553,12 +6128,12 @@ function ShellBubble({
                 })
               })()}
             {hasStdout && outDisplay.cut > 0 && (
-              <div className="px-3 py-1 text-gray-500 italic">
+              <div className="px-3 py-1 text-fg-2 italic">
                 … ({outDisplay.cut} שורות נוספות חתוכות - לחץ "העתק" לפלט המלא)
               </div>
             )}
             {hasStderr && hasStdout && (
-              <div className="px-3 py-1 text-gray-400 border-t border-gray-100">
+              <div className="px-3 py-1 text-fg-3 border-t border-default">
                 ─ stderr ─
               </div>
             )}
@@ -5595,13 +6170,13 @@ function ShellBubble({
               </div>
             )}
             {(shell.truncatedStdout || shell.truncatedStderr) && (
-              <div className="px-3 py-2 text-gray-500 italic border-t border-gray-100">
+              <div className="px-3 py-2 text-fg-2 italic border-t border-default">
                 ⚠ הפלט המקורי קוצץ ב-backend ל-256 KiB כדי להגן על הזיכרון. הצגנו את הסוף.
               </div>
             )}
           </pre>
         ) : (
-          <div className="px-4 py-3 text-sm text-gray-500" dir="rtl">
+          <div className="px-4 py-3 text-sm text-fg-2" dir="rtl">
             {shell.exitCode === 0
               ? 'הפקודה רצה בהצלחה ולא הדפיסה דבר.'
               : `הפקודה הסתיימה עם exit ${shell.exitCode} ללא פלט.`}
@@ -5785,7 +6360,7 @@ function TabStrip({
   return (
     <div
       dir="rtl"
-      className="flex items-stretch bg-gray-100 border-b border-gray-200 overflow-x-auto"
+      className="flex items-stretch bg-surface-2 border-b border-default overflow-x-auto"
     >
       {sessions.map((s) => {
         const isActive = s.uid === activeUid
@@ -6008,10 +6583,10 @@ function TabStrip({
                   }
                 : null),
             }}
-            className={`group cursor-pointer flex items-center gap-2 px-3 py-2 border-l border-gray-200 text-sm shrink-0 max-w-[220px] ${
+            className={`group cursor-pointer flex items-center gap-2 px-3 py-2 border-l border-default text-sm shrink-0 max-w-[220px] ${
               isActive
-                ? 'bg-white text-gray-900'
-                : 'text-gray-600 hover:bg-gray-50'
+                ? 'bg-surface-0 text-fg-1'
+                : 'text-fg-2 hover:bg-surface-1'
             } ${!stripeColor && isBypass ? 'border-t-2 border-t-red-500' : ''} ${
               dropTargetUid === s.uid ? 'bg-blue-50 dark:bg-blue-900/40' : ''
             }`}
@@ -6045,7 +6620,7 @@ function TabStrip({
             {s.muted && (
               <span
                 title="השיחה הזו מושתקת"
-                className="text-gray-400 text-xs shrink-0 leading-none"
+                className="text-fg-3 text-xs shrink-0 leading-none"
                 aria-label="מושתק"
               >
                 🔕
@@ -6087,7 +6662,7 @@ function TabStrip({
         // border-l → border-s so the divider lands on the inline-start
         // edge of the "+ New chat" button in both Hebrew (right) and
         // English (left).
-        className="px-3 py-2 text-gray-500 hover:text-gray-900 hover:bg-gray-50 border-s border-gray-200 text-sm"
+        className="px-3 py-2 text-fg-2 hover:text-fg-1 hover:bg-surface-1 border-s border-default text-sm"
         aria-label={tr('tabs.newTabAria')}
       >
         {tr('tabs.newTab')}
@@ -6155,13 +6730,13 @@ function ColorPickerModal({ title, current, onSelect, onClose }: ColorPickerModa
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-sm w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden"
+        className="max-w-sm w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden"
       >
-        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-gray-900">🎨 {title}</h2>
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-fg-1">🎨 {title}</h2>
           <button
             onClick={onClose}
-            className="text-gray-400 hover:text-gray-700 text-2xl leading-none"
+            className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
             aria-label="סגור"
           >
             ×
@@ -6177,7 +6752,7 @@ function ColorPickerModal({ title, current, onSelect, onClose }: ColorPickerModa
                 console.info('[glyph colorpicker] value changed', { value: e.target.value })
                 setValue(e.target.value)
               }}
-              className="w-16 h-16 rounded cursor-pointer border border-gray-300"
+              className="w-16 h-16 rounded cursor-pointer border border-strong"
               aria-label="בורר צבע RGB"
             />
             <div className="flex-1">
@@ -6185,18 +6760,18 @@ function ColorPickerModal({ title, current, onSelect, onClose }: ColorPickerModa
                 dir="ltr"
                 value={value}
                 onChange={(e) => setValue(e.target.value)}
-                className="w-full font-mono text-sm border border-gray-300 rounded-lg px-3 py-1.5 focus:border-blue-500 focus:outline-none"
+                className="w-full font-mono text-sm border border-strong rounded-lg px-3 py-1.5 focus:border-blue-500 focus:outline-none"
                 placeholder="#3b82f6"
               />
               <div
-                className="mt-2 h-8 rounded border border-gray-200"
+                className="mt-2 h-8 rounded border border-default"
                 style={{ background: value }}
                 title="תצוגה מקדימה"
               />
             </div>
           </div>
           <div>
-            <span className="text-xs text-gray-500 block mb-1">צבעים מהירים</span>
+            <span className="text-xs text-fg-2 block mb-1">צבעים מהירים</span>
             <div className="flex flex-wrap gap-2">
               {swatches.map((c) => (
                 <button
@@ -6204,7 +6779,7 @@ function ColorPickerModal({ title, current, onSelect, onClose }: ColorPickerModa
                   type="button"
                   onClick={() => setValue(c)}
                   className={`w-7 h-7 rounded-full border-2 ${
-                    value.toLowerCase() === c ? 'border-gray-900' : 'border-gray-200'
+                    value.toLowerCase() === c ? 'border-fg-1' : 'border-default'
                   }`}
                   style={{ background: c }}
                   title={c}
@@ -6214,18 +6789,18 @@ function ColorPickerModal({ title, current, onSelect, onClose }: ColorPickerModa
             </div>
           </div>
         </div>
-        <div className="px-6 py-3 border-t border-gray-200 bg-gray-50 flex justify-between gap-2">
+        <div className="px-6 py-3 border-t border-default bg-surface-1 flex justify-between gap-2">
           <button
             type="button"
             onClick={() => onSelect(null)}
-            className="text-sm px-3 py-1.5 rounded-lg border border-gray-300 hover:bg-white text-gray-600"
+            className="text-sm px-3 py-1.5 rounded-lg border border-strong hover:bg-surface-0 text-fg-2"
           >
             הסר צבע
           </button>
           <div className="flex gap-2">
             <button
               onClick={onClose}
-              className="text-sm px-4 py-1.5 rounded-lg border border-gray-300 hover:bg-white"
+              className="text-sm px-4 py-1.5 rounded-lg border border-strong hover:bg-surface-0"
             >
               ביטול
             </button>
@@ -6284,7 +6859,7 @@ function TabRenameInput({
         if (trimmed && trimmed !== initial) onCommit(trimmed)
         else onCancel()
       }}
-      className="bg-white border border-blue-400 rounded px-1.5 py-0.5 text-sm w-32 focus:outline-none focus:border-blue-600 focus:ring-1 focus:ring-blue-500"
+      className="bg-surface-0 border border-blue-400 rounded px-1.5 py-0.5 text-sm w-32 focus:outline-none focus:border-blue-600 focus:ring-1 focus:ring-blue-500"
     />
   )
 }
@@ -6445,7 +7020,7 @@ function StatusBar({
   return (
     <header
       dir="ltr"
-      className="border-b border-gray-200 bg-white px-6 py-2 flex items-center justify-between text-sm"
+      className="border-b border-default bg-surface-0 px-6 py-2 flex items-center justify-between text-sm"
     >
       <div className="flex items-center gap-3">
         <div
@@ -6535,14 +7110,14 @@ function StatusBar({
             void openUrl(url)
           }}
           title={tr('about.madeByTitle')}
-          className="text-[11px] text-gray-400 hover:text-gray-700 hover:underline transition-colors"
+          className="text-[11px] text-fg-3 hover:text-fg-1 hover:underline transition-colors"
         >
           {tr('about.madeBy')}
         </button>
-        <span className="text-gray-400">·</span>
+        <span className="text-fg-3">·</span>
         {renaming && workspaceName ? (
           <span className="flex items-center gap-1">
-            <span aria-hidden className="text-gray-400">📁</span>
+            <span aria-hidden className="text-fg-3">📁</span>
             <input
               ref={inputRef}
               value={draft}
@@ -6562,7 +7137,7 @@ function StatusBar({
                 }
               }}
               onBlur={() => onRenameCancel()}
-              className="border border-gray-300 rounded px-1.5 py-0.5 text-sm font-mono w-48 focus:outline-none focus:border-indigo-500"
+              className="border border-strong rounded px-1.5 py-0.5 text-sm font-mono w-48 focus:outline-none focus:border-indigo-500"
             />
           </span>
         ) : (
@@ -6582,9 +7157,9 @@ function StatusBar({
                 ? `${cwd}\n(click to switch · double-click to rename · right-click for more)`
                 : 'Choose workspace'
             }
-            className="text-gray-600 hover:text-gray-900 hover:underline truncate max-w-xs flex items-center gap-1"
+            className="text-fg-2 hover:text-fg-1 hover:underline truncate max-w-xs flex items-center gap-1"
           >
-            <span aria-hidden className="text-gray-400">📁</span>
+            <span aria-hidden className="text-fg-3">📁</span>
             <span className="truncate">{workspaceName ?? 'Choose workspace…'}</span>
           </button>
         )}
@@ -6604,7 +7179,7 @@ function StatusBar({
           </button>
         )}
       </div>
-      <div className="flex items-center gap-3 text-gray-500 dark:text-gray-400 font-mono text-xs">
+      <div className="flex items-center gap-3 text-fg-2 dark:text-fg-3 font-mono text-xs">
         {/* Rich pills group - context window progress + rate limit chips.
             Rendered as standalone components (not bullet-separated text)
             so they read as visual instruments rather than fields in a
@@ -6619,11 +7194,11 @@ function StatusBar({
               title={`Context window\n${usedLabel} / ${sizeLabel} tokens (${contextUsedPct.toFixed(1)}%)`}
               className={`inline-flex items-center gap-2 rounded-full ${tier.bg} ring-1 ring-inset ${tier.ring} px-2 py-0.5`}
             >
-              <span className="text-[10px] uppercase tracking-wide text-gray-500 dark:text-gray-400">
+              <span className="text-[10px] uppercase tracking-wide text-fg-2 dark:text-fg-3">
                 ctx
               </span>
               <div
-                className="relative h-1.5 w-20 rounded-full bg-gray-200 dark:bg-gray-700 overflow-hidden"
+                className="relative h-1.5 w-20 rounded-full bg-surface-3 dark:bg-surface-3 overflow-hidden"
                 role="progressbar"
                 aria-valuenow={Math.round(contextUsedPct)}
                 aria-valuemin={0}
@@ -6649,7 +7224,7 @@ function StatusBar({
                   title={`Rolling 5-hour usage: ${fiveHour.usedPercentage.toFixed(1)}%\nResets in ${formatResetsIn(fiveHour.resetsAt)}`}
                   className={`inline-flex items-center gap-1 rounded-full ${tier.bg} ring-1 ring-inset ${tier.ring} px-2 py-0.5`}
                 >
-                  <span className="text-[10px] uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                  <span className="text-[10px] uppercase tracking-wide text-fg-2 dark:text-fg-3">
                     5h
                   </span>
                   <span className={`${tier.text} text-[11px] tabular-nums font-mono`}>
@@ -6665,7 +7240,7 @@ function StatusBar({
                   title={`Rolling 7-day usage: ${sevenDay.usedPercentage.toFixed(1)}%\nResets in ${formatResetsIn(sevenDay.resetsAt)}`}
                   className={`inline-flex items-center gap-1 rounded-full ${tier.bg} ring-1 ring-inset ${tier.ring} px-2 py-0.5`}
                 >
-                  <span className="text-[10px] uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                  <span className="text-[10px] uppercase tracking-wide text-fg-2 dark:text-fg-3">
                     7d
                   </span>
                   <span className={`${tier.text} text-[11px] tabular-nums font-mono`}>
@@ -6682,7 +7257,7 @@ function StatusBar({
         {((config.showContext && contextUsedPct != null) ||
           (config.showRateLimits && (fiveHour || sevenDay))) &&
           (config.showModel || config.showTokens || config.showCost || config.showState) && (
-            <div className="h-3 w-px bg-gray-200 dark:bg-gray-700" aria-hidden />
+            <div className="h-3 w-px bg-surface-3 dark:bg-surface-3" aria-hidden />
           )}
         {/* Build the visible segments first, then interleave separators -
             avoids a leading/trailing "·" when the first/last segment is off. */}
@@ -6719,7 +7294,7 @@ function StatusBar({
                     ? 'text-amber-600'
                     : active?.claudeSessionId
                     ? 'text-emerald-600'
-                    : 'text-gray-400'
+                    : 'text-fg-3'
                 }
               >
                 {active?.isStreaming
@@ -6758,7 +7333,7 @@ function StatusBar({
           aria-pressed={resolvedTheme === 'dark'}
           // ms-2 (margin-inline-start) replaces the previous ml-2 so the
           // gap stays on the "before" side regardless of UI direction.
-          className="ms-2 w-6 h-6 rounded-full border border-gray-300 text-gray-500 hover:text-gray-900 hover:bg-gray-50 flex items-center justify-center text-xs transition-colors"
+          className="ms-2 w-6 h-6 rounded-full border border-strong text-fg-2 hover:text-fg-1 hover:bg-surface-1 flex items-center justify-center text-xs transition-colors"
         >
           {resolvedTheme === 'dark' ? (
             <svg
@@ -6846,7 +7421,7 @@ function StatusBar({
               }}
               title={tr('topBar.languageTitle', { current: currentLabel })}
               aria-label={tr('topBar.languageAriaLabel', { current: currentLabel })}
-              className="w-6 h-6 rounded-full border border-gray-300 text-gray-500 hover:text-gray-900 hover:bg-gray-50 flex items-center justify-center text-[10px] font-medium transition-colors"
+              className="w-6 h-6 rounded-full border border-strong text-fg-2 hover:text-fg-1 hover:bg-surface-1 flex items-center justify-center text-[10px] font-medium transition-colors"
             >
               {chipText ? (
                 // Explicit locale: tiny 2-char code. Always rendered LTR
@@ -6883,7 +7458,7 @@ function StatusBar({
           }}
           title={tr('topBar.settingsTitle')}
           aria-label={tr('topBar.settings')}
-          className="w-6 h-6 rounded-full border border-gray-300 text-gray-500 hover:text-gray-900 hover:bg-gray-50 flex items-center justify-center text-xs transition-colors"
+          className="w-6 h-6 rounded-full border border-strong text-fg-2 hover:text-fg-1 hover:bg-surface-1 flex items-center justify-center text-xs transition-colors"
         >
           <svg
             aria-hidden
@@ -6904,7 +7479,7 @@ function StatusBar({
           onClick={onOpenAccount}
           title={tr('topBar.accountAndUsage')}
           aria-label={tr('topBar.accountAndUsage')}
-          className="w-6 h-6 rounded-full border border-gray-300 text-gray-500 hover:text-gray-900 hover:bg-gray-50 flex items-center justify-center text-xs"
+          className="w-6 h-6 rounded-full border border-strong text-fg-2 hover:text-fg-1 hover:bg-surface-1 flex items-center justify-center text-xs"
         >
           👤
         </button>
@@ -7022,11 +7597,11 @@ function ContextMenuShell({ state, dir, onClose }: ContextMenuShellProps) {
   const baseItemClass =
     'w-full text-start px-3 py-1.5 text-sm transition-colors cursor-default whitespace-nowrap'
   const itemToneClass = (tone: 'default' | 'danger', enabled: boolean): string => {
-    if (!enabled) return 'text-gray-400 cursor-not-allowed'
+    if (!enabled) return 'text-fg-3 cursor-not-allowed'
     if (tone === 'danger') return 'text-red-600 hover:bg-red-50'
-    return 'text-gray-800 hover:bg-gray-100'
+    return 'text-fg-1 hover:bg-surface-2'
   }
-  const separatorClass = 'my-1 border-t border-gray-200'
+  const separatorClass = 'my-1 border-t border-default'
 
   // First paint: render off-screen and invisible so we can measure. Second
   // paint (after useLayoutEffect): real coordinates and visible.
@@ -7061,7 +7636,7 @@ function ContextMenuShell({ state, dir, onClose }: ContextMenuShellProps) {
         role="menu"
         dir={dir}
         style={menuStyle}
-        className="fixed z-[61] min-w-[220px] py-1 rounded-lg shadow-xl border border-gray-200 bg-white"
+        className="fixed z-[61] min-w-[220px] py-1 rounded-lg shadow-xl border border-default bg-surface-0"
         onMouseDown={(e) => e.stopPropagation()}
       >
         {state.items.map((item, idx) => {
@@ -7361,9 +7936,9 @@ function AccountModal({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="max-w-md w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden"
+        className="max-w-md w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden"
       >
-        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
           <div className="flex items-center gap-3">
             <img
               src="/logo-text-light.png"
@@ -7377,13 +7952,13 @@ function AccountModal({
               draggable={false}
               className="h-8 w-auto hidden dark:block select-none"
             />
-            <span className="text-gray-400" aria-hidden>·</span>
-            <h2 className="text-lg font-semibold text-gray-900">{tr('account:title')}</h2>
+            <span className="text-fg-3" aria-hidden>·</span>
+            <h2 className="text-lg font-semibold text-fg-1">{tr('account:title')}</h2>
           </div>
           <div className="flex items-center gap-2">
             <button
               onClick={() => void refresh()}
-              className="text-gray-400 hover:text-gray-700 text-sm px-2 py-1 rounded hover:bg-gray-100 disabled:opacity-40"
+              className="text-fg-3 hover:text-fg-1 text-sm px-2 py-1 rounded hover:bg-surface-2 disabled:opacity-40"
               title={tr('account:refresh')}
               aria-label={tr('account:refresh')}
               disabled={refreshing || !activeAccountId}
@@ -7392,7 +7967,7 @@ function AccountModal({
             </button>
             <button
               onClick={onClose}
-              className="text-gray-400 hover:text-gray-700 text-xl leading-none"
+              className="text-fg-3 hover:text-fg-1 text-xl leading-none"
               aria-label={tr('common:close')}
             >
               ×
@@ -7403,7 +7978,7 @@ function AccountModal({
         <div className="px-6 py-4 space-y-5 text-sm">
           {/* Preflight loading */}
           {!preflight && (
-            <div className="text-gray-400 text-xs">{tr('account:checking')}</div>
+            <div className="text-fg-3 text-xs">{tr('account:checking')}</div>
           )}
 
           {/* Preflight failure (claude not installed / too old / shim broken) */}
@@ -7435,10 +8010,10 @@ function AccountModal({
           {/* Empty state: no accounts configured */}
           {preflightOk && accounts.length === 0 && (
             <div className="space-y-3">
-              <p className="text-gray-600 text-sm">{tr('account:noAccountsEmpty')}</p>
+              <p className="text-fg-2 text-sm">{tr('account:noAccountsEmpty')}</p>
               <button
                 onClick={onOpenAccountsSettings}
-                className="w-full text-center text-sm px-3 py-2 rounded bg-gray-900 text-white hover:bg-gray-800"
+                className="w-full text-center text-sm px-3 py-2 rounded bg-fg-1 text-white hover:bg-fg-1"
               >
                 {tr('account:manageAllAccounts')}
               </button>
@@ -7448,11 +8023,11 @@ function AccountModal({
           {/* CURRENT SESSION */}
           {preflightOk && accounts.length > 0 && (
             <section>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-500 mb-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-fg-2 mb-2">
                 {tr('account:currentSession')}
               </h3>
               {!account ? (
-                <div className="text-gray-500 text-xs">
+                <div className="text-fg-2 text-xs">
                   {tr('account:noAccountBound')}
                 </div>
               ) : (
@@ -7466,7 +8041,7 @@ function AccountModal({
                       }}
                       aria-hidden
                     />
-                    <span className="text-sm font-semibold text-gray-900" dir="auto">
+                    <span className="text-sm font-semibold text-fg-1" dir="auto">
                       {account.label}
                     </span>
                   </div>
@@ -7493,7 +8068,7 @@ function AccountModal({
               )}
               <button
                 onClick={onOpenAccountsSettings}
-                className="mt-4 w-full text-center text-xs px-3 py-2 rounded border border-gray-300 hover:bg-gray-50"
+                className="mt-4 w-full text-center text-xs px-3 py-2 rounded border border-strong hover:bg-surface-1"
               >
                 {tr('account:manageAllAccounts')} →
               </button>
@@ -7503,7 +8078,7 @@ function AccountModal({
           {/* USAGE — scoped to the active account */}
           {preflightOk && account && (
             <section>
-              <h3 className="text-xs font-semibold uppercase tracking-wider text-gray-500 mb-2">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-fg-2 mb-2">
                 {tr('account:usageSectionScoped', { label: account.label })}
               </h3>
               <dl className="space-y-1.5">
@@ -7515,7 +8090,7 @@ function AccountModal({
           )}
         </div>
 
-        <div className="px-6 py-3 border-t border-gray-200 bg-gray-50 text-xs">
+        <div className="px-6 py-3 border-t border-default bg-surface-1 text-xs">
           <a
             href="https://claude.ai/settings/usage"
             onClick={(e) => {
@@ -7538,8 +8113,8 @@ function AccountModal({
 function Row({ label, value, ltr }: { label: string; value: string; ltr?: boolean }) {
   return (
     <div className="flex items-baseline justify-between gap-3">
-      <dt className="text-gray-500 text-xs">{label}</dt>
-      <dd className="text-gray-900 font-medium" dir={ltr ? 'ltr' : 'auto'}>
+      <dt className="text-fg-2 text-xs">{label}</dt>
+      <dd className="text-fg-1 font-medium" dir={ltr ? 'ltr' : 'auto'}>
         {value}
       </dd>
     </div>
@@ -7588,8 +8163,8 @@ function AboutModal({ onClose }: AboutModalProps) {
 
   // Note on dark mode: this project overrides Tailwind's --color-white /
   // --color-gray-* variables under .dark instead of using `dark:` variants
-  // (see index.css). So plain `bg-white` and `text-gray-900` auto-flip;
-  // adding `dark:bg-gray-900` would actually break dark mode here because
+  // (see index.css). So plain `bg-surface-0` and `text-fg-1` auto-flip;
+  // adding `dark:bg-fg-1` would actually break dark mode here because
   // --color-gray-900 resolves to near-white when .dark is set. The only
   // explicit-color spot is the logo backplate (must stay white in both
   // modes for the dark wordmark to remain legible).
@@ -7601,10 +8176,10 @@ function AboutModal({ onClose }: AboutModalProps) {
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-sm w-full bg-white rounded-2xl shadow-2xl border border-gray-200 overflow-hidden"
+        className="max-w-sm w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden"
       >
-        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-gray-900">
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-fg-1">
             {tr('about.title')}
           </h2>
           <button
@@ -7612,7 +8187,7 @@ function AboutModal({ onClose }: AboutModalProps) {
               console.info('[glyph about] close', { source: 'x' })
               onClose()
             }}
-            className="text-gray-400 hover:text-gray-700 text-xl leading-none"
+            className="text-fg-3 hover:text-fg-1 text-xl leading-none"
             aria-label={tr('about.closeAria')}
           >
             ×
@@ -7631,7 +8206,7 @@ function AboutModal({ onClose }: AboutModalProps) {
               className="h-10 w-auto block select-none"
             />
           </div>
-          <p className="text-xs text-gray-600 text-center leading-relaxed">
+          <p className="text-xs text-fg-2 text-center leading-relaxed">
             {tr('about.tagline')}
           </p>
         </div>
@@ -7640,39 +8215,39 @@ function AboutModal({ onClose }: AboutModalProps) {
           {/* Inlined instead of the shared Row helper so we control the
               variable-flip behavior directly here. */}
           <div className="flex items-baseline justify-between gap-3">
-            <dt className="text-gray-500 text-xs">{tr('about.versionLabel')}</dt>
-            <dd className="text-gray-900 font-medium" dir="ltr">
+            <dt className="text-fg-2 text-xs">{tr('about.versionLabel')}</dt>
+            <dd className="text-fg-1 font-medium" dir="ltr">
               {version ?? '…'}
             </dd>
           </div>
           <div className="flex items-baseline justify-between gap-3">
-            <dt className="text-gray-500 text-xs">{tr('about.licenseLabel')}</dt>
-            <dd className="text-gray-900 font-medium" dir="ltr">
+            <dt className="text-fg-2 text-xs">{tr('about.licenseLabel')}</dt>
+            <dd className="text-fg-1 font-medium" dir="ltr">
               {tr('about.licenseValue')}
             </dd>
           </div>
         </dl>
 
-        <div className="px-6 pb-4 text-[11px] text-gray-500 text-center" dir="ltr">
+        <div className="px-6 pb-4 text-[11px] text-fg-2 text-center" dir="ltr">
           <button
             type="button"
             onClick={() => {
               console.info('[glyph about] open kritix', { url: kritixUrl })
               void openUrl(kritixUrl)
             }}
-            className="hover:text-gray-700 hover:underline transition-colors"
+            className="hover:text-fg-1 hover:underline transition-colors"
           >
             {tr('about.copyright')}
           </button>
         </div>
 
-        <div className="px-6 py-3 border-t border-gray-200 bg-gray-50 flex justify-center">
+        <div className="px-6 py-3 border-t border-default bg-surface-1 flex justify-center">
           <button
             onClick={() => {
               console.info('[glyph about] open github', { url: githubUrl })
               void openUrl(githubUrl)
             }}
-            className="text-xs px-4 py-1.5 rounded-lg border border-gray-300 bg-white text-gray-700 hover:bg-gray-100 transition-colors"
+            className="text-xs px-4 py-1.5 rounded-lg border border-strong bg-surface-0 text-fg-1 hover:bg-surface-2 transition-colors"
           >
             {tr('about.viewOnGithub')}
           </button>
@@ -7705,7 +8280,7 @@ function BypassConfirmModal({ onConfirm, onCancel }: BypassConfirmModalProps) {
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <div
         dir="rtl"
-        className="max-w-md w-full bg-white rounded-2xl shadow-2xl border-2 border-red-500 overflow-hidden"
+        className="max-w-md w-full bg-surface-0 rounded-2xl shadow-2xl border-2 border-red-500 overflow-hidden"
       >
         <div className="bg-red-50 px-6 py-4 border-b border-red-200">
           <h2 className="text-lg font-semibold text-red-700 flex items-center gap-2">
@@ -7713,7 +8288,7 @@ function BypassConfirmModal({ onConfirm, onCancel }: BypassConfirmModalProps) {
             <span>הפעלת מצב Bypass Permissions</span>
           </h2>
         </div>
-        <div className="px-6 py-4 space-y-3 text-sm text-gray-700">
+        <div className="px-6 py-4 space-y-3 text-sm text-fg-1">
           <p>
             במצב זה, ה-agent יבצע פעולות (הרצת פקודות, עריכת קבצים, מחיקה) ללא לבקש אישור.
             שגיאה אחת של ה-agent יכולה לגרום לנזק שאין ממנו דרך חזרה.
@@ -7721,7 +8296,7 @@ function BypassConfirmModal({ onConfirm, onCancel }: BypassConfirmModalProps) {
           <p>להמשך, הקלד בדיוק את הטקסט הבא:</p>
           <div
             dir="ltr"
-            className="font-mono bg-gray-900 text-gray-100 px-3 py-2 rounded text-center font-semibold tracking-wider"
+            className="font-mono bg-fg-1 text-surface-0 px-3 py-2 rounded text-center font-semibold tracking-wider"
           >
             {required}
           </div>
@@ -7730,22 +8305,22 @@ function BypassConfirmModal({ onConfirm, onCancel }: BypassConfirmModalProps) {
             dir="ltr"
             value={text}
             onChange={(e) => setText(e.target.value)}
-            className="w-full rounded-lg border-2 border-gray-300 px-3 py-2 font-mono focus:border-red-500 focus:outline-none"
+            className="w-full rounded-lg border-2 border-strong px-3 py-2 font-mono focus:border-red-500 focus:outline-none"
             placeholder="הקלד כאן"
             autoFocus
           />
         </div>
-        <div className="bg-gray-50 px-6 py-3 flex gap-2 justify-end border-t border-gray-200">
+        <div className="bg-surface-1 px-6 py-3 flex gap-2 justify-end border-t border-default">
           <button
             onClick={onCancel}
-            className="px-4 py-2 rounded-lg text-gray-700 hover:bg-gray-200"
+            className="px-4 py-2 rounded-lg text-fg-1 hover:bg-surface-3"
           >
             ביטול
           </button>
           <button
             onClick={onConfirm}
             disabled={!matches}
-            className="px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 disabled:bg-gray-300 disabled:text-gray-500 disabled:cursor-not-allowed"
+            className="px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 disabled:bg-border-strong disabled:text-fg-2 disabled:cursor-not-allowed"
           >
             הפעל למרות הסיכון
           </button>
@@ -7924,10 +8499,10 @@ function TransientPtyModal({
       <div
         dir="ltr"
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-3xl h-[70vh] bg-[#0a0a0f] rounded-2xl shadow-2xl border border-gray-700 overflow-hidden flex flex-col"
+        className="w-full max-w-3xl h-[70vh] bg-[#0a0a0f] rounded-2xl shadow-2xl border border-strong overflow-hidden flex flex-col"
       >
-        <div className="flex items-center justify-between px-4 py-2 border-b border-gray-700 bg-gray-900">
-          <h2 className="text-sm font-semibold text-gray-100 font-mono">
+        <div className="flex items-center justify-between px-4 py-2 border-b border-strong bg-fg-1">
+          <h2 className="text-sm font-semibold text-surface-0 font-mono">
             {title}
           </h2>
           <div className="flex items-center gap-2">
@@ -7942,7 +8517,7 @@ function TransientPtyModal({
             )}
             <button
               onClick={onClose}
-              className="text-gray-400 hover:text-gray-100 text-xl leading-none px-1"
+              className="text-fg-3 hover:text-surface-0 text-xl leading-none px-1"
               aria-label="סגור"
               title="Esc"
             >
@@ -8014,78 +8589,153 @@ function Toolbar({
     : null
   return (
     // Direction inherits from <html dir>; chrome flips with UI language.
-    <div className="border-t border-gray-200 bg-gray-50 px-4 py-2 text-sm">
-      {/* Two-row stack: the pickers row stays a 3-up grid so Model /
-          Mode / Effort always sit on the same line; the active-agent
-          pill, when present, gets its own row below so it never pushes
-          the pickers into a second line.
-          Hebrew labels include the English term in parentheses
-          (e.g. "מודל (Model)") so technical terms stay discoverable
-          for English-trained developers. */}
-      {/* Removed the previous max-w-3xl cap + 3-equal-columns grid because
-          they forced each select to truncate Hebrew+English labels like
-          "ברירת מחדל (Default)". Now the row uses the full chrome width
-          and each select is w-auto so it sizes to its widest option -
-          the label always shows in full. flex-wrap covers narrow windows
-          by wrapping pickers to a second line instead of clipping. */}
+    <div className="border-t border-default bg-surface-1 px-4 py-2 text-sm">
+      {/* Two-section toolbar laid out for clarity:
+       *   1. Top strip: account context (paired chips with a thin
+       *      divider line below). Smaller, muted styling reads as
+       *      "identity" rather than "controls". Hidden entirely
+       *      when no accounts exist.
+       *   2. Main row: session controls (Model / Mode / Effort)
+       *      flow across the inner rail with even spacing.
+       *   3. Agent pill: when an agent is active, gets its own
+       *      row below the main row (rendered further down).
+       *  Hebrew labels include the English term in parentheses
+       *  (e.g. "מודל (Model)") so technical terms stay discoverable
+       *  for English-trained developers. */}
       <div className="mx-auto max-w-5xl">
-      {/* w-full forces the row to span the same inner rail as the
-       *  composer's action row below. The end-anchor chip at the row's
-       *  tail (rendered just before this div closes) uses ms-auto to
-       *  absorb the free space, mirroring the 📎 button's x position.
-       *  flex-wrap preserves the narrow-window behavior (labels wrap
-       *  to a second line rather than clip). */}
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-2 w-full">
+      {/* Top strip: account context. Session chip first (the active
+       *  account, primary), then a thin dot separator, then the
+       *  window-default chip (secondary: what new tabs inherit).
+       *  In RTL the session chip lands on the right (first read
+       *  position); in LTR on the left. Both directions put the
+       *  most-important chip in the user's natural first-look spot. */}
       {accounts.length > 0 && (
-        <button
-          type="button"
-          onClick={(e) => {
-            // LEFT chip: WINDOW default. Selecting here changes which
-            // account NEW tabs in this window will inherit. Does NOT
-            // touch the currently-open session (that's the right chip).
-            const items: ContextMenuItem[] = []
-            for (const a of accounts) {
-              const isActive = a.id === windowAccountId
-              items.push({
-                id: `winacct-${a.id}`,
-                label: isActive ? `✓ ${a.label}` : a.label,
-                action: isActive ? () => {} : () => onSetWindowAccount(a.id),
-                enabled: !isActive,
-              })
-            }
-            items.push({ kind: 'separator' })
-            items.push({
-              id: 'manage-accounts',
-              label: tr('chat:toolbar.manageAccounts'),
-              action: onOpenAccountsSettings,
-            })
-            onOpenContextMenu(e, items, 'toolbar-account-window')
-          }}
-          className="flex items-center gap-1.5 text-gray-600 hover:text-gray-900 px-2 py-1 rounded hover:bg-white border border-transparent hover:border-gray-300"
-          title={tr('chat:toolbar.windowAccountTitle', {
-            label: windowAccount?.label ?? '—',
-          })}
-        >
-          <span className="text-[10px] uppercase tracking-wider opacity-60 shrink-0">
-            {tr('chat:toolbar.windowAccountLabel')}
-          </span>
+        <div className="flex items-center gap-2.5 pb-2 mb-2 border-b border-default">
+          <button
+            type="button"
+            onClick={(e) => {
+              // SESSION-account chip: THIS SESSION's account. Click → switch in
+              // place (drops claudeSessionId; React-side history visible,
+              // claude server-side resets). Right-click → branch into a
+              // new tab on a chosen account (preserves composer draft +
+              // model/mode/effort). Paired with the window-account chip
+              // via a thin dot separator. Together they form the
+              // toolbar's "account context" strip.
+              const items: ContextMenuItem[] = []
+              for (const a of accounts) {
+                const isActive = a.id === session.accountId
+                items.push({
+                  id: `sessacct-switch-${a.id}`,
+                  label: isActive
+                    ? `✓ ${a.label}`
+                    : tr('chat:pill.switchTo', { label: a.label }),
+                  action: isActive ? () => {} : () => onSwitchSessionAccount(a.id),
+                  enabled: !isActive,
+                })
+              }
+              items.push({ kind: 'separator' })
+              for (const a of accounts) {
+                items.push({
+                  id: `sessacct-newtab-${a.id}`,
+                  label: tr('chat:pill.newTabWith', { label: a.label }),
+                  action: () => onOpenNewTabWithAccount(a.id),
+                })
+              }
+              onOpenContextMenu(e, items, 'toolbar-account-session')
+            }}
+            onContextMenu={(e) => {
+              const items: ContextMenuItem[] = []
+              for (const a of accounts) {
+                items.push({
+                  id: `sessacct-newtab-rc-${a.id}`,
+                  label: tr('chat:pill.newTabWith', { label: a.label }),
+                  action: () => onOpenNewTabWithAccount(a.id),
+                })
+              }
+              onOpenContextMenu(e, items, 'toolbar-account-session-rc')
+            }}
+            className="flex items-center gap-1.5 text-fg-2 hover:text-fg-1 px-2 py-1 rounded hover:bg-surface-0 border border-transparent hover:border-strong"
+            title={tr('chat:toolbar.sessionAccountTitle', {
+              label: sessionAccount?.label ?? '—',
+            })}
+          >
+            <span className="text-[10px] uppercase tracking-wider opacity-60 shrink-0">
+              {tr('chat:toolbar.sessionAccountLabel')}
+            </span>
+            <span
+              className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
+              style={{ backgroundColor: sessionAccount?.color ?? '#9ca3af' }}
+              aria-hidden
+            />
+            <span className="text-[11px] whitespace-nowrap" dir="auto">
+              {sessionAccount?.label ?? tr('chat:toolbar.accountNone')}
+            </span>
+            <span className="text-[10px] opacity-50">▾</span>
+          </button>
+          {/* Thin dot separator. Purely visual grouping, not a control. */}
           <span
-            className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
-            style={{ backgroundColor: windowAccount?.color ?? '#9ca3af' }}
+            className="text-fg-3 select-none text-xs leading-none"
             aria-hidden
-          />
-          <span className="text-[11px] whitespace-nowrap" dir="auto">
-            {windowAccount?.label ?? tr('chat:toolbar.accountNone')}
+          >
+            ·
           </span>
-          <span className="text-[10px] opacity-50">▾</span>
-        </button>
+          <button
+            type="button"
+            onClick={(e) => {
+              // WINDOW-account chip: WINDOW default. Selecting here changes
+              // which account NEW tabs in this window will inherit. Does
+              // NOT touch the currently-open session (that's the session
+              // chip to its start-side).
+              const items: ContextMenuItem[] = []
+              for (const a of accounts) {
+                const isActive = a.id === windowAccountId
+                items.push({
+                  id: `winacct-${a.id}`,
+                  label: isActive ? `✓ ${a.label}` : a.label,
+                  action: isActive ? () => {} : () => onSetWindowAccount(a.id),
+                  enabled: !isActive,
+                })
+              }
+              items.push({ kind: 'separator' })
+              items.push({
+                id: 'manage-accounts',
+                label: tr('chat:toolbar.manageAccounts'),
+                action: onOpenAccountsSettings,
+              })
+              onOpenContextMenu(e, items, 'toolbar-account-window')
+            }}
+            className="flex items-center gap-1.5 text-fg-2 hover:text-fg-1 px-2 py-1 rounded hover:bg-surface-0 border border-transparent hover:border-strong"
+            title={tr('chat:toolbar.windowAccountTitle', {
+              label: windowAccount?.label ?? '—',
+            })}
+          >
+            <span className="text-[10px] uppercase tracking-wider opacity-60 shrink-0">
+              {tr('chat:toolbar.windowAccountLabel')}
+            </span>
+            <span
+              className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
+              style={{ backgroundColor: windowAccount?.color ?? '#9ca3af' }}
+              aria-hidden
+            />
+            <span className="text-[11px] whitespace-nowrap" dir="auto">
+              {windowAccount?.label ?? tr('chat:toolbar.accountNone')}
+            </span>
+            <span className="text-[10px] opacity-50">▾</span>
+          </button>
+        </div>
       )}
-      <label className="flex items-center gap-1.5 text-gray-600">
+      {/* Main row: session controls. Model / Mode / Effort sit on a
+       *  single line; flex-wrap is the narrow-window fallback. Wider
+       *  gap-x-6 (vs the chip strip's 2.5) gives each picker breathing
+       *  room and reinforces that these are the toolbar's "primary"
+       *  controls. */}
+      <div className="flex flex-wrap items-center gap-x-6 gap-y-2 w-full">
+      <label className="flex items-center gap-1.5 text-fg-2">
         <span className="text-[11px] shrink-0 whitespace-nowrap">{tr('chat:toolbar.model')}</span>
         <select
           value={session.selectedModel ?? ''}
           onChange={(e) => onModelChange(e.target.value || null)}
-          className="w-auto bg-white border border-gray-300 rounded-lg px-2 py-1 text-xs font-mono focus:border-blue-500 focus:outline-none"
+          className="w-auto bg-surface-0 border border-strong rounded-lg px-2 py-1 text-xs font-mono focus:border-blue-500 focus:outline-none"
           title={
             MODEL_CHOICES.find((c) => c.value === (session.selectedModel ?? ''))?.label
           }
@@ -8099,15 +8749,15 @@ function Toolbar({
           ))}
         </select>
       </label>
-      <label className="flex items-center gap-1.5 text-gray-600">
+      <label className="flex items-center gap-1.5 text-fg-2">
         <span className="text-[11px] shrink-0 whitespace-nowrap">{tr('chat:toolbar.mode')}</span>
         <select
           value={session.permissionMode}
           onChange={(e) => onPermissionChange(e.target.value as PermissionMode)}
-          className={`w-auto bg-white border rounded-lg px-2 py-1 text-xs focus:outline-none ${
+          className={`w-auto bg-surface-0 border rounded-lg px-2 py-1 text-xs focus:outline-none ${
             isBypass
               ? 'border-red-500 text-red-700 focus:border-red-600'
-              : 'border-gray-300 focus:border-blue-500'
+              : 'border-strong focus:border-blue-500'
           }`}
           title={
             PERMISSION_CHOICES.find((c) => c.value === session.permissionMode)
@@ -8133,14 +8783,14 @@ function Toolbar({
           })}
         </select>
       </label>
-      <label className="flex items-center gap-1.5 text-gray-600">
+      <label className="flex items-center gap-1.5 text-fg-2">
         <span className="text-[11px] shrink-0 whitespace-nowrap">{tr('chat:toolbar.effort')}</span>
         <select
           value={session.effort ?? ''}
           onChange={(e) =>
             onEffortChange((e.target.value || null) as Effort | null)
           }
-          className="w-auto bg-white border border-gray-300 rounded-lg px-2 py-1 text-xs font-mono focus:border-blue-500 focus:outline-none"
+          className="w-auto bg-surface-0 border border-strong rounded-lg px-2 py-1 text-xs font-mono focus:border-blue-500 focus:outline-none"
           title={tr('chat:toolbar.effortTitle')}
         >
           {EFFORT_CHOICES.map((c) => {
@@ -8164,81 +8814,6 @@ function Toolbar({
           })}
         </select>
       </label>
-      {/* End-anchor: session usage chip. The earlier invisible flex-1
-       *  spacer made the row span the rail correctly but left the row
-       *  visually empty at the end — making the dropdowns *look*
-       *  misaligned with the composer's textarea+buttons row below,
-       *  even though the rails were identical. A small visible chip
-       *  at the end fixes that: it gives the row a real visual edge,
-       *  sitting at the same screen x as the 📎 button below.
-       *  Also serves as at-a-glance feedback on session cost/tokens
-       *  so the user does not have to dig into a status panel.
-       *  ms-auto absorbs the free space (replaces the old spacer) and
-       *  handles RTL automatically — Hebrew puts the chip on the left,
-       *  English on the right. */}
-      {accounts.length > 0 && (
-        <button
-          type="button"
-          onClick={(e) => {
-            // RIGHT chip: THIS SESSION's account. Click → switch in
-            // place (drops claudeSessionId; React-side history visible,
-            // claude server-side resets). Right-click → branch into a
-            // new tab on a chosen account (preserves composer draft +
-            // model/mode/effort). Distinct from the LEFT chip both by
-            // label ("This chat:" vs "New tabs:") AND by being on the
-            // opposite end of the toolbar via ms-auto.
-            const items: ContextMenuItem[] = []
-            for (const a of accounts) {
-              const isActive = a.id === session.accountId
-              items.push({
-                id: `sessacct-switch-${a.id}`,
-                label: isActive
-                  ? `✓ ${a.label}`
-                  : tr('chat:pill.switchTo', { label: a.label }),
-                action: isActive ? () => {} : () => onSwitchSessionAccount(a.id),
-                enabled: !isActive,
-              })
-            }
-            items.push({ kind: 'separator' })
-            for (const a of accounts) {
-              items.push({
-                id: `sessacct-newtab-${a.id}`,
-                label: tr('chat:pill.newTabWith', { label: a.label }),
-                action: () => onOpenNewTabWithAccount(a.id),
-              })
-            }
-            onOpenContextMenu(e, items, 'toolbar-account-session')
-          }}
-          onContextMenu={(e) => {
-            const items: ContextMenuItem[] = []
-            for (const a of accounts) {
-              items.push({
-                id: `sessacct-newtab-rc-${a.id}`,
-                label: tr('chat:pill.newTabWith', { label: a.label }),
-                action: () => onOpenNewTabWithAccount(a.id),
-              })
-            }
-            onOpenContextMenu(e, items, 'toolbar-account-session-rc')
-          }}
-          className="ms-auto flex items-center gap-1.5 text-gray-600 hover:text-gray-900 px-2 py-1 rounded hover:bg-white border border-transparent hover:border-gray-300"
-          title={tr('chat:toolbar.sessionAccountTitle', {
-            label: sessionAccount?.label ?? '—',
-          })}
-        >
-          <span className="text-[10px] uppercase tracking-wider opacity-60 shrink-0">
-            {tr('chat:toolbar.sessionAccountLabel')}
-          </span>
-          <span
-            className="inline-block w-2.5 h-2.5 rounded-full shrink-0"
-            style={{ backgroundColor: sessionAccount?.color ?? '#9ca3af' }}
-            aria-hidden
-          />
-          <span className="text-[11px] whitespace-nowrap" dir="auto">
-            {sessionAccount?.label ?? tr('chat:toolbar.accountNone')}
-          </span>
-          <span className="text-[10px] opacity-50">▾</span>
-        </button>
-      )}
       </div>
       {session.selectedAgent && (() => {
         const info = AGENT_INFO[session.selectedAgent]
@@ -8470,11 +9045,11 @@ function FolderNode({
             ? 'bg-blue-200 dark:bg-blue-800/60 ring-1 ring-blue-400'
             : isSelected
             ? 'bg-blue-100 dark:bg-blue-900/50'
-            : 'hover:bg-gray-200'
+            : 'hover:bg-surface-3'
         }`}
         style={{ paddingInlineStart: `${depth * 12 + 4}px` }}
       >
-        <span className="text-gray-400 w-3 text-center">{open ? '▾' : '▸'}</span>
+        <span className="text-fg-3 w-3 text-center">{open ? '▾' : '▸'}</span>
         <span>📁</span>
         {isRenaming ? (
           <InlineRenameInput
@@ -8483,14 +9058,14 @@ function FolderNode({
             onCancel={onRenameCancel}
           />
         ) : (
-          <span className="truncate text-gray-800">{entry.name}</span>
+          <span className="truncate text-fg-1">{entry.name}</span>
         )}
       </div>
       {open && (
         <div>
           {loading && (
             <div
-              className="text-[11px] text-gray-400 px-1 py-0.5"
+              className="text-[11px] text-fg-3 px-1 py-0.5"
               style={{ paddingInlineStart: `${(depth + 1) * 12 + 4}px` }}
             >
               loading...
@@ -8578,7 +9153,7 @@ function InlineRenameInput({
         }
       }}
       onBlur={commit}
-      className="flex-1 bg-white border border-blue-400 rounded px-1 py-0 text-[13px] font-mono outline-none"
+      className="flex-1 bg-surface-0 border border-blue-400 rounded px-1 py-0 text-[13px] font-mono outline-none"
     />
   )
 }
@@ -8651,7 +9226,7 @@ function FileNode({
           onCancel={onRenameCancel}
         />
       ) : (
-        <span className="truncate text-gray-700">{entry.name}</span>
+        <span className="truncate text-fg-1">{entry.name}</span>
       )}
     </div>
   )
@@ -8740,14 +9315,14 @@ function FileViewerModal({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
       <div
         dir="ltr"
-        className="w-full max-w-4xl h-[80vh] bg-white rounded-2xl shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-4xl h-[80vh] bg-surface-0 rounded-2xl shadow-2xl flex flex-col overflow-hidden"
       >
-        <div className="border-b border-gray-200 px-4 py-2.5 flex items-center justify-between bg-gray-50">
+        <div className="border-b border-default px-4 py-2.5 flex items-center justify-between bg-surface-1">
           <div className="min-w-0 flex-1">
-            <div className="text-sm font-mono font-semibold text-gray-900 truncate">
+            <div className="text-sm font-mono font-semibold text-fg-1 truncate">
               {fileName}
             </div>
-            <div className="text-[11px] font-mono text-gray-500 truncate" title={path}>
+            <div className="text-[11px] font-mono text-fg-2 truncate" title={path}>
               {path}
             </div>
           </div>
@@ -8761,7 +9336,7 @@ function FileViewerModal({
               <button
                 onClick={() => setEditMode(true)}
                 disabled={content == null}
-                className="rounded-lg border border-gray-300 px-3 py-1 text-sm hover:bg-gray-100 disabled:opacity-40"
+                className="rounded-lg border border-strong px-3 py-1 text-sm hover:bg-surface-2 disabled:opacity-40"
               >
                 Edit
               </button>
@@ -8770,14 +9345,14 @@ function FileViewerModal({
                 <button
                   onClick={cancelEdit}
                   disabled={saving}
-                  className="rounded-lg border border-gray-300 px-3 py-1 text-sm hover:bg-gray-100"
+                  className="rounded-lg border border-strong px-3 py-1 text-sm hover:bg-surface-2"
                 >
                   Cancel
                 </button>
                 <button
                   onClick={save}
                   disabled={saving || !isDirty}
-                  className="rounded-lg bg-blue-600 px-3 py-1 text-sm text-white hover:bg-blue-700 disabled:bg-gray-300 disabled:cursor-not-allowed"
+                  className="rounded-lg bg-blue-600 px-3 py-1 text-sm text-white hover:bg-blue-700 disabled:bg-border-strong disabled:cursor-not-allowed"
                   title="Ctrl+S"
                 >
                   {saving ? 'Saving...' : 'Save'}
@@ -8786,7 +9361,7 @@ function FileViewerModal({
             )}
             <button
               onClick={onClose}
-              className="rounded-lg text-gray-400 hover:text-gray-700 px-2 text-lg leading-none"
+              className="rounded-lg text-fg-3 hover:text-fg-1 px-2 text-lg leading-none"
               aria-label="סגור"
               title="Esc"
             >
@@ -8794,9 +9369,9 @@ function FileViewerModal({
             </button>
           </div>
         </div>
-        <div className="flex-1 overflow-hidden bg-white">
+        <div className="flex-1 overflow-hidden bg-surface-0">
           {content == null && !error ? (
-            <div className="h-full flex items-center justify-center text-gray-400 text-sm">
+            <div className="h-full flex items-center justify-center text-fg-3 text-sm">
               loading...
             </div>
           ) : error && content == null ? (
@@ -8811,13 +9386,13 @@ function FileViewerModal({
               dir="rtl"
               className="h-full flex flex-col items-center justify-center gap-3 p-6 text-center"
             >
-              <div className="text-sm text-gray-700 max-w-md">
+              <div className="text-sm text-fg-1 max-w-md">
                 לא ניתן להציג את הקובץ הזה ב-Glyph - הוא ככל הנראה קובץ בינארי
                 (לא טקסט).
               </div>
               <div
                 dir="ltr"
-                className="text-xs font-mono text-gray-500 max-w-md break-all"
+                className="text-xs font-mono text-fg-2 max-w-md break-all"
               >
                 {error}
               </div>
@@ -9009,17 +9584,17 @@ function Sidebar({
   return (
     <aside
       dir="ltr"
-      className="w-64 shrink-0 border-e border-gray-200 bg-gray-100 flex flex-col text-sm overflow-hidden"
+      className="w-64 shrink-0 border-e border-default bg-surface-2 flex flex-col text-sm overflow-hidden"
     >
-      <div className="border-b border-gray-200 bg-white px-3 py-2 flex items-center justify-between text-xs">
-        <div className="font-semibold text-gray-700 truncate" title={cwd ?? ''}>
+      <div className="border-b border-default bg-surface-0 px-3 py-2 flex items-center justify-between text-xs">
+        <div className="font-semibold text-fg-1 truncate" title={cwd ?? ''}>
           {cwd ? cwd.split(/[\\/]/).filter(Boolean).pop() : 'Files'}
         </div>
         <div className="flex items-center gap-1">
           <button
             onClick={onUndo}
             disabled={!canUndo}
-            className="text-gray-400 hover:text-gray-700 px-1 disabled:opacity-30 disabled:cursor-not-allowed"
+            className="text-fg-3 hover:text-fg-1 px-1 disabled:opacity-30 disabled:cursor-not-allowed"
             title="בטל (Ctrl+Z)"
           >
             ↶
@@ -9027,22 +9602,22 @@ function Sidebar({
           <button
             onClick={onRedo}
             disabled={!canRedo}
-            className="text-gray-400 hover:text-gray-700 px-1 disabled:opacity-30 disabled:cursor-not-allowed"
+            className="text-fg-3 hover:text-fg-1 px-1 disabled:opacity-30 disabled:cursor-not-allowed"
             title="בצע שוב (Ctrl+Shift+Z / Ctrl+Y)"
           >
             ↷
           </button>
-          <span className="text-gray-200">|</span>
+          <span className="text-fg-3">|</span>
           <button
             onClick={onNewFile}
-            className="text-gray-400 hover:text-gray-700 px-1 text-sm leading-none"
+            className="text-fg-3 hover:text-fg-1 px-1 text-sm leading-none"
             title="קובץ חדש"
           >
             +
           </button>
           <button
             onClick={onRefresh}
-            className="text-gray-400 hover:text-gray-700 px-1"
+            className="text-fg-3 hover:text-fg-1 px-1"
             title="רענן"
           >
             ↻
@@ -9103,9 +9678,9 @@ function Sidebar({
         }}
       >
         {entries === null ? (
-          <div className="text-xs text-gray-400 px-3 py-2">loading...</div>
+          <div className="text-xs text-fg-3 px-3 py-2">loading...</div>
         ) : entries.length === 0 ? (
-          <div className="text-xs text-gray-400 px-3 py-2">(empty)</div>
+          <div className="text-xs text-fg-3 px-3 py-2">(empty)</div>
         ) : (
           entries.map((e) =>
             e.is_dir ? (
@@ -9217,12 +9792,12 @@ function ShellQueueChip({ pending, onDropEntry, onClearAll }: ShellQueueChipProp
           {pending.map((p) => (
             <div
               key={p.id}
-              className="flex items-center gap-2 bg-white border border-amber-200 rounded px-2 py-1"
+              className="flex items-center gap-2 bg-surface-0 border border-amber-200 rounded px-2 py-1"
             >
-              <span className="font-mono text-gray-700 truncate min-w-0" dir="ltr">
+              <span className="font-mono text-fg-1 truncate min-w-0" dir="ltr">
                 $ {p.command}
               </span>
-              <span className="text-gray-400 shrink-0 font-mono">
+              <span className="text-fg-3 shrink-0 font-mono">
                 {p.bytes < 1024 ? `${p.bytes} B` : `${(p.bytes / 1024).toFixed(1)} KiB`}
               </span>
               <button
@@ -9232,7 +9807,7 @@ function ShellQueueChip({ pending, onDropEntry, onClearAll }: ShellQueueChipProp
                   console.info('[glyph shell] queue drop', { id: p.id })
                   onDropEntry(p.id)
                 }}
-                className="shrink-0 text-gray-400 hover:text-red-600 leading-none px-1"
+                className="shrink-0 text-fg-3 hover:text-red-600 leading-none px-1"
                 title="הסר פלט זה מההודעה הבאה"
                 aria-label="הסר את הפלט הזה מההודעה הבאה"
               >
@@ -9299,16 +9874,16 @@ function HistorySearchModal({ history, onPick, onClose }: HistorySearchModalProp
       onClick={onClose}
     >
       <div
-        className="bg-white rounded-xl shadow-xl border border-gray-200 w-full max-w-2xl max-h-[60vh] flex flex-col overflow-hidden"
+        className="bg-surface-0 rounded-xl shadow-xl border border-default w-full max-w-2xl max-h-[60vh] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}
         dir="rtl"
       >
-        <div className="px-4 py-2 border-b border-gray-200 bg-gray-50">
+        <div className="px-4 py-2 border-b border-default bg-surface-1">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-gray-600 text-sm font-medium">
+            <span className="text-fg-2 text-sm font-medium">
               חיפוש בהיסטוריה
             </span>
-            <span className="text-gray-400 text-[11px]">
+            <span className="text-fg-3 text-[11px]">
               ↑↓ נווט · Enter בחר · Esc סגור
             </span>
           </div>
@@ -9356,12 +9931,12 @@ function HistorySearchModal({ history, onPick, onClose }: HistorySearchModalProp
               }
             }}
             placeholder="הקלד טקסט לסינון…"
-            className="mt-2 block w-full rounded border border-gray-300 px-2 py-1 text-sm font-mono focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
+            className="mt-2 block w-full rounded border border-strong px-2 py-1 text-sm font-mono focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
           />
         </div>
         <div ref={listRef} className="flex-1 overflow-y-auto">
           {filtered.length === 0 ? (
-            <div className="px-4 py-6 text-sm text-gray-500 text-center">
+            <div className="px-4 py-6 text-sm text-fg-2 text-center">
               {history.length === 0
                 ? 'אין היסטוריה עדיין - שלח כמה הודעות וחזור.'
                 : 'אין התאמות לחיפוש.'}
@@ -9378,12 +9953,12 @@ function HistorySearchModal({ history, onPick, onClose }: HistorySearchModalProp
                   onMouseEnter={() => setSelected(i)}
                   onClick={() => onPick(entry.text)}
                   className={`block w-full text-right px-4 py-1.5 text-sm font-mono truncate ${
-                    isSelected ? 'bg-blue-50 text-gray-900' : 'text-gray-700 hover:bg-gray-50'
+                    isSelected ? 'bg-blue-50 text-fg-1' : 'text-fg-1 hover:bg-surface-1'
                   }`}
                   dir="auto"
                 >
                   {firstLine || ' '}
-                  {multiLine && <span className="text-gray-400 ms-1">…</span>}
+                  {multiLine && <span className="text-fg-3 ms-1">…</span>}
                 </button>
               )
             })
@@ -9418,7 +9993,7 @@ function StreamingStatus({
   return (
     <div
       dir="rtl"
-      className="mx-auto max-w-5xl px-3 py-1.5 flex items-center gap-3 text-xs text-gray-500 font-mono"
+      className="mx-auto max-w-5xl px-3 py-1.5 flex items-center gap-3 text-xs text-fg-2 font-mono"
     >
       <span className="text-amber-500 animate-pulse text-sm">✻</span>
       {agent && (
@@ -9434,7 +10009,7 @@ function StreamingStatus({
         </span>
       )}
       <span dir="ltr">Churned for {elapsedDisplay}s</span>
-      <span dir="ltr" className="text-gray-600" title={isEstimated ? 'estimated' : 'exact'}>
+      <span dir="ltr" className="text-fg-2" title={isEstimated ? 'estimated' : 'exact'}>
         · {isEstimated ? '~' : ''}{formatTokens(outputDisplay)} out
         {liveTokens && liveTokens.input > 0 && (
           <> · {formatTokens(liveTokens.input)} in</>
@@ -9444,10 +10019,10 @@ function StreamingStatus({
         )}
       </span>
       {tip && (
-        <span className="flex items-center gap-1 text-gray-400 truncate min-w-0">
+        <span className="flex items-center gap-1 text-fg-3 truncate min-w-0">
           <span>·</span>
           <span dir="ltr" className="truncate">
-            Tip: try <code className="text-gray-700">/{tip}</code>
+            Tip: try <code className="text-fg-1">/{tip}</code>
           </span>
         </span>
       )}
@@ -9506,7 +10081,7 @@ function SlashPalette({ items, selectedIndex, onSelect, onHover }: SlashPaletteP
       // slugs, namespaces) is Latin; Hebrew labels, if any ever appear, still
       // render via `dir="auto"` on the label element itself.
       dir="ltr"
-      className="absolute bottom-full left-0 right-0 mb-2 rounded-xl border border-gray-200 bg-white shadow-lg overflow-hidden z-20"
+      className="absolute bottom-full left-0 right-0 mb-2 rounded-xl border border-default bg-surface-0 shadow-lg overflow-hidden z-20"
     >
       <div
         ref={listRef}
@@ -9531,7 +10106,7 @@ function SlashPalette({ items, selectedIndex, onSelect, onHover }: SlashPaletteP
                 onSelect(item)
               }}
               className={`w-full flex items-center gap-3 px-3 py-1.5 text-sm text-left ${
-                isSelected ? 'bg-blue-50 dark:bg-blue-900/40' : 'hover:bg-gray-50'
+                isSelected ? 'bg-blue-50 dark:bg-blue-900/40' : 'hover:bg-surface-1'
               }`}
             >
               <span
@@ -9539,16 +10114,16 @@ function SlashPalette({ items, selectedIndex, onSelect, onHover }: SlashPaletteP
               >
                 {style.label}
               </span>
-              <span className="font-mono text-gray-900 shrink-0" dir="auto">
+              <span className="font-mono text-fg-1 shrink-0" dir="auto">
                 /{item.label}
               </span>
               {item.description && (
-                <span className="text-gray-500 text-[12px] truncate">
+                <span className="text-fg-2 text-[12px] truncate">
                   {item.description}
                 </span>
               )}
               {item.value !== item.label && (
-                <span className="ml-auto text-[11px] text-gray-400 font-mono shrink-0">
+                <span className="ml-auto text-[11px] text-fg-3 font-mono shrink-0">
                   {item.value}
                 </span>
               )}
@@ -9614,9 +10189,9 @@ function AtPalette({
     return (
       <div
         dir="ltr"
-        className="absolute bottom-full left-0 right-0 mb-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-lg overflow-hidden z-20"
+        className="absolute bottom-full left-0 right-0 mb-2 rounded-xl border border-default dark:border-default bg-surface-0 dark:bg-fg-1 shadow-lg overflow-hidden z-20"
       >
-        <div className="px-3 py-2 text-xs text-gray-500" dir="rtl">
+        <div className="px-3 py-2 text-xs text-fg-2" dir="rtl">
           {totalIndexed === 0
             ? 'אין קבצים באינדקס - בחר תיקיית עבודה כדי לאפשר חיפוש @.'
             : 'אין התאמה.'}
@@ -9627,7 +10202,7 @@ function AtPalette({
   return (
     <div
       dir="ltr"
-      className="absolute bottom-full left-0 right-0 mb-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 shadow-lg overflow-hidden z-20"
+      className="absolute bottom-full left-0 right-0 mb-2 rounded-xl border border-default dark:border-default bg-surface-0 dark:bg-fg-1 shadow-lg overflow-hidden z-20"
     >
       <div
         ref={listRef}
@@ -9653,14 +10228,14 @@ function AtPalette({
               className={`w-full flex items-baseline gap-2 px-3 py-1.5 text-sm text-left ${
                 isSelected
                   ? 'bg-blue-50 dark:bg-blue-950/40'
-                  : 'hover:bg-gray-50 dark:hover:bg-gray-800/50'
+                  : 'hover:bg-surface-1 dark:hover:bg-fg-1/50'
               }`}
             >
-              <span aria-hidden className="text-gray-400 dark:text-gray-500 shrink-0">📄</span>
-              <span className="font-mono text-gray-400 dark:text-gray-500 text-[12px] shrink-0">
+              <span aria-hidden className="text-fg-3 dark:text-fg-2 shrink-0">📄</span>
+              <span className="font-mono text-fg-3 dark:text-fg-2 text-[12px] shrink-0">
                 {parent}
               </span>
-              <span className="font-mono text-gray-900 truncate min-w-0">
+              <span className="font-mono text-fg-1 truncate min-w-0">
                 {base}
               </span>
             </button>
@@ -9670,7 +10245,7 @@ function AtPalette({
       {truncated && (
         <div
           dir="rtl"
-          className="px-3 py-1.5 border-t border-gray-200 dark:border-gray-700 text-[11px] text-gray-500 bg-gray-50 dark:bg-gray-800/50"
+          className="px-3 py-1.5 border-t border-default dark:border-default text-[11px] text-fg-2 bg-surface-1 dark:bg-fg-1/50"
         >
           ⚠ האינדקס קוצץ ל-{items.length.toLocaleString()} מתוך ~{totalIndexed.toLocaleString()} קבצים. צמצם את החיפוש לתוצאות מדויקות יותר.
         </div>
@@ -10116,12 +10691,30 @@ function Composer({
   // The App-level keydown dispatcher fires `glyph:toggle-voice`; we
   // listen here so voice state stays owned by the Composer. Same effect
   // as clicking the mic button, regardless of where focus is.
+  //
+  // Step 5b: filter on detail.sessionUid so only the *focused* pane's
+  // Composer fires. Web Speech API doesn't support concurrent recognizers
+  // — without this filter every mounted Composer in a multi-pane tab
+  // would race for the mic and break recognition. Events that omit the
+  // sessionUid (legacy callers) are accepted as-is so single-pane
+  // codepaths keep working.
   const toggleVoiceRef = useRef<(() => void) | null>(null)
   useEffect(() => {
-    const onEvt = () => toggleVoiceRef.current?.()
+    const onEvt = (e: Event) => {
+      const detail = (e as CustomEvent).detail as
+        | { sessionUid?: string }
+        | undefined
+      if (
+        detail?.sessionUid !== undefined &&
+        detail.sessionUid !== sessionUid
+      ) {
+        return
+      }
+      toggleVoiceRef.current?.()
+    }
     window.addEventListener('glyph:toggle-voice', onEvt)
     return () => window.removeEventListener('glyph:toggle-voice', onEvt)
-  }, [])
+  }, [sessionUid])
 
   const toggleVoice = () => {
     if (!voiceSupported) return
@@ -10581,7 +11174,7 @@ function Composer({
     // max-w-5xl rail starts and ends at the same screen x in both
     // bars. py-3 keeps the input bar's slightly taller breathing
     // room (vs the toolbar's quieter py-2).
-    <div className="border-t border-gray-200 bg-white px-4 py-3">
+    <div className="border-t border-default bg-surface-0 px-4 py-3">
       <div className="mx-auto max-w-5xl">
         {attachments.length > 0 && (
           <div dir="ltr" className="flex flex-wrap gap-2 mb-2">
@@ -10859,14 +11452,14 @@ function Composer({
               // bubble the user is about to send; `glyph-composer-min`
               // applies the user's preferred idle height. Old hard-coded
               // `text-[15px] leading-relaxed` removed in favor of vars.
-              className="glyph-chat-bubble glyph-composer-min block w-full resize-none rounded-xl border border-gray-300 px-3 py-2 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 max-h-40"
+              className="glyph-chat-bubble glyph-composer-min block w-full resize-none rounded-xl border border-strong px-3 py-2 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 max-h-40"
               rows={2}
             />
           </div>
           <button
             onClick={submit}
             disabled={!draft.trim() && attachments.length === 0}
-            className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:bg-gray-300 disabled:cursor-not-allowed"
+            className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:bg-border-strong disabled:cursor-not-allowed"
             title={streaming ? tr('chat:composer.sendToQueue') : tr('chat:composer.send')}
           >
             {streaming ? tr('chat:composer.queue') : tr('chat:composer.send')}
@@ -10876,7 +11469,7 @@ function Composer({
               <button
                 onClick={submitInterrupt}
                 disabled={!draft.trim() && attachments.length === 0}
-                className="rounded-xl bg-orange-600 px-3 py-2 text-sm font-medium text-white hover:bg-orange-700 disabled:bg-gray-300 disabled:cursor-not-allowed"
+                className="rounded-xl bg-orange-600 px-3 py-2 text-sm font-medium text-white hover:bg-orange-700 disabled:bg-border-strong disabled:cursor-not-allowed"
                 title={tr('chat:composer.replaceTitle')}
               >
                 {tr('chat:composer.replace')}
@@ -10888,7 +11481,7 @@ function Composer({
                 title={tr('chat:composer.stopTitle')}
               >
                 <span
-                  className="inline-block w-2.5 h-2.5 bg-white rounded-sm"
+                  className="inline-block w-2.5 h-2.5 bg-surface-0 rounded-sm"
                   aria-hidden="true"
                 />
               </button>
@@ -10928,7 +11521,7 @@ function Composer({
               className={`rounded-xl border px-3 py-2 flex items-center gap-1.5 ${
                 listening
                   ? 'border-red-500 bg-red-50 text-red-700 animate-pulse'
-                  : 'border-gray-300 text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+                  : 'border-strong text-fg-2 hover:bg-surface-1 hover:text-fg-1'
               }`}
             >
               <span aria-hidden>🎤</span>
@@ -10941,7 +11534,7 @@ function Composer({
             onClick={handleAttach}
             title={tr('chat:composer.attachFile')}
             aria-label={tr('chat:composer.attachFile')}
-            className="rounded-xl border border-gray-300 px-3 py-2 text-gray-600 hover:bg-gray-50 hover:text-gray-900"
+            className="rounded-xl border border-strong px-3 py-2 text-fg-2 hover:bg-surface-1 hover:text-fg-1"
           >
             📎
           </button>
@@ -11050,6 +11643,817 @@ function fromPersisted(raw: unknown): Session {
 // dispatch chain we shipped hasn't loaded - clear WebView2 cache and restart.
 // eslint-disable-next-line no-console
 console.info('[glyph build] App module evaluated at', new Date().toISOString(), '- diagnostics: glyph theme / glyph palette')
+
+// PaneSurface — the chat surface for a single pane (workspace band + find
+// bar + transcript + toolbar + streaming chip + composer). Step 1 of
+// _plans/2026-05-18-split-panes-per-tab.md: extracted from App's inline
+// render so step 2 can place it inside a LayoutNode tree. Today it's
+// invoked once with the active session; step 3 invokes it once per leaf
+// pane.
+//
+// `host` is the App→pane coupling as one explicit bag. Step 2-4 split
+// host fields into pane-local vs app-global. The goal of step 1 is
+// structural only: zero behavior change vs the inline JSX it replaced.
+// Where a host field's narrowest type lives in a private interface inside
+// App, the host typing falls back to `any` with a `step-1` TODO — tightened
+// once we extract the supporting types in step 2.
+interface PaneSurfaceHost {
+  // step-1 TODO: keep `any` until we lift i18next's TFunction type into
+  // a shared module. Tightened in step 4 when we promote the file.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  tr: any
+
+  // Workspace for this pane (per-session today, pane-local in step 4)
+  cwd: string | null
+  handleChooseWorkspace: () => void
+
+  // Transcript scroll (window-scoped today, pane-scoped in step 4)
+  scrollRef: React.RefObject<HTMLDivElement | null>
+  isScrolledUp: boolean
+  setIsScrolledUp: React.Dispatch<React.SetStateAction<boolean>>
+
+  // In-session find (window-scoped today, pane-scoped in step 4)
+  findOpen: boolean
+  findQuery: string
+  setFindQuery: React.Dispatch<React.SetStateAction<string>>
+  findOpts: FindOpts
+  setFindOpts: React.Dispatch<React.SetStateAction<FindOpts>>
+  findMatches: FindMatch[]
+  findActiveIndex: number
+  findStatus: FindStatus
+  findError: string | null
+  findDurationMs: number
+  findPeekOpen: boolean
+  setFindPeekOpen: React.Dispatch<React.SetStateAction<boolean>>
+  findHighlightsByMessage: Map<string, FindMatch[]>
+  findActiveMatch: FindMatch | null
+  findPattern: ReturnType<typeof compilePattern>
+  handleFindAdvance: (dir: 'next' | 'prev') => void
+  handleFindJumpTo: (globalIndex: number) => void
+  handleFindClose: () => void
+
+  // Message-level actions
+  handleQueueFireNow: (paneUid: string, messageId: string) => void
+  handleQueueCancel: (paneUid: string, messageId: string) => void
+  handleShellTogglePrompt: (paneUid: string, messageId: string) => void
+
+  // Toolbar callbacks
+  // step-1 TODO: signatures use union literals inside App. Tighten when
+  // those are lifted to module scope.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  handleModelChange: any
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  handlePermissionChange: (mode: any) => void
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  handleEffortChange: (effort: any) => void
+  handleClearAgent: () => void
+  handleTogglePinAgent: () => void
+
+  // Account / window context (read by Toolbar inline callbacks)
+  // step-1 TODO: AccountsFile + SettingsCategory live inside App. Tighten
+  // when those are lifted to module scope.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  accountsFile: any
+  currentWindowAccountId: string | null
+  currentWindowLabel: string
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  setAccountsFile: React.Dispatch<React.SetStateAction<any>>
+
+  // Tab / session mutators (used by Toolbar's branch & duplicate paths)
+  setSessions: React.Dispatch<React.SetStateAction<Session[]>>
+  sessionCounter: React.MutableRefObject<number>
+  setActiveUid: React.Dispatch<React.SetStateAction<string>>
+
+  // Settings entry points
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  setSettingsInitialCategory: React.Dispatch<React.SetStateAction<any>>
+  setShowSettings: React.Dispatch<React.SetStateAction<boolean>>
+
+  // Shared HTML context-menu host
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  openContextMenu: any
+
+  // Composer callbacks
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  handleSend: any
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  handleInterruptSend: any
+  handleCancel: () => void
+
+  // Composer one-shot signals (read+ack pattern)
+  pendingInsert: string | null
+  setPendingInsert: React.Dispatch<React.SetStateAction<string | null>>
+  pendingReplace: string | null
+  setPendingReplace: React.Dispatch<React.SetStateAction<string | null>>
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  pendingAttachments: any
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  setPendingAttachments: React.Dispatch<React.SetStateAction<any>>
+
+  // Composer auxiliary data
+  paletteItems: PaletteItem[]
+  // step-1 TODO: handleSlashAction returns boolean in App. Tighten in step 4.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  handleSlashAction: any
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  historyByWorkspace: any
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  handleHistoryAdd: any
+  setHistorySearchOpen: React.Dispatch<React.SetStateAction<boolean>>
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  workspaceFiles: any
+  glyphSettings: GlyphSettings
+  updateGlyphSettings: (patch: Partial<GlyphSettings>) => void
+}
+
+interface PaneSurfaceProps {
+  pane: Session | null
+  host: PaneSurfaceHost
+  // Step 3b: right-click on the workspace band routes here. App opens
+  // the pane-actions menu (Split right / Split down / Close pane). Left
+  // optional so callers in earlier steps / future contexts (e.g. zoom
+  // overlay) can skip wiring it.
+  onPaneContextMenu?: (e: React.MouseEvent) => void
+  // Step 4c: when set, PaneSurface renders a thin header strip above
+  // the find bar with the pane title and a × button calling this. Acts
+  // as the "this pane is in a split" signal — ResizableLayout sets it
+  // for container leaves AND the zoom overlay, and leaves it undefined
+  // for single-pane tabs (no header strip, looks identical to today).
+  onClosePane?: () => void
+}
+
+function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurfaceProps) {
+  return (
+    <>
+      {onClosePane && pane && (
+        <div className="px-3 py-1 flex items-center gap-2 text-[11px] border-b border-default dark:border-default bg-surface-2/60 dark:bg-fg-1/40 shrink-0">
+          <span
+            dir="auto"
+            className="font-medium truncate text-fg-1 dark:text-fg-3 flex-1 min-w-0"
+            title={pane.title}
+          >
+            {pane.title}
+          </span>
+          <button
+            type="button"
+            onClick={onClosePane}
+            title={host.tr('chrome:menus.closePane') + '  (Alt+W)'}
+            aria-label={host.tr('chrome:menus.closePane')}
+            className="text-fg-2 dark:text-fg-3 hover:text-red-600 dark:hover:text-red-400 p-0.5 rounded hover:bg-surface-3 dark:hover:bg-fg-1 shrink-0"
+          >
+            <svg
+              viewBox="0 0 16 16"
+              width="12"
+              height="12"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              aria-hidden="true"
+            >
+              <path d="M3 3 L13 13 M13 3 L3 13" />
+            </svg>
+          </button>
+        </div>
+      )}
+      <main className="flex-1 flex flex-col min-h-0 relative">
+        {/* In-session find bar (Ctrl+F). Sits above the transcript so
+            it visually anchors to the chat area, not the toolbar.
+            Conditionally mounted so the scrollHeight and the bubbles'
+            memoization are unaffected when find is closed. */}
+        {host.findOpen && (
+          <FindBar
+            query={host.findQuery}
+            onQueryChange={host.setFindQuery}
+            opts={host.findOpts}
+            onOptsChange={host.setFindOpts}
+            matches={host.findMatches}
+            activeIndex={host.findActiveIndex}
+            status={host.findStatus}
+            error={host.findError}
+            durationMs={host.findDurationMs}
+            peekOpen={host.findPeekOpen}
+            onPeekToggle={() => {
+              host.setFindPeekOpen((p) => !p)
+              console.info('[glyph find] peek', { open: !host.findPeekOpen })
+            }}
+            onAdvance={host.handleFindAdvance}
+            onJumpTo={host.handleFindJumpTo}
+            onClose={host.handleFindClose}
+          />
+        )}
+        {/* Per-session workspace band. Sits between the tab strip and
+            the message list as the calm, always-visible context anchor
+            for "where does this session run?". Distinct from the top
+            status-bar pill (which is window-wide chrome) — this one is
+            strictly per-tab and updates as you switch tabs. Click opens
+            the same folder picker as the status pill but stamps the
+            active session's workspaceCwd only. Visual: no slab, just a
+            soft hover pill aligned with the chat list's px-6 gutter so
+            it reads as part of the content, not chrome. */}
+        {pane && (
+          <div className="px-6 pt-2.5 pb-1 flex">
+            <button
+              type="button"
+              onClick={() => {
+                console.info('[glyph workspace-band] click', {
+                  uid: pane.uid,
+                  cwd: host.cwd,
+                })
+                host.handleChooseWorkspace()
+              }}
+              onContextMenu={(e) => {
+                // Step 3b: right-click on the workspace band is the
+                // discoverable pane-actions surface (Split right / Split
+                // down / Close pane). Step 4 adds a proper per-pane header
+                // strip with explicit buttons. Skip when no handler is
+                // wired so the browser default context menu still works.
+                if (onPaneContextMenu) {
+                  e.preventDefault()
+                  onPaneContextMenu(e)
+                }
+              }}
+              title={
+                host.cwd
+                  ? host.tr('chat:workspaceBand.tooltip', { path: host.cwd })
+                  : host.tr('chat:workspaceBand.emptyTooltip')
+              }
+              className="group inline-flex items-center gap-1.5 rounded-md px-2 py-1 -ms-2 text-[11px] text-fg-2 dark:text-fg-3 hover:text-fg-1 dark:hover:text-surface-0 hover:bg-surface-2 dark:hover:bg-fg-1/60 transition-colors max-w-full"
+            >
+              <svg
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.5"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="w-3.5 h-3.5 opacity-70 group-hover:opacity-100 transition-opacity shrink-0"
+                aria-hidden="true"
+              >
+                <path d="M2 5a1 1 0 0 1 1-1h3l1.5 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5z" />
+              </svg>
+              <span
+                dir="auto"
+                className="font-medium tracking-tight truncate max-w-[280px]"
+              >
+                {host.cwd ? basename(host.cwd) : host.tr('chat:workspaceBand.empty')}
+              </span>
+            </button>
+          </div>
+        )}
+        <div
+          ref={host.scrollRef}
+          onScroll={(e) => {
+            // Threshold (in CSS px) below which we consider "at bottom"
+            // and don't show the jump-to-bottom hint. 80 catches typical
+            // overshoots from the smooth-scroll on new messages.
+            const el = e.currentTarget
+            const atBottom =
+              el.scrollHeight - el.scrollTop - el.clientHeight < 80
+            if (atBottom && host.isScrolledUp) host.setIsScrolledUp(false)
+            else if (!atBottom && !host.isScrolledUp) host.setIsScrolledUp(true)
+          }}
+          className="flex-1 overflow-y-auto [scrollbar-gutter:stable]"
+        >
+          {/* PR-2: `glyph-chat-list` reads the message gap from the
+              user's density setting via --glyph-density-gap. `flex
+              flex-col` is required so CSS `gap` applies; replaces
+              the old `space-y-4` (margin-on-children pattern). */}
+          <div className="mx-auto max-w-5xl px-6 py-6 w-full flex flex-col glyph-chat-list">
+            {pane && pane.messages.length === 0 && (
+              // dir dropped — direction follows <html dir> via i18n.
+              <div className="text-center text-fg-2 py-16">
+                <p className="text-lg">{host.tr('chat:empty.title')}</p>
+                <p className="text-sm mt-2">{host.tr('chat:empty.body')}</p>
+              </div>
+            )}
+            {pane?.messages.map((m) => (
+              <ChatBubble
+                key={m.id}
+                message={m}
+                onPendingAction={
+                  m.pending
+                    ? (action) => {
+                        if (action === 'fire') host.handleQueueFireNow(pane.uid, m.id)
+                        else host.handleQueueCancel(pane.uid, m.id)
+                      }
+                    : undefined
+                }
+                onShellTogglePrompt={
+                  m.role === 'shell'
+                    ? (messageId) => host.handleShellTogglePrompt(pane.uid, messageId)
+                    : undefined
+                }
+                findHighlights={
+                  host.findOpen ? host.findHighlightsByMessage.get(m.id) : undefined
+                }
+                findActiveMatch={
+                  host.findOpen && host.findActiveMatch?.messageId === m.id
+                    ? host.findActiveMatch
+                    : null
+                }
+                findRegex={host.findOpen ? host.findPattern.regex : null}
+                findOpts={host.findOpen ? host.findOpts : undefined}
+              />
+            ))}
+            {pane?.error && (
+              <div
+                dir="ltr"
+                className="rounded-xl border border-red-300 bg-red-50 p-3 text-sm text-red-800 font-mono"
+              >
+                <div className="font-semibold mb-1">SDK error</div>
+                <div className="whitespace-pre-wrap">{pane.error}</div>
+              </div>
+            )}
+          </div>
+        </div>
+        {host.isScrolledUp && (
+          <button
+            type="button"
+            onClick={() => {
+              // eslint-disable-next-line no-console
+              console.info('[glyph chat] jump-to-bottom clicked')
+              host.scrollRef.current?.scrollTo({
+                top: host.scrollRef.current.scrollHeight,
+                behavior: 'smooth',
+              })
+            }}
+            title="קפוץ לסוף השיחה"
+            aria-label="קפוץ להודעה האחרונה"
+            className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-fg-1/90 hover:bg-fg-1 text-white rounded-full shadow-lg px-3 py-1.5 text-xs flex items-center gap-2 transition-opacity backdrop-blur-sm border border-white/10"
+          >
+            <span>↓ הצג הודעות חדשות</span>
+          </button>
+        )}
+      </main>
+      {pane && (
+        <Toolbar
+          session={pane}
+          onModelChange={host.handleModelChange}
+          onPermissionChange={host.handlePermissionChange}
+          onEffortChange={host.handleEffortChange}
+          onClearAgent={host.handleClearAgent}
+          onTogglePinAgent={host.handleTogglePinAgent}
+          accounts={host.accountsFile?.accounts ?? []}
+          windowAccountId={host.currentWindowAccountId}
+          onSetWindowAccount={async (accountId) => {
+            console.info('[glyph account] set-window-account dispatch', {
+              window: host.currentWindowLabel,
+              accountId,
+            })
+            try {
+              await invoke('glyph_set_window_account', {
+                windowLabel: host.currentWindowLabel,
+                accountId,
+              })
+              // Refresh local state + every other window's listener
+              // by emitting glyph:accounts-changed (the App-level
+              // load() picks it up). Optimistic update keeps the
+              // chip from flashing the old value mid-roundtrip.
+              host.setAccountsFile((prev: typeof host.accountsFile) =>
+                prev
+                  ? {
+                      ...prev,
+                      perWindowAccount: {
+                        ...prev.perWindowAccount,
+                        [host.currentWindowLabel]: accountId,
+                      },
+                    }
+                  : prev,
+              )
+              void emit('glyph:accounts-changed', {})
+            } catch (e) {
+              console.error('[glyph account] set-window-account failed', e)
+            }
+          }}
+          onSwitchSessionAccount={(accountId) => {
+            if (!pane || pane.accountId === accountId) return
+            console.info('[glyph account] switch session account', {
+              uid: pane.uid,
+              from: pane.accountId,
+              to: accountId,
+              hadClaudeSession: !!pane.claudeSessionId,
+            })
+            // Drop claudeSessionId on switch — claude --resume is
+            // tied to the credential that created the session, so
+            // the next turn cannot resume under the new account.
+            // React-side history stays visible; claude server-side
+            // starts fresh.
+            const targetUid = pane.uid
+            host.setSessions((prev) =>
+              prev.map((s) =>
+                s.uid === targetUid
+                  ? { ...s, accountId, claudeSessionId: null }
+                  : s,
+              ),
+            )
+          }}
+          onOpenNewTabWithAccount={(accountId) => {
+            if (!pane) return
+            console.info('[glyph account] new-tab-with-account', {
+              fromUid: pane.uid,
+              accountId,
+              hasDraft: (pane.composerDraft ?? '').length > 0,
+            })
+            host.sessionCounter.current += 1
+            const fresh: Session = {
+              ...newSession(host.sessionCounter.current),
+              accountId,
+              // Preserve composer draft + per-session prefs so the
+              // branch feels like a continuation, not a surprise.
+              composerDraft: pane.composerDraft ?? '',
+              selectedModel: pane.selectedModel,
+              permissionMode: pane.permissionMode,
+              effort: pane.effort,
+            }
+            host.setSessions((prev) => [...prev, fresh])
+            host.setActiveUid(fresh.uid)
+          }}
+          onOpenAccountsSettings={() => {
+            host.setSettingsInitialCategory('accounts')
+            host.setShowSettings(true)
+          }}
+          onOpenContextMenu={host.openContextMenu}
+        />
+      )}
+      <StreamingStatus
+        startedAt={pane?.streamStartedAt ?? null}
+        slashCommands={pane?.slashCommands ?? []}
+        liveTokens={pane?.liveTokens ?? null}
+        agent={pane?.selectedAgent ?? null}
+      />
+      <ShellQueueChip
+        pending={
+          pane
+            ? pane.messages
+                .filter(
+                  (m) =>
+                    m.role === 'shell' &&
+                    m.shell &&
+                    m.shell.includeInPrompt &&
+                    m.shell.consumedAt == null
+                )
+                .map((m) => ({
+                  id: m.id,
+                  command: m.shell!.command,
+                  bytes:
+                    m.shell!.stdout.length + m.shell!.stderr.length,
+                }))
+            : []
+        }
+        onDropEntry={(messageId) => {
+          if (!pane) return
+          host.handleShellTogglePrompt(pane.uid, messageId)
+        }}
+        onClearAll={() => {
+          if (!pane) return
+          const sessionUid = pane.uid
+          host.setSessions((prev) =>
+            prev.map((s) => {
+              if (s.uid !== sessionUid) return s
+              const messages = s.messages.map((m) =>
+                m.role === 'shell' &&
+                m.shell &&
+                m.shell.includeInPrompt &&
+                m.shell.consumedAt == null
+                  ? { ...m, shell: { ...m.shell, includeInPrompt: false } }
+                  : m
+              )
+              return { ...s, messages }
+            })
+          )
+        }}
+      />
+      <Composer
+        onSend={host.handleSend}
+        onInterruptSend={host.handleInterruptSend}
+        onCancel={host.handleCancel}
+        streaming={pane?.isStreaming ?? false}
+        queuedCount={pane?.queue.length ?? 0}
+        pendingInsert={host.pendingInsert}
+        onInsertHandled={() => host.setPendingInsert(null)}
+        pendingReplace={host.pendingReplace}
+        onReplaceHandled={() => host.setPendingReplace(null)}
+        pendingAttachments={host.pendingAttachments}
+        onAttachmentsHandled={() => host.setPendingAttachments(null)}
+        paletteItems={host.paletteItems}
+        onSlashAction={host.handleSlashAction}
+        sessionUid={pane?.uid ?? ''}
+        initialDraft={pane?.composerDraft ?? ''}
+        onDraftChange={(text) => {
+          if (!pane) return
+          const targetUid = pane.uid
+          host.setSessions((prev) =>
+            prev.map((s) =>
+              s.uid === targetUid && s.composerDraft !== text
+                ? { ...s, composerDraft: text }
+                : s,
+            ),
+          )
+        }}
+        history={host.cwd ? host.historyByWorkspace[host.cwd] ?? [] : []}
+        onHistoryAdd={host.handleHistoryAdd}
+        onClearChat={() => {
+          // eslint-disable-next-line no-console
+          console.info('[glyph shortcut] ctrl+l dispatched → handleSlashAction(clear)')
+          host.handleSlashAction('clear', '')
+        }}
+        onOpenHistorySearch={() => {
+          // eslint-disable-next-line no-console
+          console.info('[glyph history] open search modal')
+          host.setHistorySearchOpen(true)
+        }}
+        workspaceFiles={host.workspaceFiles}
+        workspaceCwd={host.cwd}
+        composerSettings={host.glyphSettings.composer ?? DEFAULT_COMPOSER}
+        onComposerSettingsChange={(patch) => {
+          // Persist composer changes from inside the Composer back
+          // to glyph-settings.json. Used by the voice mic's
+          // right-click language toggle (Polish: language survives
+          // restart). Merges with the existing composer block so
+          // unrelated fields aren't reset.
+          host.updateGlyphSettings({
+            composer: {
+              ...(host.glyphSettings.composer ?? DEFAULT_COMPOSER),
+              ...patch,
+            },
+          })
+        }}
+      />
+    </>
+  )
+}
+
+// PaneErrorBoundary — wraps each PaneSurface inside ResizableLayout so a
+// render crash in one pane (a malformed tool message, a bad attachment
+// blob, etc.) doesn't unmount the whole tab and take its siblings with
+// it. Per the council's "Security" section in
+// _plans/2026-05-18-split-panes-per-tab.md: crash isolation is the only
+// reason this exists. Recovery UI is intentionally minimal — title +
+// error excerpt + "Try again" (re-mount) + "Close pane" (delegate to
+// the same callback the header strip's × uses).
+//
+// Class component because the React functional API still has no
+// useErrorBoundary; using a class is the standard pattern.
+interface PaneErrorBoundaryProps {
+  paneId: PaneId
+  onClose: () => void
+  children: ReactNode
+}
+interface PaneErrorBoundaryState {
+  error: Error | null
+}
+class PaneErrorBoundary extends Component<
+  PaneErrorBoundaryProps,
+  PaneErrorBoundaryState
+> {
+  state: PaneErrorBoundaryState = { error: null }
+  static getDerivedStateFromError(error: Error): PaneErrorBoundaryState {
+    return { error }
+  }
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    // eslint-disable-next-line no-console
+    console.error('[panes error] render crash', {
+      paneId: this.props.paneId,
+      message: error.message,
+      stack: error.stack,
+      componentStack: info.componentStack,
+    })
+  }
+  render() {
+    if (this.state.error) {
+      const title = i18n.t('chrome:menus.paneCrashTitle')
+      const tryAgain = i18n.t('chrome:menus.paneCrashTryAgain')
+      const closePane = i18n.t('chrome:menus.closePane')
+      return (
+        <div className="flex-1 flex flex-col items-center justify-center p-6 gap-3 text-center">
+          <div className="text-sm font-medium text-red-600 dark:text-red-400">
+            {title}
+          </div>
+          <pre
+            dir="ltr"
+            className="text-xs text-fg-2 dark:text-fg-3 max-w-md whitespace-pre-wrap break-words font-mono opacity-70"
+          >
+            {this.state.error.message}
+          </pre>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => this.setState({ error: null })}
+              className="text-xs px-3 py-1 rounded border border-strong dark:border-default hover:bg-surface-2 dark:hover:bg-fg-1"
+            >
+              {tryAgain}
+            </button>
+            <button
+              type="button"
+              onClick={this.props.onClose}
+              className="text-xs px-3 py-1 rounded border border-red-300 dark:border-red-700 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950"
+            >
+              {closePane}
+            </button>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
+// ResizableLayout — walks a tab's LayoutNode tree and renders a PaneSurface
+// per leaf. Container nodes render through `react-resizable-panels` v4
+// (Group / Panel / Separator). Leaves get an onMouseDown that promotes
+// them to the active pane on click. The active-pane visual border is
+// applied here (not in PaneSurface) so it only ever appears when there
+// are multiple panes to disambiguate between.
+interface ResizableLayoutProps {
+  tab: Tab | null
+  sessions: Session[]
+  host: PaneSurfaceHost
+  activePaneId: PaneId
+  onFocusPane: (paneId: PaneId) => void
+  onPaneContextMenu: (e: React.MouseEvent, paneId: PaneId) => void
+  // Step 4a: react-resizable-panels reports the container's new ratio
+  // map (0..100 percentages, keyed by panel id) after the user releases
+  // the divider. We translate it back into ordered ratios (0..1 floats)
+  // and stash it into tabLayouts so a refresh restores the user's drag.
+  onUpdateRatios: (
+    tabId: TabId,
+    containerId: ContainerId,
+    ratios: number[],
+  ) => void
+  // Step 4c: close a specific pane (called by the per-pane header strip's
+  // × button). App's closeActivePane(paneId) accepts the optional arg.
+  onClosePane: (paneId: PaneId) => void
+}
+
+function ResizableLayout({
+  tab,
+  sessions,
+  host,
+  activePaneId,
+  onFocusPane,
+  onPaneContextMenu,
+  onUpdateRatios,
+  onClosePane,
+}: ResizableLayoutProps) {
+  if (!tab) {
+    return <PaneSurface pane={null} host={host} />
+  }
+  // Step 4b: zoom mode renders ONLY the zoomed pane at full size, ignoring
+  // the rest of the layout tree. The amber inset ring signals "zoomed"
+  // (distinct from the blue active-pane ring) so the user knows why
+  // they're not seeing their siblings. Falls through to the normal tree
+  // walk if zoomedPaneId points at a stale pane (defensive).
+  if (tab.zoomedPaneId !== null) {
+    const zoomedId = tab.zoomedPaneId
+    const pane = sessions.find((s) => s.uid === zoomedId) ?? null
+    if (pane) {
+      return (
+        <div
+          className="flex-1 flex flex-col min-h-0 ring-1 ring-inset ring-amber-400/60 dark:ring-amber-300/50"
+          onMouseDown={() => onFocusPane(zoomedId)}
+        >
+          <PaneErrorBoundary
+            paneId={zoomedId}
+            onClose={() => onClosePane(zoomedId)}
+          >
+            <PaneSurface
+              pane={pane}
+              host={host}
+              onPaneContextMenu={(e) => onPaneContextMenu(e, zoomedId)}
+              onClosePane={() => onClosePane(zoomedId)}
+            />
+          </PaneErrorBoundary>
+        </div>
+      )
+    }
+  }
+  const isSplit = tab.layout.kind === 'container'
+
+  function renderLeaf(
+    leaf: { kind: 'leaf'; paneId: PaneId },
+    insideContainer: boolean,
+  ): ReactNode {
+    const pane = sessions.find((s) => s.uid === leaf.paneId) ?? null
+    const isActiveLeaf = leaf.paneId === activePaneId
+    // Step 3b active border: only render when there's more than one pane
+    // in the tab — a single-pane tab doesn't need a "you are here" hint.
+    const borderClass = isSplit
+      ? isActiveLeaf
+        ? 'ring-1 ring-inset ring-blue-400/60 dark:ring-blue-300/50'
+        : 'ring-1 ring-inset ring-transparent'
+      : ''
+    // The leaf wrapper only owns focus-on-click. Right-click routing
+    // is wired inside PaneSurface (workspace band onContextMenu →
+    // host.onPaneContextMenu) so browser-native context menus still
+    // work inside textareas and message bubbles.
+    const inner = (
+      <div
+        className={`flex-1 flex flex-col min-h-0 ${borderClass}`}
+        onMouseDown={() => onFocusPane(leaf.paneId)}
+      >
+        <PaneErrorBoundary
+          paneId={leaf.paneId}
+          onClose={() => onClosePane(leaf.paneId)}
+        >
+          <PaneSurface
+            pane={pane}
+            host={host}
+            onPaneContextMenu={(e) => onPaneContextMenu(e, leaf.paneId)}
+            onClosePane={isSplit ? () => onClosePane(leaf.paneId) : undefined}
+          />
+        </PaneErrorBoundary>
+      </div>
+    )
+    if (insideContainer) {
+      // Inside Group: each leaf gets its own Panel sized by ratio. The
+      // Panel internally renders a wrapper div with overflow:auto — we
+      // override to overflow:hidden because PaneSurface manages its own
+      // transcript scroll. className adds the flex column directives so
+      // PaneSurface's children stack vertically.
+      return (
+        <RrpPanel
+          key={leaf.paneId}
+          id={leaf.paneId}
+          defaultSize={undefined}
+          minSize="15%"
+          className="flex flex-col"
+          style={{ overflow: 'hidden' }}
+        >
+          {inner}
+        </RrpPanel>
+      )
+    }
+    return inner
+  }
+
+  function renderNode(node: LayoutNode, insideContainer: boolean): ReactNode {
+    if (node.kind === 'leaf') {
+      return renderLeaf(node, insideContainer)
+    }
+    const orientation = node.dir === 'row' ? 'horizontal' : 'vertical'
+    // Build the panel id → percentage map for defaultLayout. Library
+    // expects 0..100 numbers; our ratios are 0..1 floats.
+    const defaultLayout: Record<string, number> = {}
+    for (let i = 0; i < node.children.length; i++) {
+      const c = node.children[i]
+      const id = c.kind === 'leaf' ? c.paneId : c.id
+      defaultLayout[id] = (node.ratios[i] ?? 1 / node.children.length) * 100
+    }
+    const children: ReactNode[] = []
+    node.children.forEach((c, i) => {
+      if (i > 0) {
+        children.push(<RrpSeparator key={`sep-${node.id}-${i}`} />)
+      }
+      if (c.kind === 'leaf') {
+        children.push(renderLeaf(c, true))
+      } else {
+        // Nested container (step 4): wrap the recursive Group in a Panel
+        // so it slots into its parent Group's layout. The Panel's overflow
+        // override matches the leaf case so scroll containment is consistent.
+        children.push(
+          <RrpPanel
+            key={c.id}
+            id={c.id}
+            minSize="15%"
+            className="flex flex-col"
+            style={{ overflow: 'hidden' }}
+          >
+            {renderNode(c, false)}
+          </RrpPanel>,
+        )
+      }
+    })
+    return (
+      <RrpGroup
+        key={node.id}
+        id={node.id}
+        orientation={orientation}
+        defaultLayout={defaultLayout}
+        onLayoutChanged={(layout) => {
+          // Library calls this after pointer release. layout is a map of
+          // panel id → percent (0..100). Convert back to an ordered
+          // ratios[] aligned with node.children, fall back to the prior
+          // ratio when a panel id is missing from the report.
+          if (!tab) return
+          const newRatios = node.children.map((c, i) => {
+            const id = c.kind === 'leaf' ? c.paneId : c.id
+            const pct = layout[id]
+            return typeof pct === 'number'
+              ? pct / 100
+              : node.ratios[i] ?? 1 / node.children.length
+          })
+          onUpdateRatios(tab.id, node.id, newRatios)
+        }}
+        style={{ flex: 1, minHeight: 0, minWidth: 0 }}
+      >
+        {children}
+      </RrpGroup>
+    )
+  }
+
+  return renderNode(tab.layout, false)
+}
 
 function App() {
   // i18n hook: triggers re-render on languageChanged so the tray-sync
@@ -11310,6 +12714,128 @@ function App() {
   const [archivedSessions, setArchivedSessions] = useState<Session[]>([])
   const [resumePickerOpen, setResumePickerOpen] = useState(false)
   const [activeUid, setActiveUid] = useState<string>(() => sessions[0].uid)
+
+  // Step 3a: layout overrides per tab. Empty in single-leaf mode (every
+  // tab inherits the default leaf-of-its-session layout). When step 3b's
+  // splitPane action lands, it writes a container layout into this map
+  // under the tab id; the tabs useMemo below reads it back.
+  //
+  // We keep this *separate* from sessions[] so tab-level metadata (name,
+  // color, muted, pinned) continues to flow from Session unchanged — the
+  // only thing tabLayouts owns is the layout tree itself + per-tab
+  // active/zoom state. Step 3c persists this slot as the v2 on-disk
+  // contract.
+  const [tabLayouts, setTabLayouts] = useState<Record<TabId, TabLayoutOverride>>({})
+
+  // Garbage-collect tabLayouts entries whose tab/session no longer exists
+  // (closed tabs, popped-out tabs). Defensive — keeps the override map
+  // from leaking. Returns prev unchanged when nothing to drop so we
+  // don't trigger a render storm.
+  useEffect(() => {
+    const liveIds = new Set(sessions.map((s) => s.uid))
+    setTabLayouts((prev) => {
+      let changed = false
+      const next: Record<TabId, TabLayoutOverride> = {}
+      for (const [id, override] of Object.entries(prev)) {
+        if (liveIds.has(id)) {
+          next[id] = override
+        } else {
+          changed = true
+          // eslint-disable-next-line no-console
+          console.info('[panes runtime] gc tabLayout', { tabId: id })
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [sessions])
+
+  // Step 3c orphan-promote: a session marked as a secondary pane
+  // (parentTabId set) whose parent tab is gone OR whose parent's layout
+  // doesn't reference this pane is an orphan. Strip parentTabId so the
+  // pane surfaces as its own tab — preserves the conversation rather than
+  // leaving an invisible-but-billed session in `sessions[]`. React 18
+  // batches the load's setSessions + setTabLayouts so this effect never
+  // sees a half-loaded state mid-render.
+  useEffect(() => {
+    setSessions((prev) => {
+      let changed = false
+      const next = prev.map((s) => {
+        if (!s.parentTabId) return s
+        const override = tabLayouts[s.parentTabId]
+        const referenced =
+          override !== undefined &&
+          layoutReferencesPane(override.layout, s.uid)
+        if (referenced) return s
+        changed = true
+        // eslint-disable-next-line no-console
+        console.info('[panes runtime] orphan-promote', {
+          paneUid: s.uid,
+          parentTabId: s.parentTabId,
+          reason: override ? 'pane not in layout' : 'no tabLayouts entry',
+        })
+        const promoted = { ...s }
+        delete promoted.parentTabId
+        return promoted
+      })
+      return changed ? next : prev
+    })
+  }, [sessions, tabLayouts])
+
+  // Step 2: derive the tab-shaped view from sessions[]. Step 3a: layouts
+  // come from `tabLayouts[s.uid]` when an override exists, else fall
+  // back to the single-leaf default. With no overrides today this is
+  // still a 1:1 derivation; step 3b populates overrides on split.
+  // Step 3b: filter to primaries (no parentTabId) so secondary panes don't
+  // surface as their own tabs. tabSessions[] is the strip-visible subset
+  // shared with TabStrip + tab-cycle. Layout for each tab is the override
+  // when set, else the single-leaf default.
+  const tabSessions = useMemo(
+    () => sessions.filter((s) => !s.parentTabId),
+    [sessions],
+  )
+  const tabs: Tab[] = useMemo(
+    () =>
+      tabSessions.map((s) => {
+        const override = tabLayouts[s.uid]
+        return {
+          id: s.uid,
+          name: s.title,
+          color: s.color ?? undefined,
+          pinned: s.pinned,
+          muted: s.muted,
+          archivedAt: s.archivedAt,
+          layout: override?.layout ?? { kind: 'leaf', paneId: s.uid },
+          activePaneId: override?.activePaneId ?? s.uid,
+          zoomedPaneId: override?.zoomedPaneId ?? null,
+        }
+      }),
+    [tabSessions, tabLayouts],
+  )
+  // activeTabId is the *tab* that contains activeUid. For primaries
+  // (the common case) tab.id === activeUid. For secondary panes we look
+  // up the pane's parentTabId.
+  const activeTabId: TabId = useMemo(() => {
+    const live = sessions.find((s) => s.uid === activeUid)
+    return live?.parentTabId ?? activeUid
+  }, [sessions, activeUid])
+  const activeTab: Tab | null = tabs.find((t) => t.id === activeTabId) ?? null
+
+  // Rule-14 observability: log the derived shape on every change so a
+  // future reader (or a bug report) can confirm tabs[] tracks sessions[]
+  // without drift. Sample-only payload keeps the console readable.
+  useEffect(() => {
+    // eslint-disable-next-line no-console
+    console.info('[panes runtime] derived', {
+      tabCount: tabs.length,
+      activeTabId,
+      overrideCount: Object.keys(tabLayouts).length,
+      sample: tabs.slice(0, 3).map((t) => ({
+        id: t.id,
+        leaf: t.layout.kind === 'leaf' ? t.layout.paneId : 'container',
+      })),
+    })
+  }, [tabs, activeTabId, tabLayouts])
+
   const [bypassConfirmFor, setBypassConfirmFor] = useState<string | null>(null)
   const [accountModalOpen, setAccountModalOpen] = useState(false)
   const [aboutOpen, setAboutOpen] = useState(false)
@@ -11346,13 +12872,18 @@ function App() {
     DEFAULT_GLYPH_SETTINGS
   )
   const [themePickerOpen, setThemePickerOpen] = useState(false)
-  // Resolved binary theme (light/dark) for the header toggle's icon. Tracks
-  // both the user's explicit choice AND OS prefers-color-scheme flips when
-  // the choice is 'auto', so the sun/moon glyph never falls out of sync with
-  // what's actually painted on screen.
-  const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() =>
-    resolveTheme(DEFAULT_GLYPH_SETTINGS.theme)
-  )
+  // Resolved appearance ('light'|'dark') of the currently active theme. Used
+  // for the header sun/moon toggle and any other UI that needs a binary
+  // light/dark fact regardless of which sibling theme is picked. Updated
+  // by the effect below in response to both the user's themeId change AND
+  // OS prefers-color-scheme flips when themeAutoPair is set.
+  const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() => {
+    const resolved = resolveThemeId(
+      DEFAULT_GLYPH_SETTINGS.themeId,
+      DEFAULT_GLYPH_SETTINGS.themeAutoPair
+    )
+    return findBundledTheme(resolved)?.appearance ?? 'light'
+  })
   const [keybindingsModalOpen, setKeybindingsModalOpen] = useState(false)
   const [statuslineModalOpen, setStatuslineModalOpen] = useState(false)
   const [renameModalOpen, setRenameModalOpen] = useState(false)
@@ -11460,7 +12991,12 @@ function App() {
                 bErr
               )
             }
-            applyTheme(DEFAULT_GLYPH_SETTINGS.theme)
+            applyTheme(
+              DEFAULT_GLYPH_SETTINGS.themeId,
+              DEFAULT_GLYPH_SETTINGS.themeAutoPair,
+              DEFAULT_GLYPH_SETTINGS.themeLightnessOffset,
+              DEFAULT_GLYPH_SETTINGS.appearance?.accentColor
+            )
             applyAppearance(DEFAULT_GLYPH_SETTINGS.appearance)
             applyTypography(DEFAULT_GLYPH_SETTINGS.typography)
             applyLayout(DEFAULT_GLYPH_SETTINGS.layout)
@@ -11494,6 +13030,48 @@ function App() {
               )
             }
           }
+          // PR1a schema-2 migration: the legacy `theme: 'light'|'dark'|'auto'`
+          // field is replaced by `themeId` + optional `themeAutoPair`. Read
+          // via untyped access since the field no longer exists on the
+          // GlyphSettings type. The fall-through default ('auto') matches
+          // pre-PR behavior so settings files written before the field was
+          // populated still produce sensible output.
+          const legacyTheme = (
+            parsed as { theme?: 'light' | 'dark' | 'auto' }
+          ).theme
+          const hasNewThemeId =
+            typeof (parsed as { themeId?: unknown }).themeId === 'string'
+          if (!hasNewThemeId && legacyTheme !== undefined) {
+            if (legacyTheme === 'light') {
+              ;(parsed as { themeId?: string }).themeId = 'glyph-light'
+              ;(parsed as { themeAutoPair?: ThemeAutoPair }).themeAutoPair =
+                undefined
+            } else if (legacyTheme === 'dark') {
+              ;(parsed as { themeId?: string }).themeId = 'glyph-dark'
+              ;(parsed as { themeAutoPair?: ThemeAutoPair }).themeAutoPair =
+                undefined
+            } else {
+              // 'auto' or anything unexpected -> Glyph default pair.
+              ;(parsed as { themeId?: string }).themeId = FALLBACK_THEME_ID
+              ;(parsed as { themeAutoPair?: ThemeAutoPair }).themeAutoPair = {
+                ...DEFAULT_THEME_AUTO_PAIR,
+              }
+            }
+            console.info('[glyph settings] migrated theme -> themeId', {
+              from: legacyTheme,
+              to: (parsed as { themeId?: string }).themeId,
+              autoPair: (parsed as { themeAutoPair?: ThemeAutoPair })
+                .themeAutoPair,
+            })
+            // Strip the dead field so it doesn't get re-saved.
+            delete (parsed as { theme?: unknown }).theme
+          }
+          // Migrate the legacy `catppuccin-mocha` preset reference if any
+          // user has it pinned in claudePins - no-op for the theme system,
+          // but the preset's PATCH is now { themeId: 'catppuccin-mocha' }
+          // instead of { theme: 'dark', accentColor: '#cba6f7' }, so settings
+          // files don't carry the lie forward (see preset rewrite below).
+          // Per the council's "fix the catppuccin-mocha lie" point.
           // One-shot strip of the legacy System-B `savedBounds` field
           // from `window`. Owned by tauri-plugin-window-state now; leaving
           // it in place would be dead data re-saved on every settings
@@ -11558,7 +13136,12 @@ function App() {
             },
           }
           setGlyphSettings(merged)
-          applyTheme(merged.theme)
+          applyTheme(
+            merged.themeId,
+            merged.themeAutoPair,
+            merged.themeLightnessOffset,
+            merged.appearance?.accentColor
+          )
           applyAppearance(merged.appearance)
           applyTypography(merged.typography)
           applyLayout(merged.layout)
@@ -11571,7 +13154,9 @@ function App() {
           applyLanguage(merged.language)
           console.info('[glyph settings] loaded', {
             schemaVersion: merged.schemaVersion,
-            theme: merged.theme,
+            themeId: merged.themeId,
+            themeAutoPair: merged.themeAutoPair,
+            themeLightnessOffset: merged.themeLightnessOffset,
             accent: merged.appearance?.accentColor,
             typography: merged.typography,
             layout: merged.layout,
@@ -11582,7 +13167,12 @@ function App() {
             language: merged.language,
           })
         } else {
-          applyTheme(DEFAULT_GLYPH_SETTINGS.theme)
+          applyTheme(
+            DEFAULT_GLYPH_SETTINGS.themeId,
+            DEFAULT_GLYPH_SETTINGS.themeAutoPair,
+            DEFAULT_GLYPH_SETTINGS.themeLightnessOffset,
+            DEFAULT_GLYPH_SETTINGS.appearance?.accentColor
+          )
           applyAppearance(DEFAULT_GLYPH_SETTINGS.appearance)
           applyTypography(DEFAULT_GLYPH_SETTINGS.typography)
           applyLayout(DEFAULT_GLYPH_SETTINGS.layout)
@@ -11593,7 +13183,12 @@ function App() {
       })
       .catch((e) => {
         console.error('[glyph settings] load_glyph_settings failed', e)
-        applyTheme(DEFAULT_GLYPH_SETTINGS.theme)
+        applyTheme(
+          DEFAULT_GLYPH_SETTINGS.themeId,
+          DEFAULT_GLYPH_SETTINGS.themeAutoPair,
+          DEFAULT_GLYPH_SETTINGS.themeLightnessOffset,
+          DEFAULT_GLYPH_SETTINGS.appearance?.accentColor
+        )
         applyAppearance(DEFAULT_GLYPH_SETTINGS.appearance)
         applyTypography(DEFAULT_GLYPH_SETTINGS.typography)
         applyLayout(DEFAULT_GLYPH_SETTINGS.layout)
@@ -11616,42 +13211,68 @@ function App() {
     )
   }, [glyphSettings])
 
-  // Reflect the OS theme change when the user picks 'auto'. We swap the
-  // `.dark` class as the system flips light↔dark.
+  // Reflect OS color-scheme changes when themeAutoPair is set. Re-applies
+  // the theme through the full pipeline so the new sibling's palette
+  // (different from `.dark` flipping alone) lands in one frame. No-op
+  // when themeAutoPair is undefined - the user picked a specific theme
+  // and OS pref is irrelevant.
   useEffect(() => {
     if (typeof window === 'undefined' || !window.matchMedia) return
+    if (!glyphSettings.themeAutoPair) return
     const mq = window.matchMedia('(prefers-color-scheme: dark)')
     const onChange = () => {
-      if (glyphSettings.theme === 'auto') applyTheme('auto')
+      applyTheme(
+        glyphSettings.themeId,
+        glyphSettings.themeAutoPair,
+        glyphSettings.themeLightnessOffset,
+        glyphSettings.appearance?.accentColor
+      )
     }
     mq.addEventListener('change', onChange)
     return () => mq.removeEventListener('change', onChange)
-  }, [glyphSettings.theme])
+  }, [
+    glyphSettings.themeId,
+    glyphSettings.themeAutoPair,
+    glyphSettings.themeLightnessOffset,
+    glyphSettings.appearance?.accentColor,
+  ])
 
-  // Mirror the resolved theme into local state so the header toggle's icon
-  // re-renders both when the user changes choice AND when the OS pref flips
-  // while we're in 'auto'. Kept separate from the effect above so the DOM
-  // application (applyTheme) and the React state mirror stay decoupled.
+  // Mirror the resolved theme's appearance into local state so the header
+  // toggle's icon re-renders both when the user changes themeId AND when
+  // the OS pref flips while themeAutoPair is set. Kept separate from the
+  // effect above so the DOM application (applyTheme) and the React state
+  // mirror stay decoupled.
   useEffect(() => {
     const update = () => {
-      const next = resolveTheme(glyphSettings.theme)
+      const resolvedId = resolveThemeId(
+        glyphSettings.themeId,
+        glyphSettings.themeAutoPair
+      )
+      const next: 'light' | 'dark' =
+        findBundledTheme(resolvedId)?.appearance ?? 'light'
       setResolvedTheme((prev) => {
         if (prev !== next) {
           console.info('[glyph theme] resolved changed', {
-            choice: glyphSettings.theme,
-            resolved: next,
+            themeId: glyphSettings.themeId,
+            autoPair: glyphSettings.themeAutoPair,
+            resolvedId,
+            appearance: next,
           })
         }
         return next
       })
     }
     update()
-    if (glyphSettings.theme === 'auto' && typeof window !== 'undefined' && window.matchMedia) {
+    if (
+      glyphSettings.themeAutoPair &&
+      typeof window !== 'undefined' &&
+      window.matchMedia
+    ) {
       const mq = window.matchMedia('(prefers-color-scheme: dark)')
       mq.addEventListener('change', update)
       return () => mq.removeEventListener('change', update)
     }
-  }, [glyphSettings.theme])
+  }, [glyphSettings.themeId, glyphSettings.themeAutoPair])
 
   // Merge a partial patch into the current settings. Pure: persistence is
   // handled by the effect above that watches glyphSettings. applyTheme,
@@ -11662,7 +13283,28 @@ function App() {
     (patch: Partial<GlyphSettings>) => {
       setGlyphSettings((prev) => {
         const next = { ...prev, ...patch }
-        if (patch.theme && patch.theme !== prev.theme) applyTheme(next.theme)
+        // Theme application fires when any of the four theme axes changes:
+        // themeId, themeAutoPair, themeLightnessOffset, or the accent
+        // override (lives under appearance.accentColor). Uses `in` checks
+        // rather than `!== undefined` so callers can explicitly clear
+        // themeAutoPair by passing { themeAutoPair: undefined }.
+        const themeChanged =
+          ('themeId' in patch && patch.themeId !== prev.themeId) ||
+          ('themeAutoPair' in patch &&
+            JSON.stringify(patch.themeAutoPair) !==
+              JSON.stringify(prev.themeAutoPair)) ||
+          ('themeLightnessOffset' in patch &&
+            patch.themeLightnessOffset !== prev.themeLightnessOffset) ||
+          (patch.appearance?.accentColor !== undefined &&
+            patch.appearance.accentColor !== prev.appearance?.accentColor)
+        if (themeChanged) {
+          applyTheme(
+            next.themeId,
+            next.themeAutoPair,
+            next.themeLightnessOffset,
+            next.appearance?.accentColor
+          )
+        }
         // Each nested section is deep-merged so a caller can pass a
         // partial group (e.g. `{ typography: { chatFontSize: 17 } }`)
         // without wiping the other keys in that group. Then the
@@ -13058,6 +14700,11 @@ function App() {
             undoStack?: unknown[]
             redoStack?: unknown[]
             archivedSessions?: unknown[]
+            // Step 3c: layout overrides from prior session. Shape matches
+            // `Record<TabId, TabLayoutOverride>`; cast lazily and let the
+            // gc + orphan-promote effects fix anything that doesn't match
+            // the current sessions[].
+            tabLayouts?: unknown
           }
           sessionsArr = obj.sessions ?? []
           if (Array.isArray(obj.undoStack))
@@ -13067,11 +14714,30 @@ function App() {
           if (Array.isArray(obj.archivedSessions)) {
             setArchivedSessions(obj.archivedSessions.map(fromPersisted))
           }
+          if (
+            obj.tabLayouts &&
+            typeof obj.tabLayouts === 'object' &&
+            !Array.isArray(obj.tabLayouts)
+          ) {
+            const hydrated = obj.tabLayouts as Record<string, TabLayoutOverride>
+            // eslint-disable-next-line no-console
+            console.info('[panes runtime] hydrate tabLayouts', {
+              tabCount: Object.keys(hydrated).length,
+            })
+            setTabLayouts(hydrated)
+          }
         }
         if (sessionsArr.length > 0) {
           const loaded = sessionsArr.map(fromPersisted)
           setSessions(loaded)
-          setActiveUid(loaded[loaded.length - 1].uid)
+          // Step 3c: prefer the last *primary* (tab session) as the
+          // initial active uid — falls back to the very last session if
+          // every loaded session is somehow a secondary pane (shouldn't
+          // happen with the orphan-promote effect but defensive).
+          const lastPrimary =
+            [...loaded].reverse().find((s) => !s.parentTabId) ??
+            loaded[loaded.length - 1]
+          setActiveUid(lastPrimary.uid)
           const max = loaded.reduce((acc, s) => {
             const m = /שיחה (\d+)/.exec(s.title)
             return m ? Math.max(acc, parseInt(m[1], 10)) : acc
@@ -13163,6 +14829,11 @@ function App() {
 
   // Save sessions on a debounce. Sessions are saved with 200ms debounce
   // (chatty but harmless coalescing of message updates).
+  //
+  // Step 3c persists `tabLayouts` alongside sessions so split layouts
+  // survive a restart. The Rust side handles the payload as
+  // `serde_json::Value` — any extra fields round-trip without typed
+  // changes — so this is purely a React-side addition.
   useEffect(() => {
     if (!hasLoaded) return
     const timer = setTimeout(() => {
@@ -13171,13 +14842,14 @@ function App() {
         undoStack,
         redoStack,
         archivedSessions: archivedSessions.map(toPersistable),
+        tabLayouts,
       }
       invoke('save_sessions', { sessions: payload }).catch((e) =>
         console.error('save_sessions failed:', e)
       )
     }, 200)
     return () => clearTimeout(timer)
-  }, [sessions, archivedSessions, hasLoaded])
+  }, [sessions, archivedSessions, tabLayouts, hasLoaded])
 
   // Save undo/redo immediately (no debounce) when they change. The action that
   // just happened may trigger a Tauri dev rebuild (file watcher), which kills
@@ -13188,6 +14860,7 @@ function App() {
       sessions: sessions.map(toPersistable),
       undoStack,
       redoStack,
+      tabLayouts,
     }
     invoke('save_sessions', { sessions: payload }).catch((e) =>
       console.error('save_sessions failed:', e)
@@ -13872,6 +15545,20 @@ function App() {
   // directly. A ref read at call time always sees the latest value.
   const handleCloseSessionRef = useRef<((uid: string) => void) | null>(null)
 
+  // Step 5d: forward-refs for the pane chord handlers. Same TDZ reason
+  // as above — the central keyboard dispatcher above this point dispatches
+  // pane chords via these refs so it sees the latest closure (which
+  // captures the latest activeTab / activeUid via useCallback) without
+  // having to be remounted on every activeTab change.
+  const togglePaneZoomRef = useRef<(() => void) | null>(null)
+  const closeActivePaneRef = useRef<((paneId?: PaneId) => void) | null>(null)
+  const focusPaneInDirectionRef = useRef<
+    ((dir: 'left' | 'right' | 'up' | 'down') => void) | null
+  >(null)
+  const splitActivePaneRef = useRef<
+    ((dir: 'row' | 'col', position?: 'before' | 'after') => void) | null
+  >(null)
+
   // Standard tab-management keyboard shortcuts. Browser muscle memory:
   //   Ctrl/Cmd+T      → new tab
   //   Ctrl/Cmd+W      → close active tab
@@ -13883,7 +15570,10 @@ function App() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const ctrl = e.ctrlKey || e.metaKey
-      if (!ctrl) return
+      // Step 5d: pane chords use Alt instead of Ctrl/Cmd (Windows
+      // Terminal / Warp convention). Let Alt chords through the
+      // dispatcher too so the rebindable system can route them.
+      if (!ctrl && !e.altKey) return
       // PR-4: Ctrl+Shift+R safe-mode shortcut. Opens Settings to the
       // Diagnostics pane with the Reset-all confirmation armed. Sits
       // ABOVE the rebindable dispatcher because this chord is
@@ -13910,6 +15600,24 @@ function App() {
       if (chord) {
         const action = resolveAction(chord, glyphSettings.keybindings)
         if (action) {
+          // Step 5d: focus-pane chords skip when focus is in an
+          // editable element so composer word-navigation (Alt+←/→) keeps
+          // working. Skipped chords don't preventDefault — the browser
+          // handles the word move. Other actions fire unconditionally.
+          if (
+            action === 'focusPaneLeft' ||
+            action === 'focusPaneRight' ||
+            action === 'focusPaneUp' ||
+            action === 'focusPaneDown'
+          ) {
+            const t = e.target as Element | null
+            const inEditable =
+              !!t &&
+              (t.tagName === 'INPUT' ||
+                t.tagName === 'TEXTAREA' ||
+                (t as HTMLElement).isContentEditable)
+            if (inEditable) return
+          }
           e.preventDefault()
           console.info('[glyph shortcut] chord → action', { chord, action })
           switch (action) {
@@ -13923,11 +15631,25 @@ function App() {
               return
             case 'nextSession':
             case 'prevSession': {
+              // Step 3b fix: cycle through *tab primaries* only, not all
+              // sessions. Without this filter Ctrl+Tab on a tab that has
+              // a split would land on the secondary pane (which isn't in
+              // the tab strip) instead of the next tab.
               const dir = action === 'nextSession' ? 1 : -1
-              const idx = sessions.findIndex((s) => s.uid === activeUid)
-              if (idx < 0 || sessions.length <= 1) return
-              const nextIdx = (idx + dir + sessions.length) % sessions.length
-              setActiveUid(sessions[nextIdx].uid)
+              const cycleList = tabSessions
+              const anchor =
+                cycleList.findIndex((s) => s.uid === activeUid) >= 0
+                  ? activeUid
+                  : // If activeUid points at a secondary pane, anchor on
+                    // its parent tab so the next-step lands on a neighbor
+                    // of the right tab.
+                    sessions.find((s) => s.uid === activeUid)?.parentTabId ??
+                    activeUid
+              const idx = cycleList.findIndex((s) => s.uid === anchor)
+              if (idx < 0 || cycleList.length <= 1) return
+              const nextIdx =
+                (idx + dir + cycleList.length) % cycleList.length
+              setActiveUid(cycleList[nextIdx].uid)
               return
             }
             case 'sessionSwitcher':
@@ -13973,7 +15695,51 @@ function App() {
               // listens to. Voice state (recognizer, listening flag,
               // language) stays owned by the Composer; this just
               // pokes it to toggle from outside its DOM focus.
-              window.dispatchEvent(new CustomEvent('glyph:toggle-voice'))
+              // Step 5b: include the focused pane's uid in the payload
+              // so only that pane's Composer responds. Web Speech API
+              // doesn't support concurrent recognizers — without the
+              // filter every PaneSurface's Composer would fight for
+              // the mic and break recognition entirely.
+              window.dispatchEvent(
+                new CustomEvent('glyph:toggle-voice', {
+                  detail: { sessionUid: activeUid },
+                }),
+              )
+              return
+            // Step 5d: pane chords — defaults are Alt+*, all rebindable.
+            // Editable-target guard for focus chords runs above, before
+            // preventDefault; here we just dispatch. Refs are used so
+            // this effect doesn't have to remount on every activeTab
+            // change — see togglePaneZoomRef declaration above.
+            case 'togglePaneZoom':
+              togglePaneZoomRef.current?.()
+              return
+            case 'closePane':
+              closeActivePaneRef.current?.()
+              return
+            case 'focusPaneLeft':
+              focusPaneInDirectionRef.current?.('left')
+              return
+            case 'focusPaneRight':
+              focusPaneInDirectionRef.current?.('right')
+              return
+            case 'focusPaneUp':
+              focusPaneInDirectionRef.current?.('up')
+              return
+            case 'focusPaneDown':
+              focusPaneInDirectionRef.current?.('down')
+              return
+            case 'splitPaneRight':
+              splitActivePaneRef.current?.('row', 'after')
+              return
+            case 'splitPaneDown':
+              splitActivePaneRef.current?.('col', 'after')
+              return
+            case 'splitPaneLeft':
+              splitActivePaneRef.current?.('row', 'before')
+              return
+            case 'splitPaneUp':
+              splitActivePaneRef.current?.('col', 'before')
               return
           }
         }
@@ -14036,13 +15802,16 @@ function App() {
       if (/^[1-9]$/.test(e.key) && !e.shiftKey) {
         e.preventDefault()
         const n = parseInt(e.key, 10)
+        // Step 3b fix: index into tabSessions (primaries only) so Ctrl+N
+        // picks the Nth *tab* visible in the strip, not the Nth raw
+        // session including secondaries inside split tabs.
         const targetIdx = n === 9
-          ? sessions.length - 1
-          : Math.min(n - 1, sessions.length - 1)
-        if (sessions[targetIdx]) {
+          ? tabSessions.length - 1
+          : Math.min(n - 1, tabSessions.length - 1)
+        if (tabSessions[targetIdx]) {
           // eslint-disable-next-line no-console
           console.info('[glyph shortcut] Ctrl+' + n + ' → jump', { targetIdx })
-          setActiveUid(sessions[targetIdx].uid)
+          setActiveUid(tabSessions[targetIdx].uid)
         }
         return
       }
@@ -14112,8 +15881,15 @@ function App() {
           // Voice polish: route /voice through the same window-event the
           // global hotkey uses, so palette + hotkey + mic-button all
           // end up in one place (the Composer's toggle handler).
-          console.info('[glyph voice] /voice dispatched')
-          window.dispatchEvent(new CustomEvent('glyph:toggle-voice'))
+          // Step 5b: target the focused pane's Composer only so
+          // multi-pane tabs don't trip the Web Speech API's
+          // single-recognizer constraint.
+          console.info('[glyph voice] /voice dispatched', { sessionUid: activeUid })
+          window.dispatchEvent(
+            new CustomEvent('glyph:toggle-voice', {
+              detail: { sessionUid: activeUid },
+            }),
+          )
           return true
         }
         case 'clear':
@@ -15226,7 +17002,45 @@ function App() {
     (uid: string) => {
       setSessions((prev) => {
         const closing = prev.find((s) => s.uid === uid)
-        // Archive the closed session if it had a real claude exchange -
+        // Step 3b cascade: secondary panes whose parentTabId === uid go
+        // away with their tab. The pane sessions are not archived (they
+        // share the tab's conceptual conversation; only the tab session
+        // itself shows up in /resume). Step 4 will refine archiving once
+        // pane sessions earn their own first-class identity.
+        const cascadeUids = new Set(
+          prev
+            .filter((s) => s.parentTabId === uid)
+            .map((s) => s.uid),
+        )
+        if (cascadeUids.size > 0) {
+          // eslint-disable-next-line no-console
+          console.info('[panes close] cascade-closing pane sessions', {
+            tabUid: uid,
+            paneUids: [...cascadeUids],
+          })
+        }
+        // Step 5a: any mid-stream claude subprocess in the closing set
+        // gets an explicit cancel so it stops billing tokens the moment
+        // the user closes its tab. Without this the process runs to
+        // natural completion in the background — wasteful, and on the
+        // council's Contrarian-flagged Windows lifecycle concerns it
+        // means an orphaned process if Glyph itself exits mid-stream.
+        const toCancel = [
+          ...(closing && closing.isStreaming ? [closing.uid] : []),
+          ...[...cascadeUids]
+            .map((u) => prev.find((s) => s.uid === u))
+            .filter((s): s is Session => !!s && s.isStreaming)
+            .map((s) => s.uid),
+        ]
+        for (const u of toCancel) {
+          // eslint-disable-next-line no-console
+          console.info('[panes close] cancel mid-stream subprocess', { uid: u })
+          invoke('cancel_session', { sessionUid: u }).catch((e) =>
+            // eslint-disable-next-line no-console
+            console.warn('[panes close] cancel_session failed', { uid: u, e }),
+          )
+        }
+        // Archive the closed tab session if it had a real claude exchange -
         // we want /resume to surface it. Empty/never-used tabs (no
         // claudeSessionId, no messages) are dropped silently so the
         // archive stays meaningful instead of filling with stubs from
@@ -15256,7 +17070,9 @@ function App() {
           // their sidebars too. Idempotent - recipients dedupe by uid.
           broadcastArchiveAdd([archivedEntry])
         }
-        const next = prev.filter((s) => s.uid !== uid)
+        const next = prev.filter(
+          (s) => s.uid !== uid && !cascadeUids.has(s.uid),
+        )
         if (next.length === 0) {
           // No tabs left - reset the counter so the auto-created replacement is
           // "שיחה 1" again instead of inheriting whatever number we were on.
@@ -15265,8 +17081,13 @@ function App() {
           setActiveUid(fresh.uid)
           return [fresh]
         }
-        if (uid === activeUid) {
-          setActiveUid(next[next.length - 1].uid)
+        if (uid === activeUid || cascadeUids.has(activeUid)) {
+          // Switch to the last remaining *primary* (tab session) so we
+          // don't focus an orphan. The tab-layouts GC effect will prune
+          // the closed tab's override on the next render.
+          const fallback =
+            [...next].reverse().find((s) => !s.parentTabId) ?? next[next.length - 1]
+          setActiveUid(fallback.uid)
         }
         return next
       })
@@ -15277,6 +17098,397 @@ function App() {
   // shortcut effect at the top of this component. Re-runs on every
   // render so the ref always points at the latest closure.
   handleCloseSessionRef.current = handleCloseSession
+
+  // Step 4a/5e: split whichever leaf is currently focused into two panes
+  // in the given direction (row=side-by-side, col=top/bottom).
+  // `position` controls which side the new pane lands on ('after' =
+  // Split right/down — the default; 'before' = Split left/up). Recurses
+  // into the layout tree so a leaf inside a depth-1 container can also
+  // split — capped at MAX_LAYOUT_DEPTH (3). The new pane inherits cwd,
+  // account, model, agent, permission mode, and effort from the source
+  // pane (resolved 2026-05-19 with the user — every reference IDE does
+  // this and forcing a re-pick on every split kills the tmux feeling).
+  const splitActivePane = useCallback(
+    (dir: 'row' | 'col', position: 'before' | 'after' = 'after') => {
+      if (!activeTab) return
+      const sourcePane = sessions.find((s) => s.uid === activeUid)
+      if (!sourcePane) return
+
+      sessionCounter.current += 1
+      const newPane: Session = {
+        ...newSession(sessionCounter.current),
+        parentTabId: activeTab.id,
+        workspaceCwd: sourcePane.workspaceCwd,
+        accountId: sourcePane.accountId,
+        selectedModel: sourcePane.selectedModel,
+        selectedAgent: sourcePane.selectedAgent,
+        agentPinned: sourcePane.agentPinned,
+        permissionMode: sourcePane.permissionMode,
+        effort: sourcePane.effort,
+      }
+      const containerId = `container-${activeTab.id}-${Date.now()}`
+      const newLayout = splitLeafInLayout(
+        activeTab.layout,
+        activeUid,
+        { kind: 'leaf', paneId: newPane.uid },
+        dir,
+        containerId,
+        position,
+      )
+
+      // Depth cap: reject if the resulting tree would exceed MAX_LAYOUT_DEPTH.
+      // We never apply the split partially — if the cap rejects, no pane is
+      // created and the menu's `enabled` flag should have already prevented
+      // the user from picking it (defensive double-check).
+      const depth = layoutDepth(newLayout)
+      if (depth > MAX_LAYOUT_DEPTH) {
+        // eslint-disable-next-line no-console
+        console.info('[panes split] rejected — would exceed depth cap', {
+          tabId: activeTab.id,
+          attemptedDepth: depth,
+          cap: MAX_LAYOUT_DEPTH,
+        })
+        return
+      }
+
+      // eslint-disable-next-line no-console
+      console.info('[panes split] dispatch', {
+        tabId: activeTab.id,
+        sourcePaneId: sourcePane.uid,
+        newPaneId: newPane.uid,
+        dir,
+        position,
+        depth,
+      })
+
+      setSessions((prev) => [...prev, newPane])
+      setTabLayouts((prev) => ({
+        ...prev,
+        [activeTab.id]: {
+          layout: newLayout,
+          activePaneId: newPane.uid,
+          zoomedPaneId: prev[activeTab.id]?.zoomedPaneId ?? null,
+        },
+      }))
+      setActiveUid(newPane.uid)
+    },
+    [activeTab, activeUid, sessions],
+  )
+
+  // Step 4a/c: close a pane in the active tab, recursively. Three cases:
+  //   • Layout collapses to nothing (closing the only leaf) — fall through
+  //     to handleCloseSession so the tab itself closes + archives.
+  //   • Layout collapses to a single leaf — drop the tabLayouts override
+  //     (derivation falls back to default single-leaf). If the closing
+  //     pane was the tab's primary, promote the survivor to primary.
+  //   • Layout is still a container — update the override with the
+  //     trimmed tree. Same promotion rules apply.
+  // Promotion re-keys tabLayouts from the old primary's uid to the
+  // survivor's uid because the tab's identity is its primary session.
+  //
+  // `targetPaneId` (step 4c) lets callers close a specific pane in the
+  // active tab without first switching focus to it — used by the per-pane
+  // header strip's × button. Defaults to activeUid for the menu /
+  // Alt+W keyboard chord callers.
+  const closeActivePane = useCallback((targetPaneId?: PaneId) => {
+    if (!activeTab) return
+    const closingPaneId = targetPaneId ?? activeUid
+    // Step 5a: kill the claude subprocess immediately so it stops billing
+    // and doesn't leak past the tab close. handleCloseSession does the
+    // same cascade on the tab-close path; this one fires when a single
+    // pane closes via the × button or Alt+W chord.
+    const closingPane = sessions.find((s) => s.uid === closingPaneId)
+    if (closingPane?.isStreaming) {
+      // eslint-disable-next-line no-console
+      console.info('[panes close] cancel mid-stream subprocess', {
+        uid: closingPaneId,
+      })
+      invoke('cancel_session', { sessionUid: closingPaneId }).catch((e) =>
+        // eslint-disable-next-line no-console
+        console.warn('[panes close] cancel_session failed', {
+          uid: closingPaneId,
+          e,
+        }),
+      )
+    }
+    const newLayout = removeLeafFromLayout(activeTab.layout, closingPaneId)
+
+    if (newLayout === null) {
+      // No leaves left — the whole tab goes. handleCloseSession archives +
+      // cascade-closes any secondaries (shouldn't be any since we just
+      // removed the only leaf).
+      handleCloseSession(activeTab.id)
+      return
+    }
+
+    const survivorPaneId = firstLeafInLayout(newLayout)
+    if (!survivorPaneId) {
+      // Defensive — a non-null tree must contain at least one leaf.
+      // eslint-disable-next-line no-console
+      console.warn('[panes close] non-null layout with no leaves, cascading', {
+        tabId: activeTab.id,
+        closingPaneId,
+        newLayout,
+      })
+      handleCloseSession(activeTab.id)
+      return
+    }
+    const closingIsPrimary = closingPaneId === activeTab.id
+
+    // eslint-disable-next-line no-console
+    console.info('[panes close] dispatch', {
+      tabId: activeTab.id,
+      closedPaneId: closingPaneId,
+      survivorPaneId,
+      closingIsPrimary,
+      newLayoutKind: newLayout.kind,
+    })
+
+    setSessions((prev) =>
+      prev
+        .filter((s) => s.uid !== closingPaneId)
+        .map((s) =>
+          closingIsPrimary && s.uid === survivorPaneId
+            ? { ...s, parentTabId: undefined }
+            : s,
+        ),
+    )
+
+    if (newLayout.kind === 'leaf') {
+      // Single leaf left — derivation handles it via the default single-
+      // leaf layout. Drop the override entirely.
+      setTabLayouts((prev) => {
+        const next = { ...prev }
+        delete next[activeTab.id]
+        return next
+      })
+    } else if (closingIsPrimary) {
+      // Container still there, but the tab id changed (old primary gone).
+      // Re-key the override under the survivor's uid; the layout itself
+      // references the survivor by its (unchanged) paneId so no further
+      // tree edits needed.
+      setTabLayouts((prev) => {
+        const next = { ...prev }
+        const carry = prev[activeTab.id]
+        delete next[activeTab.id]
+        next[survivorPaneId] = {
+          layout: newLayout,
+          activePaneId: survivorPaneId,
+          zoomedPaneId: carry?.zoomedPaneId ?? null,
+        }
+        return next
+      })
+    } else {
+      // Container still there, primary unchanged. Update the override in
+      // place. Keep zoomedPaneId; clear it only if we just closed it.
+      setTabLayouts((prev) => {
+        const prevOverride = prev[activeTab.id]
+        const prevZoom = prevOverride?.zoomedPaneId ?? null
+        const zoomedPaneId = prevZoom === closingPaneId ? null : prevZoom
+        return {
+          ...prev,
+          [activeTab.id]: {
+            layout: newLayout,
+            activePaneId: survivorPaneId,
+            zoomedPaneId,
+          },
+        }
+      })
+    }
+    setActiveUid(survivorPaneId)
+  }, [activeTab, activeUid, sessions, handleCloseSession])
+
+  // Step 4b: toggle the active tab's fullscreen-zoom on the focused pane.
+  // No-op when the tab has no split (zoom is meaningless for a single
+  // pane). When already zoomed, clears regardless of which pane is now
+  // focused — so Alt+Z always reads as "exit zoom" while zoomed.
+  const togglePaneZoom = useCallback(() => {
+    if (!activeTab) return
+    if (activeTab.layout.kind === 'leaf') {
+      // eslint-disable-next-line no-console
+      console.info('[panes zoom] no-op — tab has no split', {
+        tabId: activeTab.id,
+      })
+      return
+    }
+    setTabLayouts((prev) => {
+      const carry = prev[activeTab.id]
+      if (!carry) return prev
+      const currentlyZoomed = carry.zoomedPaneId !== null
+      const nextZoom = currentlyZoomed ? null : activeUid
+      // eslint-disable-next-line no-console
+      console.info('[panes zoom] toggle', {
+        tabId: activeTab.id,
+        from: carry.zoomedPaneId,
+        to: nextZoom,
+      })
+      return {
+        ...prev,
+        [activeTab.id]: { ...carry, zoomedPaneId: nextZoom },
+      }
+    })
+  }, [activeTab, activeUid])
+
+  // Step 4b: focus the pane "in direction" from the active pane (Alt+Arrow).
+  // findPaneInDirection walks up the tree to find a matching-axis ancestor
+  // with a sibling in the wanted step; bails to the rightmost / bottommost
+  // leaf of the destination subtree so a sighted user lands where their eye
+  // expects. Exits zoom on direction-change (tmux convention) so the user
+  // can see the newly-focused pane.
+  const focusPaneInDirection = useCallback(
+    (dir: 'left' | 'right' | 'up' | 'down') => {
+      if (!activeTab) return
+      if (activeTab.layout.kind === 'leaf') return
+      const target = findPaneInDirection(activeTab.layout, activeUid, dir)
+      if (!target) {
+        // eslint-disable-next-line no-console
+        console.info('[panes focus] no pane in direction', {
+          dir,
+          from: activeUid,
+        })
+        return
+      }
+      // eslint-disable-next-line no-console
+      console.info('[panes focus] direction', {
+        dir,
+        from: activeUid,
+        to: target,
+      })
+      if (activeTab.zoomedPaneId !== null) {
+        setTabLayouts((prev) => {
+          const carry = prev[activeTab.id]
+          if (!carry || carry.zoomedPaneId === null) return prev
+          return {
+            ...prev,
+            [activeTab.id]: { ...carry, zoomedPaneId: null },
+          }
+        })
+      }
+      setActiveUid(target)
+    },
+    [activeTab, activeUid],
+  )
+
+  // Step 5d: publish the pane chord handlers into the forward-refs
+  // declared near handleCloseSessionRef at the top of this component.
+  // The central keyboard dispatcher (the big ctrl/alt useEffect above)
+  // reads `xxxRef.current?.(...)` at call time so it always sees the
+  // latest closure — which captures the latest activeTab / activeUid
+  // / sessions via useCallback — without forcing the dispatcher to
+  // remount on every layout change.
+  //
+  // Replaces the standalone Alt+* useEffect from 4b. Routing through
+  // the rebindable system means users can change the chord set from
+  // Settings; the editable-target guard for focus chords moved into
+  // the central dispatcher.
+  togglePaneZoomRef.current = togglePaneZoom
+  closeActivePaneRef.current = closeActivePane
+  focusPaneInDirectionRef.current = focusPaneInDirection
+  splitActivePaneRef.current = splitActivePane
+
+  // Step 4a: capture the user's drag-resize into tabLayouts so it survives
+  // a restart. ResizableLayout wires this onto each Group's
+  // onLayoutChanged (fires once on pointer release). No-op when the
+  // tabId no longer has an override (the tab collapsed back to a leaf
+  // between drag end and this firing).
+  const handleUpdateRatios = useCallback(
+    (tabId: TabId, containerId: ContainerId, ratios: number[]) => {
+      setTabLayouts((prev) => {
+        const carry = prev[tabId]
+        if (!carry) return prev
+        const nextLayout = setContainerRatios(
+          carry.layout,
+          containerId,
+          ratios,
+        )
+        if (nextLayout === carry.layout) return prev
+        return {
+          ...prev,
+          [tabId]: { ...carry, layout: nextLayout },
+        }
+      })
+    },
+    [],
+  )
+
+  // Step 3b: right-click on a pane's workspace band opens this menu.
+  // Items adapt to the current layout — Split is only enabled while the
+  // depth cap allows it (single-leaf today); Close pane reads as
+  // "Close split" when the tab already has a split because closing the
+  // last pane collapses the tab, which matches the existing tab close.
+  const openPaneActionsMenu = useCallback(
+    (e: React.MouseEvent, paneId: PaneId) => {
+      // Right-click on a pane focuses it too — feels expected and means
+      // any subsequent action targets the pane the user pointed at, not
+      // the previously-focused one.
+      setActiveUid(paneId)
+      const targetTab =
+        tabs.find((t) => {
+          if (t.id === paneId) return true
+          if (t.layout.kind === 'container') {
+            return t.layout.children.some(
+              (c) => c.kind === 'leaf' && c.paneId === paneId,
+            )
+          }
+          return false
+        }) ?? null
+      // Step 4a: split is allowed up to MAX_LAYOUT_DEPTH. canSplit
+      // pre-checks the cap at the menu level so disabled items can
+      // explain via a tooltip; splitActivePane re-checks defensively.
+      const currentDepth = targetTab ? layoutDepth(targetTab.layout) : 0
+      const canSplit = !!targetTab && currentDepth < MAX_LAYOUT_DEPTH
+      const isOnlyPaneInTab = targetTab?.layout.kind === 'leaf'
+      const items: ContextMenuItem[] = [
+        {
+          id: 'split-right',
+          label: i18n.t('chrome:menus.splitRight'),
+          enabled: canSplit,
+          title: canSplit
+            ? undefined
+            : i18n.t('chrome:menus.splitDepthCapHint'),
+          action: () => splitActivePane('row', 'after'),
+        },
+        {
+          id: 'split-left',
+          label: i18n.t('chrome:menus.splitLeft'),
+          enabled: canSplit,
+          title: canSplit
+            ? undefined
+            : i18n.t('chrome:menus.splitDepthCapHint'),
+          action: () => splitActivePane('row', 'before'),
+        },
+        {
+          id: 'split-down',
+          label: i18n.t('chrome:menus.splitDown'),
+          enabled: canSplit,
+          title: canSplit
+            ? undefined
+            : i18n.t('chrome:menus.splitDepthCapHint'),
+          action: () => splitActivePane('col', 'after'),
+        },
+        {
+          id: 'split-up',
+          label: i18n.t('chrome:menus.splitUp'),
+          enabled: canSplit,
+          title: canSplit
+            ? undefined
+            : i18n.t('chrome:menus.splitDepthCapHint'),
+          action: () => splitActivePane('col', 'before'),
+        },
+        { kind: 'separator' },
+        {
+          id: 'close-pane',
+          label: isOnlyPaneInTab
+            ? i18n.t('chrome:menus.closeTab')
+            : i18n.t('chrome:menus.closePane'),
+          tone: 'danger',
+          action: () => closeActivePane(),
+        },
+      ]
+      openContextMenu(e, items, 'pane-actions')
+    },
+    [tabs, splitActivePane, closeActivePane, openContextMenu],
+  )
 
   // Pop a session out into a new Glyph window (Option A - disjoint sessions
   // per window). The session is serialised, handed off via the Rust
@@ -16933,8 +19145,73 @@ function App() {
     })
   }, [sessions])
 
+  // App→pane coupling for the chat surface. Single bag, listed flat so the
+  // boundary is honest. Step 2-4 of _plans/2026-05-18-split-panes-per-tab.md
+  // split these into pane-local vs app-global as the layout tree lands.
+  const paneHost: PaneSurfaceHost = {
+    tr,
+    cwd,
+    handleChooseWorkspace,
+    scrollRef,
+    isScrolledUp,
+    setIsScrolledUp,
+    findOpen,
+    findQuery,
+    setFindQuery,
+    findOpts,
+    setFindOpts,
+    findMatches,
+    findActiveIndex,
+    findStatus,
+    findError,
+    findDurationMs,
+    findPeekOpen,
+    setFindPeekOpen,
+    findHighlightsByMessage,
+    findActiveMatch,
+    findPattern,
+    handleFindAdvance,
+    handleFindJumpTo,
+    handleFindClose,
+    handleQueueFireNow,
+    handleQueueCancel,
+    handleShellTogglePrompt,
+    handleModelChange,
+    handlePermissionChange,
+    handleEffortChange,
+    handleClearAgent,
+    handleTogglePinAgent,
+    accountsFile,
+    currentWindowAccountId,
+    currentWindowLabel,
+    setAccountsFile,
+    setSessions,
+    sessionCounter,
+    setActiveUid,
+    setSettingsInitialCategory,
+    setShowSettings,
+    openContextMenu,
+    handleSend,
+    handleInterruptSend,
+    handleCancel,
+    pendingInsert,
+    setPendingInsert,
+    pendingReplace,
+    setPendingReplace,
+    pendingAttachments,
+    setPendingAttachments,
+    paletteItems,
+    handleSlashAction,
+    historyByWorkspace,
+    handleHistoryAdd,
+    setHistorySearchOpen,
+    workspaceFiles,
+    glyphSettings,
+    updateGlyphSettings,
+  }
+
   return (
-    <div className="h-full bg-gray-50 text-gray-900 flex flex-col">
+    <div className="h-full bg-surface-1 text-fg-1 flex flex-col">
       <StatusBar
         active={active}
         cwd={cwd}
@@ -16973,11 +19250,21 @@ function App() {
         gitBranch={gitBranch}
         onOpenBranchPicker={() => setBranchPickerOpen(true)}
         resolvedTheme={resolvedTheme}
-        onToggleTheme={() =>
+        onToggleTheme={() => {
+          // Click toggle: swap appearance, picking the Glyph sibling of the
+          // opposite appearance. Clears themeAutoPair so the explicit user
+          // pick takes precedence over OS-pref following (users who want
+          // "follow OS" still have it via the picker; this binary toggle
+          // is the legacy fast path). PR1b's full picker will offer sibling
+          // swap within the active theme's family (e.g. Latte <-> Mocha)
+          // instead of jumping back to Glyph defaults.
+          const nextId =
+            resolvedTheme === 'dark' ? 'glyph-light' : 'glyph-dark'
           updateGlyphSettings({
-            theme: resolvedTheme === 'dark' ? 'light' : 'dark',
+            themeId: nextId,
+            themeAutoPair: undefined,
           })
-        }
+        }}
         onOpenThemePicker={() => setThemePickerOpen(true)}
         onOpenSettings={() => {
           console.info('[glyph settings] view opened', { source: 'header-prop' })
@@ -17009,7 +19296,7 @@ function App() {
         }}
       />
       <TabStrip
-        sessions={sessions}
+        sessions={tabSessions}
         activeUid={activeUid}
         renamingUid={tabRenamingUid}
         onSelect={setActiveUid}
@@ -17019,8 +19306,11 @@ function App() {
         onContextMenu={(uid, e) => {
           const target = sessions.find((s) => s.uid === uid)
           if (!target) return
-          const targetIdx = sessions.findIndex((s) => s.uid === uid)
-          const onlyOneLeft = sessions.length <= 1
+          // Step 3b fix: targetTabIdx counts primaries only, so
+          // "rightmost tab" and "leftmost tab" gating ignores secondary
+          // panes that live inside split tabs.
+          const targetTabIdx = tabSessions.findIndex((s) => s.uid === uid)
+          const onlyOneLeft = tabSessions.length <= 1
           const items: ContextMenuItem[] = [
             {
               id: 'rename',
@@ -17036,6 +19326,38 @@ function App() {
                 ? i18n.t('chrome:menus.changeColor', { color: target.color })
                 : i18n.t('chrome:menus.pickColor'),
               action: () => setTabColorPickerUid(uid),
+            },
+            {
+              id: 'workspace',
+              label: target.workspaceCwd
+                ? i18n.t('chrome:menus.setTabWorkspaceWithCurrent', {
+                    name: basename(target.workspaceCwd),
+                  })
+                : i18n.t('chrome:menus.setTabWorkspace'),
+              action: async () => {
+                try {
+                  const result = await openFileDialog({
+                    multiple: false,
+                    directory: true,
+                    title: 'בחר תיקיית עבודה',
+                  })
+                  if (typeof result === 'string' && result) {
+                    console.info('[glyph tabstrip] set workspace for tab', {
+                      uid: target.uid,
+                      path: result,
+                    })
+                    setSessions((prev) =>
+                      prev.map((s) =>
+                        s.uid === target.uid
+                          ? { ...s, workspaceCwd: result }
+                          : s,
+                      ),
+                    )
+                  }
+                } catch (e) {
+                  console.error('[glyph tabstrip] workspace picker failed', e)
+                }
+              },
             },
             {
               id: 'mute',
@@ -17085,9 +19407,45 @@ function App() {
               enabled: !onlyOneLeft,
               action: () => {
                 console.info('[glyph tabstrip] close others', { keep: uid })
-                const toClose = sessions.filter((s) => s.uid !== uid)
+                // Step 3b fix: keep the target tab AND its secondary
+                // panes (parentTabId === uid). Drop everything else —
+                // other primaries plus their secondaries. Without the
+                // secondary-aware filter, "Close others" would also
+                // drop the target tab's own split, silently collapsing
+                // it back to a single pane.
+                const keepSecondaries = new Set(
+                  sessions
+                    .filter((s) => s.parentTabId === uid)
+                    .map((s) => s.uid),
+                )
+                const toClose = sessions.filter(
+                  (s) => s.uid !== uid && !keepSecondaries.has(s.uid),
+                )
+                // Step 5a: cancel mid-stream subprocesses for everything
+                // being closed so no orphan token spend leaks past.
+                for (const s of toClose) {
+                  if (s.isStreaming) {
+                    // eslint-disable-next-line no-console
+                    console.info('[panes close] cancel mid-stream subprocess', {
+                      uid: s.uid,
+                    })
+                    invoke('cancel_session', { sessionUid: s.uid }).catch(
+                      (e) =>
+                        // eslint-disable-next-line no-console
+                        console.warn('[panes close] cancel_session failed', {
+                          uid: s.uid,
+                          e,
+                        }),
+                    )
+                  }
+                }
+                // Archive only primaries (tab sessions) with real history.
+                // Secondaries share the tab's conceptual conversation
+                // and don't earn their own archive entries.
                 const toArchive = toClose.filter(
-                  (s) => s.claudeSessionId || s.messages.length > 0
+                  (s) =>
+                    !s.parentTabId &&
+                    (s.claudeSessionId || s.messages.length > 0),
                 )
                 if (toArchive.length > 0) {
                   setArchivedSessions((arch) => {
@@ -17101,7 +19459,10 @@ function App() {
                     return next
                   })
                 }
-                setSessions([target])
+                const survivors = sessions.filter(
+                  (s) => s.uid === uid || keepSecondaries.has(s.uid),
+                )
+                setSessions(survivors)
                 setActiveUid(uid)
               },
             },
@@ -17109,14 +19470,47 @@ function App() {
               id: 'close-right',
               label: i18n.t('chrome:menus.closeRight'),
               // RTL: tab strip flows right-to-left, so "right" of the
-              // target means LOWER array indices. Disabled when this is
-              // already the rightmost tab.
-              enabled: targetIdx > 0,
+              // target means LOWER tab indices. targetTabIdx is computed
+              // against tabSessions (primaries only) so secondaries
+              // inside split tabs don't shift the count.
+              enabled: targetTabIdx > 0,
               action: () => {
-                console.info('[glyph tabstrip] close to right', { idx: targetIdx })
-                const toClose = sessions.slice(0, targetIdx)
+                console.info('[glyph tabstrip] close to right', {
+                  idx: targetTabIdx,
+                })
+                // Step 3b fix: close primaries at lower tab-index AND
+                // their secondaries. Without the tabSessions-aware
+                // computation, secondaries interleaved in the raw
+                // sessions array would scramble which tabs got closed.
+                const closingTabUids = new Set(
+                  tabSessions.slice(0, targetTabIdx).map((s) => s.uid),
+                )
+                const toClose = sessions.filter(
+                  (s) =>
+                    closingTabUids.has(s.uid) ||
+                    (s.parentTabId !== undefined &&
+                      closingTabUids.has(s.parentTabId)),
+                )
+                for (const s of toClose) {
+                  if (s.isStreaming) {
+                    // eslint-disable-next-line no-console
+                    console.info('[panes close] cancel mid-stream subprocess', {
+                      uid: s.uid,
+                    })
+                    invoke('cancel_session', { sessionUid: s.uid }).catch(
+                      (e) =>
+                        // eslint-disable-next-line no-console
+                        console.warn('[panes close] cancel_session failed', {
+                          uid: s.uid,
+                          e,
+                        }),
+                    )
+                  }
+                }
                 const toArchive = toClose.filter(
-                  (s) => s.claudeSessionId || s.messages.length > 0
+                  (s) =>
+                    !s.parentTabId &&
+                    (s.claudeSessionId || s.messages.length > 0),
                 )
                 if (toArchive.length > 0) {
                   setArchivedSessions((arch) => {
@@ -17130,7 +19524,10 @@ function App() {
                     return next
                   })
                 }
-                setSessions((prev) => prev.slice(targetIdx))
+                const closingUids = new Set(toClose.map((s) => s.uid))
+                setSessions((prev) =>
+                  prev.filter((s) => !closingUids.has(s.uid)),
+                )
               },
             },
             { kind: 'separator' },
@@ -17248,7 +19645,7 @@ function App() {
             _plans/2026-05-17-sidebar-rail-affordance.md). */}
         <button
           onClick={() => toggleSidebar()}
-          className="group w-4 shrink-0 border-x border-gray-200 bg-gray-200 hover:bg-gray-300 active:bg-gray-400 flex flex-col items-center justify-center gap-0.5 transition-colors"
+          className="group w-4 shrink-0 border-x border-default bg-surface-3 hover:bg-border-strong active:bg-border-strong flex flex-col items-center justify-center gap-0.5 transition-colors"
           title={sidebarOpen ? 'Hide file tree' : 'Show file tree'}
           aria-label={sidebarOpen ? 'Hide file tree' : 'Show file tree'}
         >
@@ -17260,321 +19657,26 @@ function App() {
               strokeWidth="1.6"
               strokeLinecap="round"
               strokeLinejoin="round"
-              className="w-3 h-3 text-gray-600 group-hover:text-gray-800 transition-colors"
+              className="w-3 h-3 text-fg-2 group-hover:text-fg-1 transition-colors"
               aria-hidden="true"
             >
               <path d="M2 5a1 1 0 0 1 1-1h3l1.5 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5z" />
             </svg>
           )}
-          <span className="text-base font-extrabold leading-none text-gray-700 group-hover:text-gray-900 select-none transition-colors">
+          <span className="text-base font-extrabold leading-none text-fg-1 group-hover:text-fg-1 select-none transition-colors">
             {sidebarOpen ? '›' : '‹'}
           </span>
         </button>
         <div className="flex-1 flex flex-col overflow-hidden">
-          <main className="flex-1 flex flex-col min-h-0 relative">
-            {/* In-session find bar (Ctrl+F). Sits above the transcript so
-                it visually anchors to the chat area, not the toolbar.
-                Conditionally mounted so the scrollHeight and the bubbles'
-                memoization are unaffected when find is closed. */}
-            {findOpen && (
-              <FindBar
-                query={findQuery}
-                onQueryChange={setFindQuery}
-                opts={findOpts}
-                onOptsChange={setFindOpts}
-                matches={findMatches}
-                activeIndex={findActiveIndex}
-                status={findStatus}
-                error={findError}
-                durationMs={findDurationMs}
-                peekOpen={findPeekOpen}
-                onPeekToggle={() => {
-                  setFindPeekOpen((p) => !p)
-                  console.info('[glyph find] peek', { open: !findPeekOpen })
-                }}
-                onAdvance={handleFindAdvance}
-                onJumpTo={handleFindJumpTo}
-                onClose={handleFindClose}
-              />
-            )}
-            <div
-              ref={scrollRef}
-              onScroll={(e) => {
-                // Threshold (in CSS px) below which we consider "at bottom"
-                // and don't show the jump-to-bottom hint. 80 catches typical
-                // overshoots from the smooth-scroll on new messages.
-                const el = e.currentTarget
-                const atBottom =
-                  el.scrollHeight - el.scrollTop - el.clientHeight < 80
-                if (atBottom && isScrolledUp) setIsScrolledUp(false)
-                else if (!atBottom && !isScrolledUp) setIsScrolledUp(true)
-              }}
-              className="flex-1 overflow-y-auto [scrollbar-gutter:stable]"
-            >
-              {/* PR-2: `glyph-chat-list` reads the message gap from the
-                  user's density setting via --glyph-density-gap. `flex
-                  flex-col` is required so CSS `gap` applies; replaces
-                  the old `space-y-4` (margin-on-children pattern). */}
-              <div className="mx-auto max-w-5xl px-6 py-6 w-full flex flex-col glyph-chat-list">
-                {active && active.messages.length === 0 && (
-                  // dir dropped — direction follows <html dir> via i18n.
-                  <div className="text-center text-gray-500 py-16">
-                    <p className="text-lg">{tr('chat:empty.title')}</p>
-                    <p className="text-sm mt-2">{tr('chat:empty.body')}</p>
-                  </div>
-                )}
-                {active?.messages.map((m) => (
-                  <ChatBubble
-                    key={m.id}
-                    message={m}
-                    onPendingAction={
-                      m.pending
-                        ? (action) => {
-                            if (action === 'fire') handleQueueFireNow(active.uid, m.id)
-                            else handleQueueCancel(active.uid, m.id)
-                          }
-                        : undefined
-                    }
-                    onShellTogglePrompt={
-                      m.role === 'shell'
-                        ? (messageId) => handleShellTogglePrompt(active.uid, messageId)
-                        : undefined
-                    }
-                    findHighlights={
-                      findOpen ? findHighlightsByMessage.get(m.id) : undefined
-                    }
-                    findActiveMatch={
-                      findOpen && findActiveMatch?.messageId === m.id
-                        ? findActiveMatch
-                        : null
-                    }
-                    findRegex={findOpen ? findPattern.regex : null}
-                    findOpts={findOpen ? findOpts : undefined}
-                  />
-                ))}
-                {active?.error && (
-                  <div
-                    dir="ltr"
-                    className="rounded-xl border border-red-300 bg-red-50 p-3 text-sm text-red-800 font-mono"
-                  >
-                    <div className="font-semibold mb-1">SDK error</div>
-                    <div className="whitespace-pre-wrap">{active.error}</div>
-                  </div>
-                )}
-              </div>
-            </div>
-            {isScrolledUp && (
-              <button
-                type="button"
-                onClick={() => {
-                  // eslint-disable-next-line no-console
-                  console.info('[glyph chat] jump-to-bottom clicked')
-                  scrollRef.current?.scrollTo({
-                    top: scrollRef.current.scrollHeight,
-                    behavior: 'smooth',
-                  })
-                }}
-                title="קפוץ לסוף השיחה"
-                aria-label="קפוץ להודעה האחרונה"
-                className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-gray-900/90 hover:bg-gray-900 text-white rounded-full shadow-lg px-3 py-1.5 text-xs flex items-center gap-2 transition-opacity backdrop-blur-sm border border-white/10"
-              >
-                <span>↓ הצג הודעות חדשות</span>
-              </button>
-            )}
-          </main>
-          {active && (
-            <Toolbar
-              session={active}
-              onModelChange={handleModelChange}
-              onPermissionChange={handlePermissionChange}
-              onEffortChange={handleEffortChange}
-              onClearAgent={handleClearAgent}
-              onTogglePinAgent={handleTogglePinAgent}
-              accounts={accountsFile?.accounts ?? []}
-              windowAccountId={currentWindowAccountId}
-              onSetWindowAccount={async (accountId) => {
-                console.info('[glyph account] set-window-account dispatch', {
-                  window: currentWindowLabel,
-                  accountId,
-                })
-                try {
-                  await invoke('glyph_set_window_account', {
-                    windowLabel: currentWindowLabel,
-                    accountId,
-                  })
-                  // Refresh local state + every other window's listener
-                  // by emitting glyph:accounts-changed (the App-level
-                  // load() picks it up). Optimistic update keeps the
-                  // chip from flashing the old value mid-roundtrip.
-                  setAccountsFile((prev) =>
-                    prev
-                      ? {
-                          ...prev,
-                          perWindowAccount: {
-                            ...prev.perWindowAccount,
-                            [currentWindowLabel]: accountId,
-                          },
-                        }
-                      : prev,
-                  )
-                  void emit('glyph:accounts-changed', {})
-                } catch (e) {
-                  console.error('[glyph account] set-window-account failed', e)
-                }
-              }}
-              onSwitchSessionAccount={(accountId) => {
-                if (!active || active.accountId === accountId) return
-                console.info('[glyph account] switch session account', {
-                  uid: active.uid,
-                  from: active.accountId,
-                  to: accountId,
-                  hadClaudeSession: !!active.claudeSessionId,
-                })
-                // Drop claudeSessionId on switch — claude --resume is
-                // tied to the credential that created the session, so
-                // the next turn cannot resume under the new account.
-                // React-side history stays visible; claude server-side
-                // starts fresh.
-                const targetUid = active.uid
-                setSessions((prev) =>
-                  prev.map((s) =>
-                    s.uid === targetUid
-                      ? { ...s, accountId, claudeSessionId: null }
-                      : s,
-                  ),
-                )
-              }}
-              onOpenNewTabWithAccount={(accountId) => {
-                if (!active) return
-                console.info('[glyph account] new-tab-with-account', {
-                  fromUid: active.uid,
-                  accountId,
-                  hasDraft: (active.composerDraft ?? '').length > 0,
-                })
-                sessionCounter.current += 1
-                const fresh: Session = {
-                  ...newSession(sessionCounter.current),
-                  accountId,
-                  // Preserve composer draft + per-session prefs so the
-                  // branch feels like a continuation, not a surprise.
-                  composerDraft: active.composerDraft ?? '',
-                  selectedModel: active.selectedModel,
-                  permissionMode: active.permissionMode,
-                  effort: active.effort,
-                }
-                setSessions((prev) => [...prev, fresh])
-                setActiveUid(fresh.uid)
-              }}
-              onOpenAccountsSettings={() => {
-                setSettingsInitialCategory('accounts')
-                setShowSettings(true)
-              }}
-              onOpenContextMenu={openContextMenu}
-            />
-          )}
-          <StreamingStatus
-            startedAt={active?.streamStartedAt ?? null}
-            slashCommands={active?.slashCommands ?? []}
-            liveTokens={active?.liveTokens ?? null}
-            agent={active?.selectedAgent ?? null}
-          />
-          <ShellQueueChip
-            pending={
-              active
-                ? active.messages
-                    .filter(
-                      (m) =>
-                        m.role === 'shell' &&
-                        m.shell &&
-                        m.shell.includeInPrompt &&
-                        m.shell.consumedAt == null
-                    )
-                    .map((m) => ({
-                      id: m.id,
-                      command: m.shell!.command,
-                      bytes:
-                        m.shell!.stdout.length + m.shell!.stderr.length,
-                    }))
-                : []
-            }
-            onDropEntry={(messageId) => {
-              if (!active) return
-              handleShellTogglePrompt(active.uid, messageId)
-            }}
-            onClearAll={() => {
-              if (!active) return
-              const sessionUid = active.uid
-              setSessions((prev) =>
-                prev.map((s) => {
-                  if (s.uid !== sessionUid) return s
-                  const messages = s.messages.map((m) =>
-                    m.role === 'shell' &&
-                    m.shell &&
-                    m.shell.includeInPrompt &&
-                    m.shell.consumedAt == null
-                      ? { ...m, shell: { ...m.shell, includeInPrompt: false } }
-                      : m
-                  )
-                  return { ...s, messages }
-                })
-              )
-            }}
-          />
-          <Composer
-            onSend={handleSend}
-            onInterruptSend={handleInterruptSend}
-            onCancel={handleCancel}
-            streaming={active?.isStreaming ?? false}
-            queuedCount={active?.queue.length ?? 0}
-            pendingInsert={pendingInsert}
-            onInsertHandled={() => setPendingInsert(null)}
-            pendingReplace={pendingReplace}
-            onReplaceHandled={() => setPendingReplace(null)}
-            pendingAttachments={pendingAttachments}
-            onAttachmentsHandled={() => setPendingAttachments(null)}
-            paletteItems={paletteItems}
-            onSlashAction={handleSlashAction}
-            sessionUid={active?.uid ?? ''}
-            initialDraft={active?.composerDraft ?? ''}
-            onDraftChange={(text) => {
-              if (!active) return
-              const targetUid = active.uid
-              setSessions((prev) =>
-                prev.map((s) =>
-                  s.uid === targetUid && s.composerDraft !== text
-                    ? { ...s, composerDraft: text }
-                    : s,
-                ),
-              )
-            }}
-            history={cwd ? historyByWorkspace[cwd] ?? [] : []}
-            onHistoryAdd={handleHistoryAdd}
-            onClearChat={() => {
-              // eslint-disable-next-line no-console
-              console.info('[glyph shortcut] ctrl+l dispatched → handleSlashAction(clear)')
-              handleSlashAction('clear', '')
-            }}
-            onOpenHistorySearch={() => {
-              // eslint-disable-next-line no-console
-              console.info('[glyph history] open search modal')
-              setHistorySearchOpen(true)
-            }}
-            workspaceFiles={workspaceFiles}
-            workspaceCwd={cwd}
-            composerSettings={glyphSettings.composer ?? DEFAULT_COMPOSER}
-            onComposerSettingsChange={(patch) => {
-              // Persist composer changes from inside the Composer back
-              // to glyph-settings.json. Used by the voice mic's
-              // right-click language toggle (Polish: language survives
-              // restart). Merges with the existing composer block so
-              // unrelated fields aren't reset.
-              updateGlyphSettings({
-                composer: {
-                  ...(glyphSettings.composer ?? DEFAULT_COMPOSER),
-                  ...patch,
-                },
-              })
-            }}
+          <ResizableLayout
+            tab={activeTab}
+            sessions={sessions}
+            host={paneHost}
+            activePaneId={activeUid}
+            onFocusPane={setActiveUid}
+            onPaneContextMenu={openPaneActionsMenu}
+            onUpdateRatios={handleUpdateRatios}
+            onClosePane={closeActivePane}
           />
           {crossAccountResume && (() => {
             const archAcct = accountsFile?.accounts.find(
@@ -17587,11 +19689,11 @@ function App() {
               : null
             return (
               <div className="fixed inset-0 z-40 bg-black/40 flex items-center justify-center p-4">
-                <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-4">
-                  <h3 className="text-base font-semibold text-gray-900">
+                <div className="bg-surface-0 rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-4">
+                  <h3 className="text-base font-semibold text-fg-1">
                     {tr('account:resumePrompt.title', { label: archAcct?.label ?? '?' })}
                   </h3>
-                  <p className="text-sm text-gray-700">
+                  <p className="text-sm text-fg-1">
                     {tr('account:resumePrompt.body', {
                       archived: archAcct?.label ?? '?',
                       current: curAcct?.label ?? tr('account:resumePrompt.noAccount'),
@@ -17639,7 +19741,7 @@ function App() {
                         )
                         setCrossAccountResume(null)
                       }}
-                      className="text-start rounded border border-gray-900 bg-gray-900 text-white px-3 py-2 hover:bg-gray-800"
+                      className="text-start rounded border border-fg-1 bg-fg-1 text-white px-3 py-2 hover:bg-fg-1"
                     >
                       <div className="text-sm font-medium">
                         {tr('account:resumePrompt.switchAndResume', {
@@ -17663,14 +19765,14 @@ function App() {
                         )
                         setCrossAccountResume(null)
                       }}
-                      className="text-start rounded border border-gray-300 px-3 py-2 hover:bg-gray-50"
+                      className="text-start rounded border border-strong px-3 py-2 hover:bg-surface-1"
                     >
-                      <div className="text-sm font-medium text-gray-900">
+                      <div className="text-sm font-medium text-fg-1">
                         {tr('account:resumePrompt.startFresh', {
                           label: curAcct?.label ?? tr('account:resumePrompt.noAccount'),
                         })}
                       </div>
-                      <div className="text-xs text-gray-500 mt-0.5">
+                      <div className="text-xs text-fg-2 mt-0.5">
                         {tr('account:resumePrompt.startFreshHint')}
                       </div>
                     </button>
@@ -17680,7 +19782,7 @@ function App() {
                       type="button"
                       autoFocus
                       onClick={() => setCrossAccountResume(null)}
-                      className="px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 rounded"
+                      className="px-3 py-1.5 text-sm text-fg-1 hover:bg-surface-2 rounded"
                     >
                       {tr('account:resumePrompt.cancel')}
                     </button>
@@ -17708,7 +19810,7 @@ function App() {
             _plans/2026-05-17-sidebar-rail-affordance.md). */}
         <button
           onClick={() => toggleRightSidebar()}
-          className="group w-4 shrink-0 border-x border-gray-200 bg-gray-200 hover:bg-gray-300 active:bg-gray-400 flex flex-col items-center justify-center gap-0.5 transition-colors"
+          className="group w-4 shrink-0 border-x border-default bg-surface-3 hover:bg-border-strong active:bg-border-strong flex flex-col items-center justify-center gap-0.5 transition-colors"
           title={rightSidebarOpen ? 'Hide history' : 'Show history'}
           aria-label={rightSidebarOpen ? 'Hide history' : 'Show history'}
         >
@@ -17720,14 +19822,14 @@ function App() {
               strokeWidth="1.6"
               strokeLinecap="round"
               strokeLinejoin="round"
-              className="w-3 h-3 text-gray-600 group-hover:text-gray-800 transition-colors"
+              className="w-3 h-3 text-fg-2 group-hover:text-fg-1 transition-colors"
               aria-hidden="true"
             >
               <circle cx="8" cy="8" r="6" />
               <path d="M8 5v3l2 1.5" />
             </svg>
           )}
-          <span className="text-base font-extrabold leading-none text-gray-700 group-hover:text-gray-900 select-none transition-colors">
+          <span className="text-base font-extrabold leading-none text-fg-1 group-hover:text-fg-1 select-none transition-colors">
             {rightSidebarOpen ? '‹' : '›'}
           </span>
         </button>
@@ -17909,25 +20011,53 @@ function App() {
         <QuickPicker
           title="ערכת נושא · /theme"
           options={[
+            // Sentinel for OS-pref following. Distinct from any themeId so
+            // the picker's `current` resolution can tell "user wants auto"
+            // from "user picked a specific theme."
             {
-              value: 'light',
-              label: '☀ בהיר',
-              description: 'Light mode - high-contrast, daylight-friendly.',
-            },
-            {
-              value: 'dark',
-              label: '🌙 כהה',
-              description: 'Dark mode - low-light, easier on the eyes after hours.',
-            },
-            {
-              value: 'auto',
+              value: '__auto__',
               label: '⚙ אוטומטי',
-              description: 'Follows your system preference. Switches live when the OS theme changes.',
+              description:
+                'Follows your system preference. Switches live when the OS theme changes.',
             },
+            ...BUNDLED_THEMES.map((t) => ({
+              value: t.id,
+              label:
+                (t.appearance === 'dark' ? '🌙 ' : '☀ ') +
+                (t.id === 'glyph-light'
+                  ? 'Glyph Light'
+                  : t.id === 'glyph-dark'
+                  ? 'Glyph Dark'
+                  : t.id === 'catppuccin-latte'
+                  ? 'Catppuccin Latte'
+                  : t.id === 'catppuccin-mocha'
+                  ? 'Catppuccin Mocha'
+                  : t.id === 'nord'
+                  ? 'Nord'
+                  : t.id === 'tokyo-night-day'
+                  ? 'Tokyo Night Day'
+                  : t.id),
+              description: `${
+                t.family.charAt(0).toUpperCase() + t.family.slice(1)
+              } · ${t.appearance} · code: ${t.codeMirrorThemeKey}`,
+            })),
           ]}
-          current={glyphSettings.theme}
+          // 'current' resolves: auto-pair set -> sentinel, else themeId.
+          current={
+            glyphSettings.themeAutoPair ? '__auto__' : glyphSettings.themeId
+          }
           onSelect={(v) => {
-            updateGlyphSettings({ theme: v as ThemeChoice })
+            if (v === '__auto__') {
+              updateGlyphSettings({
+                themeId: FALLBACK_THEME_ID,
+                themeAutoPair: { ...DEFAULT_THEME_AUTO_PAIR },
+              })
+            } else {
+              updateGlyphSettings({
+                themeId: v,
+                themeAutoPair: undefined,
+              })
+            }
             setThemePickerOpen(false)
           }}
           onClose={() => setThemePickerOpen(false)}
