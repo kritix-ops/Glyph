@@ -2015,6 +2015,47 @@ function parseHexToRGB(value: string): [number, number, number] | null {
   return [r, g, b]
 }
 
+// QA finding (sidebar-resize flash): re-push the active theme's bg-0
+// to both WebView2's DefaultBackgroundColor (via Tauri's setBackgroundColor)
+// AND the Win32 hbrBackground (via glyph_set_window_class_bg + the
+// in-rust InvalidateRect from 29a4f4e) RIGHT BEFORE a window-resize
+// operation that's about to expose new screen area.
+//
+// applyTheme already does both calls on theme change, but the user-
+// reported white flash on sidebar toggle (NOT on theme switch) shows
+// that WebView2's DefaultBackgroundColor sometimes stays stale even
+// though the Tauri call "succeeded" - likely a race between
+// setBackgroundColor's IPC completion and the WebView2 controller
+// actually applying the color. Re-pushing immediately before the
+// sidebar's SetWindowPos loop closes that race window.
+//
+// Reads --glyph-bg-0 off <html>'s computed style (the inline-style
+// applyTheme wrote). Returns a promise that resolves when both Tauri
+// + Rust calls have completed so the caller can await it before
+// dispatching the resize.
+async function refreshWindowBgForActiveTheme(): Promise<void> {
+  if (typeof document === 'undefined') return
+  const bg0 = getComputedStyle(document.documentElement)
+    .getPropertyValue('--glyph-bg-0')
+    .trim()
+  const rgb = parseHexToRGB(bg0)
+  if (!rgb) {
+    console.info('[glyph theme] refreshWindowBgForActiveTheme skipped', {
+      reason: 'bg-0 not hex',
+      value: bg0,
+    })
+    return
+  }
+  const [r, g, b] = rgb
+  try {
+    await getCurrentWebviewWindow().setBackgroundColor([r, g, b, 255])
+    await invoke('glyph_set_window_class_bg', { r, g, b })
+    console.info('[glyph theme] refreshWindowBgForActiveTheme done', { r, g, b })
+  } catch (e) {
+    console.warn('[glyph theme] refreshWindowBgForActiveTheme failed', e)
+  }
+}
+
 // HSL-space lightness shift. Used by applyTheme's lightness-offset knob
 // (PR1a stranding-mitigation) and by accent-hover derivation when the
 // user sets an explicit accent override. Operates only on hex literals;
@@ -14222,21 +14263,31 @@ function App() {
     if (!pending) return
     pendingSidebarToggleRef.current = null
     const { opening } = pending
-    invoke<number>('glyph_animate_sidebar_resize', {
-      side: 'left',
-      opening,
-      sidebarCssWidth: SIDEBAR_CSS_WIDTH,
-      leftwardGrowthToUndo: leftwardGrowthRef.current,
-      durationMs: SIDEBAR_ANIM_MS,
-    })
-      .then((appliedLeftGrowth) => {
+    // QA fix: re-push the active theme's bg-0 to WebView2 +
+    // hbrBackground BEFORE the resize animation starts so the
+    // newly-exposed area paints with the current theme color
+    // (not WebView2's stale white default). Without this the
+    // user sees a one-frame white flash at the edge during grow.
+    ;(async () => {
+      await refreshWindowBgForActiveTheme()
+      try {
+        const appliedLeftGrowth = await invoke<number>(
+          'glyph_animate_sidebar_resize',
+          {
+            side: 'left',
+            opening,
+            sidebarCssWidth: SIDEBAR_CSS_WIDTH,
+            leftwardGrowthToUndo: leftwardGrowthRef.current,
+            durationMs: SIDEBAR_ANIM_MS,
+          }
+        )
         leftwardGrowthRef.current = opening ? appliedLeftGrowth : 0
         console.info('[glyph sidebar] toggle done', { opening, appliedLeftGrowth })
-      })
-      .catch((e) => {
+      } catch (e) {
         console.error('[glyph sidebar] resize failed:', e)
         leftwardGrowthRef.current = 0
-      })
+      }
+    })()
   }, [sidebarOpen])
 
   // Right-sidebar toggle. Mirror of toggleSidebar above. The React state
@@ -14256,24 +14307,34 @@ function App() {
     if (!pending) return
     pendingRightSidebarToggleRef.current = null
     const { opening } = pending
-    invoke<number>('glyph_animate_sidebar_resize', {
-      side: 'right',
-      opening,
-      sidebarCssWidth: rightSidebarWidth,
-      leftwardGrowthToUndo: rightShiftRef.current,
-      durationMs: SIDEBAR_ANIM_MS,
-    })
-      .then((appliedLeftShift) => {
+    // QA fix: same as the left-sidebar effect above - re-push the
+    // active theme's bg-0 to WebView2 + hbrBackground BEFORE the
+    // resize animation starts. Without this, the newly-exposed
+    // sliver at the right edge during sidebar grow paints with
+    // WebView2's stale default (white) for one frame.
+    ;(async () => {
+      await refreshWindowBgForActiveTheme()
+      try {
+        const appliedLeftShift = await invoke<number>(
+          'glyph_animate_sidebar_resize',
+          {
+            side: 'right',
+            opening,
+            sidebarCssWidth: rightSidebarWidth,
+            leftwardGrowthToUndo: rightShiftRef.current,
+            durationMs: SIDEBAR_ANIM_MS,
+          }
+        )
         rightShiftRef.current = opening ? appliedLeftShift : 0
         console.info('[glyph right-sidebar] toggle done', {
           opening,
           appliedLeftShift,
         })
-      })
-      .catch((e) => {
+      } catch (e) {
         console.error('[glyph right-sidebar] resize failed:', e)
         rightShiftRef.current = 0
-      })
+      }
+    })()
   }, [rightSidebarOpen])
 
   // One-shot sync of the persisted right-sidebar width into local state
