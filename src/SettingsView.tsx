@@ -61,6 +61,11 @@ const BUNDLED_THEME_LABELS: Record<string, string> = {
   dracula: 'Dracula',
   'solarized-light': 'Solarized Light',
   'solarized-dark': 'Solarized Dark',
+  'gruvbox-light': 'Gruvbox Light',
+  'gruvbox-dark': 'Gruvbox Dark',
+  'rose-pine-dawn': 'Rosé Pine Dawn',
+  'rose-pine': 'Rosé Pine',
+  'high-contrast': 'High Contrast (AAA)',
 }
 
 // Family chip labels - the small text shown under the theme name

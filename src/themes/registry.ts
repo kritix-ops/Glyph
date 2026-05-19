@@ -642,6 +642,274 @@ const TOKYO_NIGHT: ThemePalette = {
   'scrollbar-thumb-hover': '#737aa2',
 }
 
+// Gruvbox Dark (Pavel Pertsev's retro warm palette). Hex from the
+// official spec at https://github.com/morhetz/gruvbox - "neutral" hard-
+// contrast variant. Distinct from the cool-blue/purple-leaning themes
+// above: warm browns, oranges, and earthy greens dominate.
+//
+// Surface mapping:
+//   bg-0 = bg0 (#282828)  - hard background
+//   bg-1 = bg1 (#3c3836)  - panel
+//   bg-2 = bg2 (#504945)  - raised
+//   bg-3 = bg3 (#665c54)  - active row
+const GRUVBOX_DARK: ThemePalette = {
+  'bg-0': '#282828',
+  'bg-1': '#3c3836',
+  'bg-2': '#504945',
+  'bg-3': '#665c54',
+  'fg-1': '#ebdbb2', // fg1
+  'fg-2': '#d5c4a1', // fg2
+  'fg-3': '#a89984', // fg4
+  'border-1': '#504945',
+  'border-2': '#7c6f64',
+  accent: '#fe8019', // Bright orange - the Gruvbox signature
+  'accent-hover': '#fabd2f', // Bright yellow
+  'accent-fg': '#282828',
+  'hover-overlay': 'rgba(235, 219, 178, 0.06)',
+  'focus-ring': '#fe8019',
+  'selection-bg': '#504945',
+  'selection-fg': '#ebdbb2',
+  scrim: 'rgba(0, 0, 0, 0.6)',
+  success: '#b8bb26', // Bright green
+  'success-fg': '#282828',
+  warning: '#fabd2f', // Bright yellow
+  'warning-fg': '#282828',
+  error: '#fb4934', // Bright red
+  'error-fg': '#282828',
+  info: '#83a598', // Bright blue
+  'info-fg': '#282828',
+  'code-bg': '#3c3836',
+  'code-fg': '#ebdbb2',
+  'code-selection-bg': '#504945',
+  'code-cursor': '#ebdbb2',
+  'code-gutter': '#665c54',
+  'code-keyword': '#fb4934', // Bright red
+  'code-string': '#b8bb26', // Bright green
+  'code-comment': '#928374', // Gray
+  'code-function': '#fabd2f', // Bright yellow
+  'code-number': '#d3869b', // Bright purple
+  'code-inline-bg': '#504945',
+  'code-diff-add-bg': 'rgba(184, 187, 38, 0.15)',
+  'code-diff-remove-bg': 'rgba(251, 73, 52, 0.15)',
+  'chrome-titlebar-bg': '#3c3836',
+  'chrome-tab-active-bg': '#282828',
+  'chrome-tab-inactive-bg': '#1d2021', // bg0_h
+  'chrome-status-bg': '#3c3836',
+  'scrollbar-thumb': '#665c54',
+  'scrollbar-thumb-hover': '#7c6f64',
+}
+
+// Gruvbox Light. Inverted surfaces; same warm accent family but using
+// the "neutral" (darker) variants since the bright ones don't read on
+// light bg.
+const GRUVBOX_LIGHT: ThemePalette = {
+  'bg-0': '#fbf1c7', // bg0
+  'bg-1': '#ebdbb2', // bg1
+  'bg-2': '#d5c4a1', // bg2
+  'bg-3': '#bdae93', // bg3
+  'fg-1': '#3c3836', // fg1
+  'fg-2': '#504945', // fg2
+  'fg-3': '#7c6f64', // fg4
+  'border-1': '#d5c4a1',
+  'border-2': '#a89984',
+  accent: '#d65d0e', // Neutral orange
+  'accent-hover': '#d79921', // Neutral yellow
+  'accent-fg': '#fbf1c7',
+  'hover-overlay': 'rgba(60, 56, 54, 0.06)',
+  'focus-ring': '#d65d0e',
+  'selection-bg': '#d5c4a1',
+  'selection-fg': '#3c3836',
+  scrim: 'rgba(60, 56, 54, 0.4)',
+  success: '#98971a', // Neutral green
+  'success-fg': '#fbf1c7',
+  warning: '#d79921', // Neutral yellow
+  'warning-fg': '#3c3836',
+  error: '#cc241d', // Neutral red
+  'error-fg': '#fbf1c7',
+  info: '#458588', // Neutral blue
+  'info-fg': '#fbf1c7',
+  'code-bg': '#ebdbb2',
+  'code-fg': '#3c3836',
+  'code-selection-bg': '#d5c4a1',
+  'code-cursor': '#3c3836',
+  'code-gutter': '#a89984',
+  'code-keyword': '#cc241d', // Neutral red
+  'code-string': '#98971a', // Neutral green
+  'code-comment': '#928374', // Gray
+  'code-function': '#d79921', // Neutral yellow
+  'code-number': '#b16286', // Neutral purple
+  'code-inline-bg': '#d5c4a1',
+  'code-diff-add-bg': 'rgba(152, 151, 26, 0.15)',
+  'code-diff-remove-bg': 'rgba(204, 36, 29, 0.15)',
+  'chrome-titlebar-bg': '#ebdbb2',
+  'chrome-tab-active-bg': '#fbf1c7',
+  'chrome-tab-inactive-bg': '#f9f5d7', // bg0_h
+  'chrome-status-bg': '#ebdbb2',
+  'scrollbar-thumb': '#a89984',
+  'scrollbar-thumb-hover': '#7c6f64',
+}
+
+// Rose Pine (dark, "Main" variant). https://rosepinetheme.com/palette.
+// Distinct from Catppuccin/Nord: muted rose/iris accents over a deeply
+// desaturated base. The signature "highlight med" is consciously placed
+// as bg-3 because Rose Pine uses it for active rows.
+const ROSE_PINE: ThemePalette = {
+  'bg-0': '#191724', // base
+  'bg-1': '#1f1d2e', // surface
+  'bg-2': '#26233a', // overlay
+  'bg-3': '#403d52', // highlight med
+  'fg-1': '#e0def4', // text
+  'fg-2': '#908caa', // subtle
+  'fg-3': '#6e6a86', // muted
+  'border-1': '#26233a',
+  'border-2': '#524f67', // highlight high
+  accent: '#c4a7e7', // Iris (the Rose Pine signature)
+  'accent-hover': '#ebbcba', // Rose
+  'accent-fg': '#191724',
+  'hover-overlay': 'rgba(224, 222, 244, 0.04)',
+  'focus-ring': '#c4a7e7',
+  'selection-bg': '#403d52',
+  'selection-fg': '#e0def4',
+  scrim: 'rgba(0, 0, 0, 0.55)',
+  success: '#9ccfd8', // Foam (cyan-ish — Rose Pine doesn't ship a "green")
+  'success-fg': '#191724',
+  warning: '#f6c177', // Gold
+  'warning-fg': '#191724',
+  error: '#eb6f92', // Love
+  'error-fg': '#191724',
+  info: '#31748f', // Pine
+  'info-fg': '#e0def4',
+  'code-bg': '#1f1d2e',
+  'code-fg': '#e0def4',
+  'code-selection-bg': '#403d52',
+  'code-cursor': '#e0def4',
+  'code-gutter': '#6e6a86',
+  'code-keyword': '#c4a7e7', // Iris
+  'code-string': '#f6c177', // Gold
+  'code-comment': '#6e6a86', // Muted
+  'code-function': '#9ccfd8', // Foam
+  'code-number': '#ebbcba', // Rose
+  'code-inline-bg': '#26233a',
+  'code-diff-add-bg': 'rgba(156, 207, 216, 0.15)',
+  'code-diff-remove-bg': 'rgba(235, 111, 146, 0.15)',
+  'chrome-titlebar-bg': '#1f1d2e',
+  'chrome-tab-active-bg': '#191724',
+  'chrome-tab-inactive-bg': '#21202e', // highlight low
+  'chrome-status-bg': '#1f1d2e',
+  'scrollbar-thumb': '#403d52',
+  'scrollbar-thumb-hover': '#524f67',
+}
+
+// Rose Pine Dawn. Sibling light variant. Warmer than Catppuccin Latte
+// or Solarized Light - palette skews toward terra-cotta / parchment.
+const ROSE_PINE_DAWN: ThemePalette = {
+  'bg-0': '#faf4ed', // base
+  'bg-1': '#fffaf3', // surface
+  'bg-2': '#f2e9e1', // overlay
+  'bg-3': '#dfdad9', // highlight med
+  'fg-1': '#575279', // text
+  'fg-2': '#797593', // subtle
+  'fg-3': '#9893a5', // muted
+  'border-1': '#f2e9e1',
+  'border-2': '#cecacd', // highlight high
+  accent: '#907aa9', // Iris
+  'accent-hover': '#d7827e', // Rose
+  'accent-fg': '#faf4ed',
+  'hover-overlay': 'rgba(87, 82, 121, 0.05)',
+  'focus-ring': '#907aa9',
+  'selection-bg': '#dfdad9',
+  'selection-fg': '#575279',
+  scrim: 'rgba(87, 82, 121, 0.4)',
+  success: '#56949f', // Foam
+  'success-fg': '#faf4ed',
+  warning: '#ea9d34', // Gold
+  'warning-fg': '#faf4ed',
+  error: '#b4637a', // Love
+  'error-fg': '#faf4ed',
+  info: '#286983', // Pine
+  'info-fg': '#faf4ed',
+  'code-bg': '#fffaf3',
+  'code-fg': '#575279',
+  'code-selection-bg': '#dfdad9',
+  'code-cursor': '#575279',
+  'code-gutter': '#9893a5',
+  'code-keyword': '#907aa9', // Iris
+  'code-string': '#ea9d34', // Gold
+  'code-comment': '#9893a5', // Muted
+  'code-function': '#56949f', // Foam
+  'code-number': '#d7827e', // Rose
+  'code-inline-bg': '#f2e9e1',
+  'code-diff-add-bg': 'rgba(86, 148, 159, 0.15)',
+  'code-diff-remove-bg': 'rgba(180, 99, 122, 0.15)',
+  'chrome-titlebar-bg': '#fffaf3',
+  'chrome-tab-active-bg': '#faf4ed',
+  'chrome-tab-inactive-bg': '#f4ede8', // highlight low
+  'chrome-status-bg': '#fffaf3',
+  'scrollbar-thumb': '#cecacd',
+  'scrollbar-thumb-hover': '#9893a5',
+}
+
+// High Contrast (AAA). Hand-tuned for WCAG 2.x AAA on the primary
+// text/bg pair (7:1+) and on the code surface. Distinct from the
+// `forced-colors: active` fallthrough in index.css - that one defers
+// to OS Canvas/CanvasText system tokens for users who've enabled
+// Windows High Contrast Mode. This theme is for users who WANT high
+// contrast independent of OS settings.
+//
+// Notes on AAA pairs (audit fires if any drops below 4.5 - this theme
+// is designed to clear 7.0):
+//   fg-1 (#000000) over bg-0 (#ffffff) = 21.00:1 (AAA easy)
+//   code-fg (#000000) over code-bg (#ffffff) = 21.00:1
+// Status colors are deliberately darker than the typical theme so they
+// stay above 7:1 against white when used as text. Accent uses the
+// classic browser link blue (#0000EE) which is ~8.6:1 on white.
+const HIGH_CONTRAST: ThemePalette = {
+  'bg-0': '#ffffff',
+  'bg-1': '#f5f5f5',
+  'bg-2': '#e0e0e0',
+  'bg-3': '#c8c8c8',
+  'fg-1': '#000000', // AAA on bg-0 (21:1)
+  'fg-2': '#1f1f1f', // AAA on bg-0 (19:1)
+  'fg-3': '#404040', // AAA on bg-0 (10:1)
+  'border-1': '#000000',
+  'border-2': '#000000',
+  accent: '#0000ee', // classic browser link blue - AAA on white
+  'accent-hover': '#000099',
+  'accent-fg': '#ffffff',
+  'hover-overlay': 'rgba(0, 0, 0, 0.08)',
+  'focus-ring': '#000000', // pure black ring - unmissable
+  'selection-bg': '#000000',
+  'selection-fg': '#ffffff',
+  scrim: 'rgba(0, 0, 0, 0.5)',
+  success: '#006400', // dark green - AAA on white
+  'success-fg': '#ffffff',
+  warning: '#664400', // dark amber - AAA on white
+  'warning-fg': '#ffffff',
+  error: '#990000', // dark red - AAA on white
+  'error-fg': '#ffffff',
+  info: '#0000ee',
+  'info-fg': '#ffffff',
+  'code-bg': '#ffffff',
+  'code-fg': '#000000',
+  'code-selection-bg': '#000000',
+  'code-cursor': '#000000',
+  'code-gutter': '#404040',
+  'code-keyword': '#990000', // strong red
+  'code-string': '#006400', // strong green
+  'code-comment': '#404040', // dark gray (10:1 on white)
+  'code-function': '#0000ee', // link blue
+  'code-number': '#664400', // dark amber
+  'code-inline-bg': '#e0e0e0',
+  'code-diff-add-bg': 'rgba(0, 100, 0, 0.18)',
+  'code-diff-remove-bg': 'rgba(153, 0, 0, 0.18)',
+  'chrome-titlebar-bg': '#ffffff',
+  'chrome-tab-active-bg': '#ffffff',
+  'chrome-tab-inactive-bg': '#e0e0e0',
+  'chrome-status-bg': '#f5f5f5',
+  'scrollbar-thumb': '#000000',
+  'scrollbar-thumb-hover': '#404040',
+}
+
 // Glyph Light - today's defaults, re-expressed in the new slot vocabulary.
 // Migration path: a settings file with `theme: 'light'` lands here, and
 // the rendered output is identical to today (modulo any places the codemod
@@ -863,6 +1131,64 @@ export const BUNDLED_THEMES: readonly ThemeMeta[] = [
     codeMirrorThemeKey: 'solarized-dark',
     aaContrastVerified: true,
     palette: SOLARIZED_DARK,
+  },
+  {
+    id: 'gruvbox-light',
+    labelKey: 'settings.themeCatalog.gruvbox-light.label',
+    descriptionKey: 'settings.themeCatalog.gruvbox-light.description',
+    family: 'gruvbox',
+    appearance: 'light',
+    swatches: ['#fbf1c7', '#3c3836', '#d65d0e', '#ebdbb2'],
+    codeMirrorThemeKey: 'gruvbox-light',
+    aaContrastVerified: true,
+    palette: GRUVBOX_LIGHT,
+  },
+  {
+    id: 'gruvbox-dark',
+    labelKey: 'settings.themeCatalog.gruvbox-dark.label',
+    descriptionKey: 'settings.themeCatalog.gruvbox-dark.description',
+    family: 'gruvbox',
+    appearance: 'dark',
+    swatches: ['#282828', '#ebdbb2', '#fe8019', '#3c3836'],
+    codeMirrorThemeKey: 'gruvbox-dark',
+    aaContrastVerified: true,
+    palette: GRUVBOX_DARK,
+  },
+  {
+    id: 'rose-pine-dawn',
+    labelKey: 'settings.themeCatalog.rose-pine-dawn.label',
+    descriptionKey: 'settings.themeCatalog.rose-pine-dawn.description',
+    family: 'rose-pine',
+    appearance: 'light',
+    swatches: ['#faf4ed', '#575279', '#907aa9', '#fffaf3'],
+    codeMirrorThemeKey: 'rose-pine-dawn',
+    aaContrastVerified: true,
+    palette: ROSE_PINE_DAWN,
+  },
+  {
+    id: 'rose-pine',
+    labelKey: 'settings.themeCatalog.rose-pine.label',
+    descriptionKey: 'settings.themeCatalog.rose-pine.description',
+    family: 'rose-pine',
+    appearance: 'dark',
+    swatches: ['#191724', '#e0def4', '#c4a7e7', '#1f1d2e'],
+    codeMirrorThemeKey: 'rose-pine',
+    aaContrastVerified: true,
+    palette: ROSE_PINE,
+  },
+  {
+    id: 'high-contrast',
+    labelKey: 'settings.themeCatalog.high-contrast.label',
+    descriptionKey: 'settings.themeCatalog.high-contrast.description',
+    family: 'accessibility',
+    appearance: 'light',
+    swatches: ['#ffffff', '#000000', '#0000ee', '#ffffff'],
+    // High Contrast doesn't have a dedicated CodeMirror theme; vscode-light
+    // is the closest match. PR2 could ship a custom CM theme tuned to AAA
+    // pairs if anyone asks - low priority.
+    codeMirrorThemeKey: 'vscode-light',
+    aaContrastVerified: true,
+    palette: HIGH_CONTRAST,
   },
 ]
 

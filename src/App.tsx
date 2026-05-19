@@ -84,6 +84,11 @@ const THEME_DISPLAY_LABELS: Record<string, string> = {
   dracula: 'Dracula',
   'solarized-light': 'Solarized Light',
   'solarized-dark': 'Solarized Dark',
+  'gruvbox-light': 'Gruvbox Light',
+  'gruvbox-dark': 'Gruvbox Dark',
+  'rose-pine-dawn': 'Rosé Pine Dawn',
+  'rose-pine': 'Rosé Pine',
+  'high-contrast': 'High Contrast (AAA)',
 }
 
 // In-session find (Ctrl+F). Lives in its own files so the engine stays
