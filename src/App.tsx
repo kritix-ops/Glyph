@@ -65,6 +65,7 @@ import {
   findBundledTheme,
   findThemeInCatalog,
   parseUserTheme,
+  resolveThemeLabel,
   serializeUserTheme,
   type SlotKey,
   type ThemeMeta,
@@ -74,29 +75,11 @@ import {
 // SettingsView lean - it's already over 3500 lines).
 import { ThemeEditor } from './ThemeEditor'
 
-// Display labels for the /theme QuickPicker. Hardcoded English here -
-// SettingsView keeps its own parallel table for the card grid. Both
-// tables are temporary until proper i18n keys (settings.themeCatalog.
-// <id>.label) land in en.ts/he.ts. Falls through to the raw id for any
-// unknown theme so a newly added entry renders something readable until
-// its label appears here.
-const THEME_DISPLAY_LABELS: Record<string, string> = {
-  'glyph-light': 'Glyph Light',
-  'glyph-dark': 'Glyph Dark',
-  'catppuccin-latte': 'Catppuccin Latte',
-  'catppuccin-mocha': 'Catppuccin Mocha',
-  nord: 'Nord',
-  'tokyo-night-day': 'Tokyo Night Day',
-  'tokyo-night': 'Tokyo Night',
-  dracula: 'Dracula',
-  'solarized-light': 'Solarized Light',
-  'solarized-dark': 'Solarized Dark',
-  'gruvbox-light': 'Gruvbox Light',
-  'gruvbox-dark': 'Gruvbox Dark',
-  'rose-pine-dawn': 'Rosé Pine Dawn',
-  'rose-pine': 'Rosé Pine',
-  'high-contrast': 'High Contrast (AAA)',
-}
+// PR1a polish: theme labels live in src/i18n/locales/{en,he}.ts under
+// settings.themeCatalog.<id>.label and are resolved at render time via
+// resolveThemeLabel(theme, t). The hardcoded English table that lived
+// here before is gone - SettingsView and the /theme QuickPicker both
+// use the helper now.
 
 // In-session find (Ctrl+F). Lives in its own files so the engine stays
 // trivially testable and the bar's render tree doesn't bloat App.tsx
@@ -20327,24 +20310,44 @@ function App() {
               description:
                 'Follows your system preference. Switches live when the OS theme changes.',
             },
-            ...BUNDLED_THEMES.map((t) => ({
-              value: t.id,
+            // PR1a polish: labels resolved via i18n at render time.
+            // The `tr` from useTranslation is multi-namespace and its
+            // typed keys are a literal union - cast to a permissive
+            // (string, opts) shape so resolveThemeLabel (which uses
+            // dynamic theme.id values) typechecks. Runtime behavior is
+            // identical: tr handles the `settings:` namespace prefix
+            // resolveThemeLabel emits.
+            ...BUNDLED_THEMES.map((theme) => ({
+              value: theme.id,
               label:
-                (t.appearance === 'dark' ? '🌙 ' : '☀ ') +
-                (THEME_DISPLAY_LABELS[t.id] ?? t.id),
+                (theme.appearance === 'dark' ? '🌙 ' : '☀ ') +
+                resolveThemeLabel(
+                  theme,
+                  tr as unknown as (
+                    key: string,
+                    options?: { defaultValue?: string }
+                  ) => string
+                ),
               description: `${
-                t.family.charAt(0).toUpperCase() + t.family.slice(1)
-              } · ${t.appearance} · code: ${t.codeMirrorThemeKey}`,
+                theme.family.charAt(0).toUpperCase() + theme.family.slice(1)
+              } · ${theme.appearance} · code: ${theme.codeMirrorThemeKey}`,
             })),
             // PR2: user themes appear at the bottom of the picker so
             // the bundled set stays the visual default. Description
             // carries the "yours" prefix so the user can tell their
             // own themes apart from the bundled set without color.
-            ...userThemes.map((t) => ({
-              value: t.id,
+            ...userThemes.map((theme) => ({
+              value: theme.id,
               label:
-                (t.appearance === 'dark' ? '🌙 ' : '☀ ') + t.labelKey,
-              description: `Yours · ${t.appearance} · code: ${t.codeMirrorThemeKey}`,
+                (theme.appearance === 'dark' ? '🌙 ' : '☀ ') +
+                resolveThemeLabel(
+                  theme,
+                  tr as unknown as (
+                    key: string,
+                    options?: { defaultValue?: string }
+                  ) => string
+                ),
+              description: `Yours · ${theme.appearance} · code: ${theme.codeMirrorThemeKey}`,
             })),
           ]}
           // 'current' resolves: auto-pair set -> sentinel, else themeId.

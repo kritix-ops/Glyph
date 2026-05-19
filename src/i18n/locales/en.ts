@@ -432,6 +432,66 @@ const en: HeResources = {
       colorPickerAria: 'Pick accent color',
       livePreviewTitle: 'Live preview of --glyph-accent',
       soon: 'Coming soon: light/dark/auto theme as a direct choice, expanded contrast modes.',
+      // PR1a/PR1a.1/PR2/PR3 theme system (see _plans/2026-05-19-custom-themes.md).
+      themeTitle: 'Theme',
+      themeHint:
+        'Re-colors the entire window. Picking a theme clears the "follow system" toggle.',
+      followSystem: 'Follow system color scheme',
+      followSystemHint:
+        'When on, the active theme follows your OS color-scheme between Glyph Light and Glyph Dark.',
+      on: 'On',
+      off: 'Off',
+      lightnessOffset: 'Lightness offset',
+      lightnessOffsetHint:
+        'Brightens surfaces and darkens text by the same amount, in percentage points. Useful tweak when you want a softer or sharper feel without picking a new theme.',
+      reset: 'Reset',
+      aaBadge: 'Passes WCAG AA contrast on primary text/bg pair',
+      userThemes: 'Your themes',
+      customize: 'Customize…',
+      customizeHint:
+        'Forks the active theme as a starting point. Your changes save to a new theme — bundled themes stay untouched. Import to load a theme JSON shared by someone else.',
+      import: 'Import…',
+      importHint: 'Load a theme JSON file shared by someone else',
+      editTheme: 'Edit this theme',
+      deleteTheme: 'Delete this theme',
+      deleteThemeConfirm: 'Delete theme "{{label}}"? This cannot be undone.',
+    },
+    // PR1a-3: bundled theme catalog labels. Keys match the theme ids in
+    // src/themes/registry.ts BUNDLED_THEMES. resolveThemeLabel(theme, t)
+    // in registry.ts reads from here at render time. User-created themes
+    // are NOT looked up here - their labels are stored verbatim in the
+    // ThemeMeta.labelKey field.
+    themeCatalog: {
+      'glyph-light': { label: 'Glyph Light' },
+      'glyph-dark': { label: 'Glyph Dark' },
+      'catppuccin-latte': { label: 'Catppuccin Latte' },
+      'catppuccin-mocha': { label: 'Catppuccin Mocha' },
+      nord: { label: 'Nord' },
+      'tokyo-night-day': { label: 'Tokyo Night Day' },
+      'tokyo-night': { label: 'Tokyo Night' },
+      dracula: { label: 'Dracula' },
+      'solarized-light': { label: 'Solarized Light' },
+      'solarized-dark': { label: 'Solarized Dark' },
+      'gruvbox-light': { label: 'Gruvbox Light' },
+      'gruvbox-dark': { label: 'Gruvbox Dark' },
+      'rose-pine-dawn': { label: 'Rosé Pine Dawn' },
+      'rose-pine': { label: 'Rosé Pine' },
+      'high-contrast': { label: 'High Contrast (AAA)' },
+    },
+    // PR1a: theme family chip labels shown under each card. Falls
+    // through to the raw family id if missing - useful for future
+    // families we haven't translated yet.
+    themeFamily: {
+      glyph: 'Glyph',
+      accessibility: 'Accessibility',
+      catppuccin: 'Catppuccin',
+      nord: 'Nord',
+      dracula: 'Dracula',
+      solarized: 'Solarized',
+      'tokyo-night': 'Tokyo Night',
+      gruvbox: 'Gruvbox',
+      'rose-pine': 'Rosé Pine',
+      user: 'Yours',
     },
     typographySection: {
       title: 'Typography',

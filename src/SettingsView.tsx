@@ -42,47 +42,10 @@ import {
   BUNDLED_THEMES,
   DEFAULT_THEME_AUTO_PAIR,
   FALLBACK_THEME_ID,
-  type ThemeFamily,
+  resolveThemeFamilyLabel,
+  resolveThemeLabel,
+  type ThemeMeta,
 } from './themes/registry'
-
-// Display labels for theme cards. Hardcoded English here for PR1a;
-// proper i18n keys (settings.themeCatalog.<id>.label) land alongside
-// the Hebrew + English locale updates in PR1a.1. The lookup falls
-// through to the raw id for any unknown theme so a future bundled
-// theme renders something readable until its label is added.
-const BUNDLED_THEME_LABELS: Record<string, string> = {
-  'glyph-light': 'Glyph Light',
-  'glyph-dark': 'Glyph Dark',
-  'catppuccin-latte': 'Catppuccin Latte',
-  'catppuccin-mocha': 'Catppuccin Mocha',
-  nord: 'Nord',
-  'tokyo-night-day': 'Tokyo Night Day',
-  'tokyo-night': 'Tokyo Night',
-  dracula: 'Dracula',
-  'solarized-light': 'Solarized Light',
-  'solarized-dark': 'Solarized Dark',
-  'gruvbox-light': 'Gruvbox Light',
-  'gruvbox-dark': 'Gruvbox Dark',
-  'rose-pine-dawn': 'Rosé Pine Dawn',
-  'rose-pine': 'Rosé Pine',
-  'high-contrast': 'High Contrast (AAA)',
-}
-
-// Family chip labels - the small text shown under the theme name
-// alongside the appearance icon. Capitalized variants of the family
-// id; future families ('dracula', 'solarized', 'gruvbox', 'rose-pine')
-// auto-extend this table when PR1b adds those themes.
-const THEME_FAMILY_LABELS: Record<ThemeFamily, string> = {
-  glyph: 'Glyph',
-  accessibility: 'Accessibility',
-  catppuccin: 'Catppuccin',
-  nord: 'Nord',
-  dracula: 'Dracula',
-  solarized: 'Solarized',
-  'tokyo-night': 'Tokyo Night',
-  gruvbox: 'Gruvbox',
-  'rose-pine': 'Rosé Pine',
-}
 
 // Re-declared here to keep SettingsView self-contained - the App.tsx
 // types aren't exported (they're inline in a 16k-line file). The shapes
@@ -968,8 +931,8 @@ function AppearanceSection({
           {BUNDLED_THEMES.map((theme) => {
             const isActive =
               !isFollowingSystem && theme.id === currentThemeId
-            const familyLabel = THEME_FAMILY_LABELS[theme.family] ?? theme.family
-            const displayLabel = BUNDLED_THEME_LABELS[theme.id] ?? theme.id
+            const familyLabel = resolveThemeFamilyLabel(theme.family, t)
+            const displayLabel = resolveThemeLabel(theme, t)
             return (
               <button
                 key={theme.id}

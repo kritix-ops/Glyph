@@ -1491,6 +1491,49 @@ export function slugifyThemeLabel(label: string): string {
   return slug
 }
 
+// Minimal t() shape - matches react-i18next's TFunction without
+// pulling i18next as a registry.ts dependency. Two callers
+// (SettingsView's AppearanceSection and App.tsx's QuickPicker) pass
+// the t from useTranslation('settings') / useTranslation(['settings',
+// ...]) - both satisfy this shape.
+type ThemeLabelLookup = (
+  key: string,
+  options?: { defaultValue?: string }
+) => string
+
+// PR1a polish: resolve the display label for any theme. Bundled
+// themes look up `themeCatalog.<id>.label` in the `settings` i18n
+// namespace so labels flip with the active UI language. User themes
+// carry their label verbatim in ThemeMeta.labelKey (the user typed
+// it - no translation needed). Falls through to theme.id if the
+// i18n entry is missing so a new bundled theme renders something
+// readable until its label lands in en.ts / he.ts.
+//
+// The `settings:` prefix lets this helper work with both forms of
+// useTranslation: SettingsView's single-namespace `useTranslation('settings')`
+// (where unprefixed keys default to settings) AND App.tsx's multi-
+// namespace `useTranslation(['chat', 'common', 'settings', ...])`
+// (where unprefixed keys default to the FIRST namespace, 'chat',
+// which doesn't carry themeCatalog). Always prefixed = works for both.
+export function resolveThemeLabel(
+  theme: ThemeMeta,
+  t: ThemeLabelLookup
+): string {
+  if (theme.family === 'user') return theme.labelKey
+  return t(`settings:themeCatalog.${theme.id}.label`, {
+    defaultValue: theme.id,
+  })
+}
+
+// Sibling helper for the family chip on each card. Same namespace
+// prefix logic as resolveThemeLabel above.
+export function resolveThemeFamilyLabel(
+  family: ThemeFamily | string,
+  t: ThemeLabelLookup
+): string {
+  return t(`settings:themeFamily.${family}`, { defaultValue: family })
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // AA contrast verification (rule 13 day-zero).
 //

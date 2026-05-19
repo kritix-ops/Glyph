@@ -437,6 +437,62 @@ const he = {
       colorPickerAria: 'בחירת צבע דגש',
       livePreviewTitle: 'תצוגה חיה של --glyph-accent',
       soon: 'בקרוב: ערכת נושא בהיר/כהה/אוטומטי כתבחירה ישירה, מצבי ניגודיות מורחבים.',
+      // PR1a/PR1a.1/PR2/PR3 theme system (_plans/2026-05-19-custom-themes.md).
+      themeTitle: 'ערכת נושא',
+      themeHint:
+        'צובעת מחדש את כל החלון. בחירת ערכה מנטרלת את אפשרות "עקוב אחרי המערכת".',
+      followSystem: 'עקוב אחרי ערכת הצבעים של המערכת',
+      followSystemHint:
+        'כשמופעל, הערכה הפעילה עוקבת אחרי ההעדפה של מערכת ההפעלה בין Glyph בהיר ל-Glyph כהה.',
+      on: 'דולק',
+      off: 'כבוי',
+      lightnessOffset: 'היסט בהירות',
+      lightnessOffsetHint:
+        'מבהיר את המשטחים ומכהה את הטקסט באותה מידה, באחוזים. כיוון עדין שמרגיש רך יותר או חד יותר בלי להחליף ערכה.',
+      reset: 'אפס',
+      aaBadge: 'עומדת בניגודיות WCAG AA בין הטקסט הראשי לרקע',
+      userThemes: 'הערכות שלך',
+      customize: 'התאמה...',
+      customizeHint:
+        'מתחיל מערכת הנושא הפעילה כבסיס. השינויים נשמרים כערכה חדשה — הערכות המובנות נשארות בלתי-נגועות. ייבא קובץ כדי לטעון ערכה ששותפה איתך.',
+      import: 'ייבוא...',
+      importHint: 'טעינת קובץ JSON של ערכת נושא ששותפה איתך',
+      editTheme: 'עריכת ערכה זו',
+      deleteTheme: 'מחיקת ערכה זו',
+      deleteThemeConfirm: 'למחוק את הערכה "{{label}}"? לא ניתן לבטל פעולה זו.',
+    },
+    // PR1a-3: תוויות הקטלוג של הערכות המובנות. המפתחות תואמים ל-id-ים
+    // ב-BUNDLED_THEMES בקובץ src/themes/registry.ts. resolveThemeLabel
+    // קורא מכאן בזמן הרינדור. ערכות מותאמות-משתמש נשמרות עם תוויות
+    // מילוליות ב-ThemeMeta.labelKey ולא נטענות מכאן.
+    themeCatalog: {
+      'glyph-light': { label: 'Glyph בהיר' },
+      'glyph-dark': { label: 'Glyph כהה' },
+      'catppuccin-latte': { label: 'Catppuccin Latte' },
+      'catppuccin-mocha': { label: 'Catppuccin Mocha' },
+      nord: { label: 'Nord' },
+      'tokyo-night-day': { label: 'Tokyo Night יום' },
+      'tokyo-night': { label: 'Tokyo Night' },
+      dracula: { label: 'Dracula' },
+      'solarized-light': { label: 'Solarized בהיר' },
+      'solarized-dark': { label: 'Solarized כהה' },
+      'gruvbox-light': { label: 'Gruvbox בהיר' },
+      'gruvbox-dark': { label: 'Gruvbox כהה' },
+      'rose-pine-dawn': { label: 'Rosé Pine Dawn' },
+      'rose-pine': { label: 'Rosé Pine' },
+      'high-contrast': { label: 'ניגודיות גבוהה (AAA)' },
+    },
+    themeFamily: {
+      glyph: 'Glyph',
+      accessibility: 'נגישות',
+      catppuccin: 'Catppuccin',
+      nord: 'Nord',
+      dracula: 'Dracula',
+      solarized: 'Solarized',
+      'tokyo-night': 'Tokyo Night',
+      gruvbox: 'Gruvbox',
+      'rose-pine': 'Rosé Pine',
+      user: 'שלך',
     },
     typographySection: {
       title: 'טיפוגרפיה',
