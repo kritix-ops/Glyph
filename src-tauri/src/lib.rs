@@ -4911,7 +4911,9 @@ fn glyph_set_window_class_bg(
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject};
+        use windows_sys::Win32::Graphics::Gdi::{
+            CreateSolidBrush, DeleteObject, InvalidateRect,
+        };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             SetClassLongPtrW, GCLP_HBRBACKGROUND,
         };
@@ -4932,8 +4934,25 @@ fn glyph_set_window_class_bg(
             if old != 0 {
                 DeleteObject(old as _);
             }
+            // QA finding: SetClassLongPtrW changes the class brush but
+            // does NOT force a repaint. Windows uses the new brush only
+            // on the NEXT WM_ERASEBKGND - which a SetWindowPos-driven
+            // sidebar resize does NOT necessarily fire (the OS blits
+            // existing pixels and only erases newly-exposed slivers,
+            // using whatever brush was *cached* at the start of the
+            // resize). Result: theme switch sets the new brush, but
+            // the sidebar's next grow paints the right-edge sliver
+            // with the STALE brush - the user sees a one-frame light
+            // flash at the right edge despite hbrBackground being
+            // correctly set per our logs.
+            //
+            // InvalidateRect(NULL, TRUE) marks the whole client area
+            // dirty AND schedules WM_ERASEBKGND with the now-current
+            // brush. After this call, subsequent sidebar resizes use
+            // the new brush from frame 0.
+            let _ = InvalidateRect(hwnd.0 as _, std::ptr::null(), 1);
         }
-        eprintln!("[glyph theme] set hbrBackground = rgb({}, {}, {})", r, g, b);
+        eprintln!("[glyph theme] set hbrBackground = rgb({}, {}, {}) + invalidated", r, g, b);
     }
     #[cfg(not(windows))]
     {
