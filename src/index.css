@@ -185,9 +185,17 @@ body,
   /* Explicit body bg so the rendered page color at the chat's right margin
    * exactly matches the OS window class brush (set via glyph_set_window_class_bg).
    * Without this, Chromium falls back to its own default body color which
-   * differs from --color-white - visible as a sharp vertical edge during the
-   * sidebar's window resize. */
-  background-color: var(--color-white);
+   * differs from the active theme - visible as a sharp vertical edge during
+   * the sidebar's window resize.
+   *
+   * PR1b regression note: this var was --color-white when the transitional
+   * --color-* rebinding was in applyTheme. After PR1b removed that rebinding,
+   * --color-white resolved back to literal #fff for every theme - including
+   * Glyph Dark, Catppuccin Mocha, Dracula - reintroducing the exact
+   * white-strip-during-sidebar-resize flash this rule existed to prevent.
+   * Pointing at --glyph-bg-0 (the runtime layer applyTheme writes per
+   * active theme) restores the intended behavior. */
+  background-color: var(--glyph-bg-0);
 }
 
 /* ::selection inherits from the active theme's selection slot pair. */

@@ -2252,7 +2252,22 @@ function applyTheme(
     else if (isTextSlot(slot))
       value = shiftLightness(theme.palette[slot], -clampedOffset)
     else value = theme.palette[slot]
-    root.style.setProperty(`--glyph-${slot}`, value)
+    // QA finding (critical): the documented security model in
+    // _plans/2026-05-19-custom-themes.md lists "Per-value CSS.supports
+    // at apply time" as the final gate. The earlier validators
+    // (parseUserTheme regex, isValidThemeColor) are permissive enough
+    // to let malformed values through that the browser's CSS parser
+    // refuses. Without this check those values land as inline-style
+    // and the slot silently goes invalid.
+    if (typeof CSS === 'undefined' || CSS.supports('color', value)) {
+      root.style.setProperty(`--glyph-${slot}`, value)
+    } else {
+      console.warn('[glyph theme] CSS.supports rejected value', {
+        slot,
+        value,
+        themeId: theme.id,
+      })
+    }
   }
 
   // PR1b finish: removed the transitional --color-white / --color-gray-*
@@ -13290,6 +13305,15 @@ function App() {
               ...DEFAULT_WINDOW,
               ...(parsed.window ?? {}),
             },
+            // Phase 1 trust floor: privacy section is optional on disk
+            // (matches the deep-merge pattern for every other section).
+            // Missing values fall through to DEFAULT_PRIVACY so users
+            // on older settings files pick up the new toggles with the
+            // safe defaults — passive update check on, send toggles off.
+            privacy: {
+              ...DEFAULT_PRIVACY,
+              ...(parsed.privacy ?? {}),
+            },
             // PR-3.5: keybindings is a sparse map of overrides. Deep
             // merge means "user's overrides take precedence, missing
             // entries fall through to DEFAULT_KEYBINDINGS at lookup
@@ -13361,6 +13385,51 @@ function App() {
       cancelled = true
     }
   }, [])
+
+  // Phase 1 trust floor — Day 11–12: app-level startup update check.
+  // Fires once, after first paint, gated by privacy.autoUpdateCheck so
+  // the toggle is more than a UI promise — it actually controls whether
+  // a network call leaves the app at boot. If autoUpdateApply === 'auto'
+  // and an update was found, we kick off the install immediately so
+  // background-install users get the silent UX their setting names.
+  // Errors are logged but never block — the rest of the app stays usable
+  // when the manifest is unreachable or unsigned. The Settings →
+  // Privacy & updates panel re-shows whatever the user opens it next.
+  const startupUpdateCheckRanRef = useRef(false)
+  useEffect(() => {
+    if (startupUpdateCheckRanRef.current) return
+    if (!settingsLoadedRef.current) return
+    const privacy = glyphSettings.privacy ?? DEFAULT_PRIVACY
+    if (!privacy.autoUpdateCheck) {
+      console.info('[trust updater] startup check skipped (toggle off)')
+      startupUpdateCheckRanRef.current = true
+      return
+    }
+    startupUpdateCheckRanRef.current = true
+    console.info('[trust updater] startup check start')
+    invoke<{ version: string; currentVersion: string } | null>(
+      'trust_check_for_update'
+    )
+      .then((info) => {
+        if (!info) {
+          console.info('[trust updater] startup check: up-to-date')
+          return
+        }
+        console.info('[trust updater] startup check: update available', {
+          version: info.version,
+          currentVersion: info.currentVersion,
+        })
+        if (privacy.autoUpdateApply === 'auto') {
+          console.info('[trust updater] auto-apply branch at startup')
+          return invoke<void>('trust_apply_update').catch((e) => {
+            console.info('[trust updater] auto-apply failed', { error: String(e) })
+          })
+        }
+      })
+      .catch((e) => {
+        console.info('[trust updater] startup check failed', { error: String(e) })
+      })
+  }, [glyphSettings])
 
   // Persist whenever settings change after the initial load. Side effects
   // CANNOT live inside the setGlyphSettings updater because React StrictMode
@@ -13534,9 +13603,15 @@ function App() {
         host: parsed.host,
         path: parsed.pathname,
       })
+      // QA finding (high): no timeout meant slow or hanging URLs left
+      // the user staring at silence. AbortSignal.timeout(10s) caps the
+      // pause; the throw surfaces as the "Import from URL failed: …"
+      // alert path. 10s is generous enough for slow Github CDN edges
+      // and short enough that a hung URL gets a clear failure.
       const response = await fetch(parsed.toString(), {
         headers: { Accept: 'application/json' },
         cache: 'no-store',
+        signal: AbortSignal.timeout(10_000),
       })
       if (!response.ok) {
         throw new Error(`HTTP ${response.status} ${response.statusText}`)
@@ -13632,6 +13707,35 @@ function App() {
               console.warn('[glyph themes] deep-link missing url param', { url })
               alert(
                 'Glyph theme install link is missing the ?url= parameter.'
+              )
+              continue
+            }
+            // QA finding (medium): validate the ?url= target IS HTTPS
+            // before showing the confirm modal. Without this, a
+            // glyph://theme/install?url=javascript:alert(1) link
+            // surfaces the confirm modal with "Full URL:
+            // javascript:alert(1)" and an empty origin - confusing UI
+            // even though the downstream importUserThemeFromUrl would
+            // block the network read. Better to reject at the boundary.
+            let validatedFetchUrl: URL
+            try {
+              validatedFetchUrl = new URL(fetchUrl)
+            } catch {
+              console.warn('[glyph themes] deep-link target is not a URL', {
+                fetchUrl,
+              })
+              alert(
+                `Glyph theme install link's ?url= isn't a valid URL: ${fetchUrl}`
+              )
+              continue
+            }
+            if (validatedFetchUrl.protocol !== 'https:') {
+              console.warn('[glyph themes] deep-link target is not https://', {
+                fetchUrl,
+                protocol: validatedFetchUrl.protocol,
+              })
+              alert(
+                `Glyph only installs themes from https:// URLs. Got: ${validatedFetchUrl.protocol}`
               )
               continue
             }

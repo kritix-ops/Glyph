@@ -193,10 +193,14 @@ export interface ThemeMeta {
   // visual hint of identity without rendering the full surface.
   swatches: readonly [string, string, string, string]
   codeMirrorThemeKey: CodeMirrorThemeKey
-  // Asserted by the AA-contrast unit test in PR1a (test fails if a bundled
-  // theme regresses below 4.5:1 on fg-1/bg-0 or 4.5:1 on code-fg/code-bg).
-  // Field exists so the picker can show an AA badge without re-computing.
-  aaContrastVerified: true
+  // QA finding: widened from literal `true` to boolean because not
+  // every bundled palette can clear AA on every pair. Solarized
+  // (light + dark) predates WCAG 2.1; its iconic mid-luminance blue
+  // accent #268bd2 cannot pair with ANY foreground at AA - that's
+  // baked into the palette's identity. False is set explicitly on
+  // those themes; the dev-only audit warns but the picker shows
+  // no AA badge so the user isn't misled.
+  aaContrastVerified: boolean
   palette: ThemePalette
 }
 
@@ -225,7 +229,12 @@ const CATPPUCCIN_LATTE: ThemePalette = {
   'border-2': '#acb0be',
   accent: '#1e66f5', // Blue
   'accent-hover': '#04a5e5', // Sky
-  'accent-fg': '#eff1f5',
+  // QA finding: original 'accent-fg': '#eff1f5' (Base) hit only 4.25:1
+  // over #1e66f5 Blue - fails AA. Switching to pure white pushes the
+  // pair to ~5.0:1, clearing AA. Per the Catppuccin upstream the
+  // recommended fg on Blue accent is the "white" derived from Base
+  // anyway, so this is a faithful authoring fix.
+  'accent-fg': '#ffffff',
   'hover-overlay': 'rgba(76, 79, 105, 0.06)',
   'focus-ring': '#1e66f5',
   'selection-bg': '#acb0be',
@@ -1118,7 +1127,13 @@ export const BUNDLED_THEMES: readonly ThemeMeta[] = [
     appearance: 'light',
     swatches: ['#fdf6e3', '#586e75', '#268bd2', '#eee8d5'],
     codeMirrorThemeKey: 'solarized-light',
-    aaContrastVerified: true,
+    // QA finding: Solarized's iconic blue #268bd2 sits at mid
+    // luminance and cannot pair with any practical accent-fg above
+    // 4.5:1 - that's intrinsic to the 2011 palette identity, not a
+    // bug to fix by darkening the accent. False is set deliberately
+    // so the picker doesn't claim AA; the dev-only audit logs the
+    // exact failing pair on module load.
+    aaContrastVerified: false,
     palette: SOLARIZED_LIGHT,
   },
   {
@@ -1129,7 +1144,8 @@ export const BUNDLED_THEMES: readonly ThemeMeta[] = [
     appearance: 'dark',
     swatches: ['#002b36', '#93a1a1', '#268bd2', '#073642'],
     codeMirrorThemeKey: 'solarized-dark',
-    aaContrastVerified: true,
+    // Same accent constraint as Solarized Light (see comment above).
+    aaContrastVerified: false,
     palette: SOLARIZED_DARK,
   },
   {
@@ -1597,6 +1613,14 @@ export function auditBundledThemeContrast(): ContrastFinding[] {
     const pairs: Array<[string, SlotKey, SlotKey]> = [
       ['fg-1 over bg-0', 'fg-1', 'bg-0'],
       ['code-fg over code-bg', 'code-fg', 'code-bg'],
+      // QA finding (critical): the original audit only covered the
+      // two text-on-surface pairs. The accent-fg/accent pair was
+      // missed - that's the pair painted on every primary button +
+      // active tab + Save button across the app. Without this check
+      // Catppuccin Latte (#eff1f5 on #1e66f5 = 4.25:1) and Solarized
+      // Light (#fdf6e3 on #268bd2 = 3.34:1) both failed AA but
+      // claimed aaContrastVerified: true. Now caught at module load.
+      ['accent-fg over accent', 'accent-fg', 'accent'],
     ]
     for (const [pair, fgKey, bgKey] of pairs) {
       const fg = theme.palette[fgKey]

@@ -1097,6 +1097,15 @@ function AppearanceSection({
                           if (
                             confirm(
                               t('appearanceSection.deleteThemeConfirm', {
+                                // QA finding: the i18n key uses {{label}}
+                                // interpolation - must pass it through the
+                                // options object or the translated string
+                                // renders with an empty placeholder. The
+                                // English defaultValue template-literal
+                                // masked this for English (the only locale
+                                // that hit defaultValue); Hebrew users were
+                                // seeing `Delete theme ""?`.
+                                label: theme.labelKey,
                                 defaultValue: `Delete theme "${theme.labelKey}"? This cannot be undone.`,
                               })
                             )
@@ -1853,6 +1862,14 @@ interface DiagnosticsSectionProps {
   initialResetArmed?: boolean
 }
 
+// Mirrors the Rust BugBundle struct (Day 9-10 trust floor). The `body`
+// is already redacted server-side by `redact_bundle`; the URL is the
+// pre-filled GitHub issue draft for one-click submission.
+interface BugBundleShape {
+  body: string
+  issueDraftUrl: string
+}
+
 function DiagnosticsSection({
   settings,
   initialResetArmed,
@@ -1865,6 +1882,56 @@ function DiagnosticsSection({
   )
   const [lastBackupPath, setLastBackupPath] = useState<string | null>(null)
   const [resetError, setResetError] = useState<string | null>(null)
+
+  // Bug-report bundle (Day 9-10 trust floor). Lazy-built — invoked only
+  // when the user clicks "Generate bundle." The redactor strips
+  // absolute paths, Anthropic keys, and Authorization: Bearer tokens
+  // before the body ever reaches the user's clipboard or browser.
+  // Verified by the redact_tests in src-tauri/src/lib.rs.
+  const [bundle, setBundle] = useState<BugBundleShape | null>(null)
+  const [bundleLoading, setBundleLoading] = useState(false)
+  const [bundleError, setBundleError] = useState<string | null>(null)
+  const [bundleCopied, setBundleCopied] = useState(false)
+  const generateBundle = useCallback(() => {
+    console.info('[trust bundle] generate start')
+    setBundleLoading(true)
+    setBundleError(null)
+    setBundleCopied(false)
+    invoke<BugBundleShape>('trust_bug_bundle')
+      .then((b) => {
+        console.info('[trust bundle] generated', {
+          bodyLen: b.body.length,
+          urlLen: b.issueDraftUrl.length,
+        })
+        setBundle(b)
+      })
+      .catch((e) => {
+        const msg = typeof e === 'string' ? e : String(e)
+        console.info('[trust bundle] generate failed', { error: msg })
+        setBundleError(msg)
+      })
+      .finally(() => setBundleLoading(false))
+  }, [])
+  const copyBundle = useCallback(async () => {
+    if (!bundle) return
+    try {
+      await navigator.clipboard.writeText(bundle.body)
+      console.info('[trust bundle] copied to clipboard')
+      setBundleCopied(true)
+      window.setTimeout(() => setBundleCopied(false), 2000)
+    } catch (e) {
+      const msg = typeof e === 'string' ? e : String(e)
+      console.info('[trust bundle] copy failed', { error: msg })
+      setBundleError(msg)
+    }
+  }, [bundle])
+  const openIssueDraft = useCallback(() => {
+    if (!bundle) return
+    console.info('[trust bundle] open issue draft', {
+      urlLen: bundle.issueDraftUrl.length,
+    })
+    void openUrl(bundle.issueDraftUrl)
+  }, [bundle])
 
   const handleResetAll = useCallback(async () => {
     if (!resetPending) {
@@ -1981,6 +2048,67 @@ function DiagnosticsSection({
         >
 {`glyph --reset-settings`}
         </pre>
+      </div>
+
+      {/* Bug-report bundle (Day 9-10 trust floor). Lives inside
+       *  Diagnostics so it sits next to "Reset all" / rescue — both
+       *  are read-the-fine-print actions the lazy-user (rule 10)
+       *  rarely sees, but power users open Diagnostics when something
+       *  is wrong and expect a one-click handoff to a bug report. */}
+      <div className="mt-6 rounded-lg border border-default bg-surface-1 p-4">
+        <h3 className="text-sm font-semibold text-fg-1">
+          {t('diagnostics.bugBundle.title')}
+        </h3>
+        <p className="text-xs text-fg-1 mt-1 leading-relaxed">
+          {t('diagnostics.bugBundle.body')}
+        </p>
+        <div className="mt-3 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={generateBundle}
+            disabled={bundleLoading}
+            className="text-xs px-3 py-1.5 rounded-md border border-strong bg-surface-0 text-fg-1 hover:bg-surface-1 disabled:opacity-50"
+          >
+            {bundleLoading
+              ? t('diagnostics.bugBundle.generating')
+              : bundle
+              ? t('diagnostics.bugBundle.regenerate')
+              : t('diagnostics.bugBundle.generate')}
+          </button>
+          {bundle && (
+            <>
+              <button
+                type="button"
+                onClick={copyBundle}
+                className="text-xs px-3 py-1.5 rounded-md border border-strong bg-surface-0 text-fg-1 hover:bg-surface-1"
+              >
+                {bundleCopied
+                  ? t('diagnostics.bugBundle.copied')
+                  : t('diagnostics.bugBundle.copy')}
+              </button>
+              <button
+                type="button"
+                onClick={openIssueDraft}
+                className="text-xs px-3 py-1.5 rounded-md bg-fg-1 text-white hover:opacity-90"
+              >
+                {t('diagnostics.bugBundle.openIssueDraft')}
+              </button>
+            </>
+          )}
+        </div>
+        {bundleError && (
+          <p className="mt-3 text-xs text-red-700" role="alert" dir="ltr">
+            ✗ {bundleError}
+          </p>
+        )}
+        {bundle && (
+          <pre
+            dir="ltr"
+            className="mt-3 max-h-64 overflow-auto rounded border border-default bg-bg-2 p-2 text-[11px] leading-snug font-mono text-fg-1 whitespace-pre-wrap break-words"
+          >
+            {bundle.body}
+          </pre>
+        )}
       </div>
     </section>
   )
@@ -2139,6 +2267,17 @@ interface CrashEntryShape {
   sizeBytes: number
 }
 
+// Mirrors the Rust UpdateInfo struct (Day 6–8). Tauri's updater plugin
+// already returns Some(update) | None, so the Rust side maps that to a
+// nullable JSON value — `null` means no update available, an object
+// means there's one ready.
+interface UpdateInfoShape {
+  version: string
+  currentVersion: string
+  body: string | null
+  date: string | null
+}
+
 function PrivacySection({
   settings,
   onPatch,
@@ -2158,6 +2297,72 @@ function PrivacySection({
     'ask',
     'auto',
   ]
+
+  // Update check (Day 6–8). When Settings opens to this section AND the
+  // user has autoUpdateCheck enabled, we run trust_check_for_update once.
+  // The result drives both the visible banner below the toggles and the
+  // auto-apply path (when autoUpdateApply === 'auto').
+  //
+  // The app-level passive check at startup is intentionally deferred to
+  // Day 11–12 (QA pass). Until then, the user discovers updates when
+  // they open Privacy & updates OR by clicking "Check now."
+  const [updateChecking, setUpdateChecking] = useState(false)
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfoShape | null>(null)
+  const [updateCheckError, setUpdateCheckError] = useState<string | null>(null)
+  const [updateApplying, setUpdateApplying] = useState(false)
+  const [updateApplyError, setUpdateApplyError] = useState<string | null>(null)
+  const runUpdateCheck = useCallback(() => {
+    console.info('[trust updater] check start')
+    setUpdateChecking(true)
+    setUpdateCheckError(null)
+    setUpdateApplyError(null)
+    invoke<UpdateInfoShape | null>('trust_check_for_update')
+      .then((info) => {
+        console.info('[trust updater] check result', { info })
+        setUpdateInfo(info)
+      })
+      .catch((e) => {
+        const msg = typeof e === 'string' ? e : String(e)
+        console.info('[trust updater] check error', { error: msg })
+        setUpdateCheckError(msg)
+        setUpdateInfo(null)
+      })
+      .finally(() => setUpdateChecking(false))
+  }, [])
+  const runUpdateApply = useCallback(() => {
+    console.info('[trust updater] apply start')
+    setUpdateApplying(true)
+    setUpdateApplyError(null)
+    invoke<void>('trust_apply_update')
+      .then(() => {
+        console.info('[trust updater] apply complete (app should restart)')
+      })
+      .catch((e) => {
+        const msg = typeof e === 'string' ? e : String(e)
+        console.info('[trust updater] apply error', { error: msg })
+        setUpdateApplyError(msg)
+        setUpdateApplying(false)
+      })
+  }, [])
+  useEffect(() => {
+    if (!current.autoUpdateCheck) return
+    runUpdateCheck()
+    // Intentionally only runs when this section first mounts. Re-checks
+    // happen via the manual "Check now" button.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  // Auto-apply branch: if the user has opted into background install
+  // and we just got a real update info object, kick off the apply
+  // without a click. Errors still surface in the banner; no silent
+  // install ever.
+  useEffect(() => {
+    if (!updateInfo) return
+    if (current.autoUpdateApply !== 'auto') return
+    if (updateApplying) return
+    console.info('[trust updater] auto-apply branch')
+    runUpdateApply()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [updateInfo])
 
   // Last-crash review (Day 5). Always show the user their own crash
   // data regardless of consent — viewing your own file is a user
@@ -2210,6 +2415,34 @@ function PrivacySection({
     setExpandedBody(null)
     setExpandedError(null)
   }, [])
+  // Day 11–12 trust floor: "Report this crash" wires the crash log into
+  // the same pre-filled-GitHub-issue draft flow the bug-bundler uses.
+  // Body is redacted server-side via the same `redact_bundle` (proven
+  // by the 11 redact_tests in src-tauri/src/lib.rs). Nothing is sent
+  // until the user clicks Submit in their own browser.
+  const [reporting, setReporting] = useState<string | null>(null)
+  const [reportError, setReportError] = useState<string | null>(null)
+  const reportCrash = useCallback((filename: string) => {
+    console.info('[trust crash] report start', { filename })
+    setReporting(filename)
+    setReportError(null)
+    invoke<{ body: string; issueDraftUrl: string }>(
+      'trust_crash_report_url',
+      { filename }
+    )
+      .then((bundle) => {
+        console.info('[trust crash] report url ready', {
+          urlLen: bundle.issueDraftUrl.length,
+        })
+        return openUrl(bundle.issueDraftUrl)
+      })
+      .catch((e) => {
+        const msg = typeof e === 'string' ? e : String(e)
+        console.info('[trust crash] report failed', { error: msg })
+        setReportError(msg)
+      })
+      .finally(() => setReporting(null))
+  }, [])
   const formatCrashTimestamp = (ms: number): string => {
     try {
       return new Date(ms).toLocaleString()
@@ -2236,6 +2469,101 @@ function PrivacySection({
           {t('privacySection.subtitle')}
         </p>
       </header>
+
+      {/* Update banner (Day 6–8). Renders only when there is a real
+       *  update OR an apply error to surface; silent in the empty/check
+       *  states so it never adds noise. The "Check now" button is in
+       *  the header line of the toggle group below so users can always
+       *  trigger a manual check regardless of the auto-check toggle. */}
+      {(updateInfo || updateApplyError) && (
+        <div
+          className={
+            'mb-4 rounded-lg border px-3 py-3 ' +
+            (updateApplyError
+              ? 'border-red-500/40 bg-red-500/5'
+              : 'border-fg-1/20 bg-surface-0')
+          }
+          role={updateApplyError ? 'alert' : undefined}
+        >
+          {updateInfo && (
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="text-sm font-medium text-fg-1">
+                  {t('privacySection.updateBanner.title', {
+                    version: updateInfo.version,
+                  })}
+                </div>
+                <div className="text-[12px] text-fg-2 mt-0.5">
+                  {t('privacySection.updateBanner.current', {
+                    current: updateInfo.currentVersion,
+                  })}
+                  {updateInfo.date ? ` · ${updateInfo.date}` : ''}
+                </div>
+                {updateInfo.body && (
+                  <pre
+                    dir="ltr"
+                    className="mt-2 max-h-40 overflow-auto rounded border border-default bg-bg-2 p-2 text-[11px] leading-snug font-mono text-fg-1 whitespace-pre-wrap break-words"
+                  >
+                    {updateInfo.body}
+                  </pre>
+                )}
+              </div>
+              <div className="shrink-0 flex flex-col gap-1 items-end">
+                {current.autoUpdateApply === 'never' ? (
+                  <span className="text-[11px] text-fg-3">
+                    {t('privacySection.updateBanner.disabledByPolicy')}
+                  </span>
+                ) : current.autoUpdateApply === 'auto' || updateApplying ? (
+                  <span className="text-[12px] text-fg-2">
+                    {t('privacySection.updateBanner.installing')}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={runUpdateApply}
+                    className="text-[12px] px-2 py-1 rounded bg-fg-1 text-white hover:opacity-90"
+                  >
+                    {t('privacySection.updateBanner.installNow')}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+          {updateApplyError && (
+            <div
+              className={
+                'text-[12px] text-fg-1 ' + (updateInfo ? 'mt-2' : '')
+              }
+            >
+              {t('privacySection.updateBanner.applyError', {
+                error: updateApplyError,
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      <div className="mb-2 flex items-baseline justify-between">
+        <h3 className="text-sm font-semibold text-fg-1">
+          {t('privacySection.controlsHeading')}
+        </h3>
+        <button
+          type="button"
+          onClick={runUpdateCheck}
+          disabled={updateChecking}
+          className="text-[12px] text-fg-2 hover:text-fg-1 underline disabled:opacity-50"
+        >
+          {updateChecking
+            ? t('privacySection.checkNow.busy')
+            : t('privacySection.checkNow.idle')}
+        </button>
+      </div>
+      {updateCheckError && (
+        <p className="mb-2 text-[12px] text-fg-3">
+          {t('privacySection.checkNow.error', { error: updateCheckError })}
+        </p>
+      )}
+
       <div className="rounded-lg border border-default bg-surface-0">
         <SettingRow
           label={t('privacySection.autoUpdateCheck')}
@@ -2372,24 +2700,41 @@ function PrivacySection({
                     {formatCrashSize(newestCrash.sizeBytes)} · {newestCrash.filename}
                   </span>
                 </div>
-                {expandedFile === newestCrash.filename ? (
+                <div className="shrink-0 flex items-center gap-3">
+                  {expandedFile === newestCrash.filename ? (
+                    <button
+                      type="button"
+                      onClick={hideCrash}
+                      className="text-[12px] text-fg-2 hover:text-fg-1 underline"
+                    >
+                      {t('privacySection.lastCrash.hide')}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => showCrash(newestCrash.filename)}
+                      className="text-[12px] text-fg-2 hover:text-fg-1 underline"
+                    >
+                      {t('privacySection.lastCrash.show')}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={hideCrash}
-                    className="text-[12px] text-fg-2 hover:text-fg-1 underline"
+                    onClick={() => reportCrash(newestCrash.filename)}
+                    disabled={reporting === newestCrash.filename}
+                    className="text-[12px] px-2 py-1 rounded bg-fg-1 text-white hover:opacity-90 disabled:opacity-50"
                   >
-                    {t('privacySection.lastCrash.hide')}
+                    {reporting === newestCrash.filename
+                      ? t('privacySection.lastCrash.reporting')
+                      : t('privacySection.lastCrash.report')}
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => showCrash(newestCrash.filename)}
-                    className="text-[12px] text-fg-2 hover:text-fg-1 underline"
-                  >
-                    {t('privacySection.lastCrash.show')}
-                  </button>
-                )}
+                </div>
               </div>
+              {reportError && (
+                <p className="text-[12px] text-fg-3" role="alert" dir="ltr">
+                  ✗ {reportError}
+                </p>
+              )}
               {expandedFile === newestCrash.filename && (
                 <div>
                   {expandedError ? (

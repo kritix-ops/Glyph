@@ -12,9 +12,9 @@
       "const": 1
     },
     "id": {
-      "description": "Slug used in settings.themeId. ASCII, hyphens, 1-60 chars. Must not collide with a bundled theme id.",
+      "description": "Slug used in settings.themeId. ASCII lowercase + digits + hyphens, 2-60 chars (starts with a letter). Must not collide with a bundled theme id.",
       "type": "string",
-      "pattern": "^[a-z][a-z0-9-]{0,59}$"
+      "pattern": "^[a-z][a-z0-9-]{1,59}$"
     },
     "label": {
       "description": "Display name shown on the picker card. Printable, 1-60 chars.",
