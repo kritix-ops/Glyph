@@ -5125,7 +5125,7 @@ async fn glyph_animate_sidebar_resize(
             #[cfg(windows)]
             {
                 use windows_sys::Win32::UI::WindowsAndMessaging::{
-                    SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+                    SetWindowPos, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER,
                 };
                 let hwnd = match webview_clone.hwnd() {
                     Ok(h) => h.0 as *mut std::ffi::c_void,
@@ -5138,6 +5138,17 @@ async fn glyph_animate_sidebar_resize(
                 // window's lifetime; SetWindowPos can be called from any thread
                 // and the OS marshals it to the message-pump thread. SWP flags
                 // preserve focus and z-order so typing in the composer survives.
+                //
+                // QA finding (sidebar resize white flash, round 3): added
+                // SWP_NOCOPYBITS. By default Windows blits the existing
+                // client pixels into the new bounds when the window grows -
+                // which means stale right-edge pixels from BEFORE the brush
+                // update get copied forward, and only the freshly-exposed
+                // sliver gets erased with the current brush. With
+                // SWP_NOCOPYBITS the whole client area is invalidated on
+                // each frame and re-painted with the current brush from
+                // scratch. Slightly more CPU but the animation is already
+                // at 60Hz so the extra repaint cost is unnoticeable.
                 unsafe {
                     SetWindowPos(
                         hwnd,
@@ -5146,7 +5157,7 @@ async fn glyph_animate_sidebar_resize(
                         y,
                         curr_w,
                         h,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
                     );
                 }
             }
@@ -5723,11 +5734,14 @@ async fn glyph_resize_sidebar_drag(
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
+            SetWindowPos, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOZORDER,
         };
         let hwnd = webview.hwnd().map_err(|e| format!("hwnd: {}", e))?;
         // SAFETY: hwnd belongs to this app; SetWindowPos can be called
         // from any thread and is marshalled to the message-pump thread.
+        // SWP_NOCOPYBITS added for the same reason as the animation
+        // loop above - prevents stale right-edge pixels from being
+        // blitted forward when the window grows during a drag-resize.
         unsafe {
             SetWindowPos(
                 hwnd.0 as *mut std::ffi::c_void,
@@ -5736,7 +5750,7 @@ async fn glyph_resize_sidebar_drag(
                 y,
                 target_w,
                 h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
             );
         }
     }
