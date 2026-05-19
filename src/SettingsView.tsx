@@ -2131,6 +2131,14 @@ interface PrivacySectionProps {
   defaultPrivacy: PrivacySettingsShape
 }
 
+// Mirrors the Rust CrashEntry struct in src-tauri/src/lib.rs (Day 4
+// trust floor). camelCase via #[serde(rename = ...)] on the Rust side.
+interface CrashEntryShape {
+  filename: string
+  timestampMs: number
+  sizeBytes: number
+}
+
 function PrivacySection({
   settings,
   onPatch,
@@ -2150,6 +2158,71 @@ function PrivacySection({
     'ask',
     'auto',
   ]
+
+  // Last-crash review (Day 5). Always show the user their own crash
+  // data regardless of consent — viewing your own file is a user
+  // right, separate from any send path. Loads on mount, lazy-loads
+  // the body when the user clicks "Show details."
+  const [crashLoading, setCrashLoading] = useState(true)
+  const [crashes, setCrashes] = useState<ReadonlyArray<CrashEntryShape>>([])
+  const [crashLoadError, setCrashLoadError] = useState<string | null>(null)
+  const [expandedFile, setExpandedFile] = useState<string | null>(null)
+  const [expandedBody, setExpandedBody] = useState<string | null>(null)
+  const [expandedError, setExpandedError] = useState<string | null>(null)
+  useEffect(() => {
+    let cancelled = false
+    setCrashLoading(true)
+    invoke<ReadonlyArray<CrashEntryShape>>('trust_list_crashes')
+      .then((list) => {
+        if (cancelled) return
+        console.info('[glyph privacy] crashes loaded', { count: list.length })
+        setCrashes(list)
+        setCrashLoadError(null)
+      })
+      .catch((e) => {
+        if (cancelled) return
+        const msg = typeof e === 'string' ? e : String(e)
+        console.info('[glyph privacy] crashes load failed', { error: msg })
+        setCrashLoadError(msg)
+      })
+      .finally(() => {
+        if (!cancelled) setCrashLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+  const showCrash = useCallback((filename: string) => {
+    console.info('[glyph privacy] show crash', { filename })
+    setExpandedFile(filename)
+    setExpandedBody(null)
+    setExpandedError(null)
+    invoke<string>('trust_read_crash', { filename })
+      .then((body) => setExpandedBody(body))
+      .catch((e) => {
+        const msg = typeof e === 'string' ? e : String(e)
+        console.info('[glyph privacy] read crash failed', { error: msg })
+        setExpandedError(msg)
+      })
+  }, [])
+  const hideCrash = useCallback(() => {
+    setExpandedFile(null)
+    setExpandedBody(null)
+    setExpandedError(null)
+  }, [])
+  const formatCrashTimestamp = (ms: number): string => {
+    try {
+      return new Date(ms).toLocaleString()
+    } catch {
+      return String(ms)
+    }
+  }
+  const formatCrashSize = (bytes: number): string => {
+    if (bytes < 1024) return `${bytes} B`
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+    return `${(bytes / 1024 / 1024).toFixed(2)} MB`
+  }
+  const newestCrash = crashes[0] ?? null
   return (
     <section aria-labelledby="settings-privacy-heading">
       <header className="mb-5">
@@ -2264,6 +2337,87 @@ function PrivacySection({
             }
           />
         </SettingRow>
+      </div>
+
+      {/* Last crash review (Day 5 trust floor). Card sits below the
+       *  consent toggles because it's a data-viewer, not a setting,
+       *  and visually separating it makes the section's mental model
+       *  clearer: "what we collect" (toggles) → "what we already have"
+       *  (this card). */}
+      <div className="mt-6">
+        <h3 className="text-sm font-semibold text-fg-1 mb-2">
+          {t('privacySection.lastCrash.title')}
+        </h3>
+        <div className="rounded-lg border border-default bg-surface-0 p-3 space-y-2">
+          {crashLoading ? (
+            <p className="text-[13px] text-fg-3">
+              {t('privacySection.lastCrash.loading')}
+            </p>
+          ) : crashLoadError ? (
+            <p className="text-[13px] text-fg-3" role="alert">
+              {t('privacySection.lastCrash.loadError', { error: crashLoadError })}
+            </p>
+          ) : !newestCrash ? (
+            <p className="text-[13px] text-fg-2">
+              {t('privacySection.lastCrash.empty')}
+            </p>
+          ) : (
+            <>
+              <div className="flex items-baseline justify-between gap-3">
+                <div className="text-[13px] text-fg-1">
+                  <span className="font-mono text-fg-2 me-2">
+                    {formatCrashTimestamp(newestCrash.timestampMs)}
+                  </span>
+                  <span className="text-fg-3">
+                    {formatCrashSize(newestCrash.sizeBytes)} · {newestCrash.filename}
+                  </span>
+                </div>
+                {expandedFile === newestCrash.filename ? (
+                  <button
+                    type="button"
+                    onClick={hideCrash}
+                    className="text-[12px] text-fg-2 hover:text-fg-1 underline"
+                  >
+                    {t('privacySection.lastCrash.hide')}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => showCrash(newestCrash.filename)}
+                    className="text-[12px] text-fg-2 hover:text-fg-1 underline"
+                  >
+                    {t('privacySection.lastCrash.show')}
+                  </button>
+                )}
+              </div>
+              {expandedFile === newestCrash.filename && (
+                <div>
+                  {expandedError ? (
+                    <p className="text-[12px] text-fg-3" role="alert">
+                      {t('privacySection.lastCrash.readError', { error: expandedError })}
+                    </p>
+                  ) : expandedBody === null ? (
+                    <p className="text-[12px] text-fg-3">
+                      {t('privacySection.lastCrash.loading')}
+                    </p>
+                  ) : (
+                    <pre
+                      dir="ltr"
+                      className="mt-1 max-h-80 overflow-auto rounded border border-default bg-bg-2 p-2 text-[11px] leading-snug font-mono text-fg-1 whitespace-pre-wrap break-all"
+                    >
+                      {expandedBody}
+                    </pre>
+                  )}
+                </div>
+              )}
+              {crashes.length > 1 && (
+                <p className="text-[11px] text-fg-3">
+                  {t('privacySection.lastCrash.olderCount', { count: crashes.length - 1 })}
+                </p>
+              )}
+            </>
+          )}
+        </div>
       </div>
     </section>
   )

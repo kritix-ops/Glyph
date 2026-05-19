@@ -340,6 +340,16 @@ const en: HeResources = {
       sendAnonymousUsage: 'Send anonymous usage',
       sendAnonymousUsageHint:
         'Send rare, anonymous "Glyph started," "feature used N times" events. No content, no identifiers, no IP retention. Off by default. Separate toggle from crash reports so you can opt into one without the other.',
+      lastCrash: {
+        title: 'Last crash',
+        loading: 'Looking for a crash log…',
+        loadError: "Couldn't read the crashes folder: {{error}}",
+        empty: 'No crashes captured ✓',
+        show: 'Show details',
+        hide: 'Hide details',
+        readError: "Couldn't read the crash file: {{error}}",
+        olderCount: '+ {{count}} older crash log(s) on disk',
+      },
     },
     accounts: {
       title: 'Claude accounts',

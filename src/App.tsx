@@ -13562,6 +13562,113 @@ function App() {
     [saveUserTheme]
   )
 
+  // PR-polish: glyph:// custom URL handler. Registers a listener on
+  // mount for OS-routed deep-link URLs (single-instance + plugin-deep-link
+  // do the OS plumbing on the Rust side). Handles glyph://theme/install
+  // ?url=… by:
+  //   1. Parsing the URL with the WHATWG URL parser
+  //   2. Confirming protocol is glyph: + action is theme/install
+  //   3. Extracting the ?url= query param
+  //   4. Showing a NATIVE CONFIRMATION DIALOG with the full target URL
+  //      so drive-by clicks on glyph:// links in blog posts / Discord
+  //      can't auto-fetch (rule 13 - explicit user consent required
+  //      for any network read driven by an external URL)
+  //   5. On confirm, piping through the existing importUserThemeFromUrl
+  //      pipeline which already enforces HTTPS-only + 16 KiB cap +
+  //      parseUserTheme + save
+  //
+  // The handler is set up once at mount and stays for the app lifetime.
+  // The plugin's unlisten function is captured so a StrictMode double-
+  // invoke doesn't leak listeners.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null
+    let cancelled = false
+    ;(async () => {
+      try {
+        const { onOpenUrl } = await import('@tauri-apps/plugin-deep-link')
+        const unsub = await onOpenUrl((urls) => {
+          if (cancelled) return
+          for (const url of urls) {
+            console.info('[glyph themes] deep-link received', { url })
+            let parsed: URL
+            try {
+              parsed = new URL(url)
+            } catch {
+              console.warn('[glyph themes] deep-link malformed', { url })
+              continue
+            }
+            if (parsed.protocol !== 'glyph:') {
+              console.warn('[glyph themes] deep-link wrong protocol', {
+                protocol: parsed.protocol,
+              })
+              continue
+            }
+            // glyph://theme/install -> host = 'theme', pathname = '/install'
+            if (parsed.host !== 'theme' || parsed.pathname !== '/install') {
+              console.warn('[glyph themes] deep-link unknown action', {
+                host: parsed.host,
+                pathname: parsed.pathname,
+              })
+              continue
+            }
+            const fetchUrl = parsed.searchParams.get('url')
+            if (!fetchUrl) {
+              console.warn('[glyph themes] deep-link missing url param', { url })
+              alert(
+                'Glyph theme install link is missing the ?url= parameter.'
+              )
+              continue
+            }
+            // Explicit user consent. The native confirm() dialog shows
+            // the EXACT URL Glyph is about to fetch so a drive-by click
+            // can't silently install a malicious theme. The recipient
+            // sees the origin (github.com vs evil.com) before any
+            // network read happens.
+            const proceed = window.confirm(
+              `Install a theme from this URL?\n\n${fetchUrl}\n\nClick OK to fetch and install, or Cancel.`
+            )
+            if (!proceed) {
+              console.info('[glyph themes] deep-link cancelled by user', {
+                fetchUrl,
+              })
+              continue
+            }
+            // Reuse the Import-from-URL pipeline. Same security
+            // gauntlet: HTTPS-only protocol, 16 KiB cap on both header
+            // and body, parseUserTheme schema + slot validation,
+            // saveUserTheme parser round-trip, Rust file size cap.
+            importUserThemeFromUrl(fetchUrl).catch((e) => {
+              console.warn('[glyph themes] deep-link import failed', e)
+              alert(`Theme install failed: ${e.message ?? e}`)
+            })
+          }
+        })
+        if (cancelled) {
+          // Mount was cancelled before we got the unsubscribe handle;
+          // unsubscribe immediately to avoid a leaked listener.
+          unsub()
+        } else {
+          unlisten = unsub
+          console.info('[glyph themes] deep-link listener registered')
+        }
+      } catch (e) {
+        // Deep-link plugin not available (older Tauri build, dev env
+        // without registration, etc.). Logged but not fatal - the
+        // Import from URL... button is still available as the manual
+        // path so the user can still install themes.
+        console.warn('[glyph themes] deep-link init failed', e)
+      }
+    })()
+    return () => {
+      cancelled = true
+      if (unlisten) unlisten()
+    }
+    // importUserThemeFromUrl is stable via useCallback - intentionally
+    // not in the dep array so the listener doesn't re-register on every
+    // theme save.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
   // PR3: import a theme JSON file from arbitrary disk via the Tauri open
   // dialog. Two-step pipeline:
   //   1. open dialog -> Rust reads (with 16 KiB cap) -> raw JSON string

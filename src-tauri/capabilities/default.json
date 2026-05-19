@@ -21,6 +21,9 @@
     "dialog:default",
     "opener:default",
     "pty:default",
-    "window-state:default"
+    "window-state:default",
+    "deep-link:default",
+    "updater:default",
+    "process:default"
   ]
 }

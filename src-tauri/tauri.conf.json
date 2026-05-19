@@ -31,8 +31,22 @@
       }
     }
   },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": ["glyph"]
+      }
+    },
+    "updater": {
+      "endpoints": [
+        "https://github.com/kritix-ops/Glyph/releases/latest/download/latest.json"
+      ],
+      "pubkey": ""
+    }
+  },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": ["msi", "nsis"],
     "category": "DeveloperTool",
     "shortDescription": "Hebrew-first desktop companion for Claude Code.",

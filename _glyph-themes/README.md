@@ -6,12 +6,13 @@ This repo hosts themes that don't ship in Glyph's built-in catalog. Pick one, in
 
 ## Install a theme
 
-1. Open the theme `.json` file in this repo, click **Raw**, and save the file to disk (e.g. `monokai.json`).
-2. In Glyph, open **Settings → Appearance → Theme**.
-3. Click **Import…**, pick the file you just saved.
-4. Glyph validates the file, copies it into your local theme library, and switches to it immediately.
+**Fastest path — one click from this README.** Each theme below has a `glyph://theme/install?url=…` link that opens Glyph and prompts you to confirm before fetching. The browser asks once whether you want to open the link in Glyph; click yes and Glyph asks once more to confirm the URL before any network read happens (rule 13 — no drive-by installs).
 
-If you'd rather not save a file, paste the URL into a future `glyph://theme/install?url=…` handler (coming soon).
+**Manual path — paste a URL.** Open **Settings → Appearance → Theme**, click **Import from URL…**, and paste the raw GitHub link to the theme JSON (e.g. `https://raw.githubusercontent.com/<your-fork>/glyph-themes/main/themes/monokai.json`).
+
+**File path — download then import.** Open the theme `.json` file in this repo, click **Raw**, save it to disk (e.g. `monokai.json`), then in Glyph go to **Settings → Appearance → Theme** and click **Import…**.
+
+All three paths go through the same validation gauntlet: HTTPS-only fetch (for URL paths), 16 KiB file cap, schema version match, slug pattern, bundled-id collision check, slot allowlist, per-value deny-regex, and `CSS.supports` gate at apply time.
 
 ## Browse what's here
 

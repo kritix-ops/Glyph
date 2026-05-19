@@ -5799,8 +5799,206 @@ async fn glyph_dump_monitors(webview: tauri::WebviewWindow) -> Result<(), String
     Ok(())
 }
 
+// ──────────────────────────────────────────────────────────────────────
+// Phase 1 trust floor (_plans/2026-05-19-glyph-v1-phase1-trust-floor.md):
+// std panic hook + atomic crash log writer + list/read tauri commands.
+//
+// The crash log is captured locally on every panic regardless of any
+// consent toggle — it's a file on the user's own disk, not something
+// transmitted. Sending it anywhere requires the Settings → Privacy
+// `sendCrashReports` opt-in, which the Day-11/12 send path will gate.
+//
+// Atomic write pattern (tmp + rename) matches save_accounts and friends
+// upstream; OnceLock holds the canonical crashes/ dir so the std panic
+// hook (which can't see the AppHandle at panic time) still writes to
+// the right place. Falls back to std::env::temp_dir when the lock
+// hasn't been set yet (panics during the very-early boot path).
+// ──────────────────────────────────────────────────────────────────────
+
+static CRASH_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+fn fallback_crash_dir() -> std::path::PathBuf {
+    let mut p = std::env::temp_dir();
+    p.push("glyph-crashes");
+    p
+}
+
+fn resolve_crash_dir() -> std::path::PathBuf {
+    CRASH_DIR.get().cloned().unwrap_or_else(fallback_crash_dir)
+}
+
+fn canonical_crashes_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let mut p = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("app_local_data_dir: {}", e))?;
+    p.push("crashes");
+    Ok(p)
+}
+
+#[derive(Serialize)]
+struct CrashEntry {
+    filename: String,
+    #[serde(rename = "timestampMs")]
+    timestamp_ms: u64,
+    #[serde(rename = "sizeBytes")]
+    size_bytes: u64,
+}
+
+fn trust_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+// Atomic write of a panic body to <dir>/<unix-ms>.log. Filename is the
+// unix-ms timestamp so lexicographic sort == chronological order — keeps
+// rotation O(n log n) without parsing.
+fn write_crash_log_atomic(
+    dir: &std::path::Path,
+    body: &str,
+) -> std::io::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let ts = trust_now_ms();
+    let final_path = dir.join(format!("{}.log", ts));
+    let tmp_path = dir.join(format!("{}.log.tmp", ts));
+    std::fs::write(&tmp_path, body)?;
+    std::fs::rename(&tmp_path, &final_path)?;
+    Ok(final_path)
+}
+
+// Best-effort cap on the on-disk crash collection. Older entries are
+// removed without ceremony — they've already been read or won't be.
+fn rotate_crash_logs(dir: &std::path::Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut logs: Vec<std::path::PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("log"))
+        .collect();
+    logs.sort();
+    if logs.len() > keep {
+        for stale in logs.iter().take(logs.len() - keep) {
+            let _ = std::fs::remove_file(stale);
+        }
+    }
+}
+
+// Installed once at the top of run(). Captures every panic into a
+// timestamped log AND chains through the original hook so the panic
+// still prints to stderr. force_capture grabs a backtrace regardless
+// of RUST_BACKTRACE; in release builds it may be sparse, but the
+// panic message + location are always present.
+fn install_panic_hook() {
+    let original = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let dir = resolve_crash_dir();
+        let bt = std::backtrace::Backtrace::force_capture();
+        let payload: String = if let Some(s) = info.payload().downcast_ref::<&'static str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "<unknown panic payload>".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let body = format!(
+            "glyph crash log\n\
+             timestamp_ms: {}\n\
+             location: {}\n\
+             thread: {}\n\
+             payload: {}\n\
+             \n\
+             --- backtrace ---\n\
+             {}\n",
+            trust_now_ms(),
+            location,
+            std::thread::current().name().unwrap_or("<unnamed>"),
+            payload,
+            bt,
+        );
+        match write_crash_log_atomic(&dir, &body) {
+            Ok(path) => {
+                eprintln!("[trust crash] log written to {}", path.display());
+                rotate_crash_logs(&dir, 10);
+            }
+            Err(e) => {
+                eprintln!("[trust crash] write failed: {} (dir={})", e, dir.display());
+            }
+        }
+        original(info);
+    }));
+    eprintln!("[trust crash] panic hook installed");
+}
+
+// Filename validation: only digits + .log. The frontend should only
+// ever pass filenames returned from trust_list_crashes, but defense-
+// in-depth — any other shape is rejected before path join.
+fn validate_crash_filename(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 64 {
+        return Err("invalid crash filename".to_string());
+    }
+    let Some(stem) = name.strip_suffix(".log") else {
+        return Err("crash filename must end .log".to_string());
+    };
+    if stem.is_empty() || !stem.chars().all(|c| c.is_ascii_digit()) {
+        return Err("crash filename must be <digits>.log".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn trust_list_crashes(app: AppHandle) -> Result<Vec<CrashEntry>, String> {
+    let dir = canonical_crashes_dir(&app).unwrap_or_else(|_| resolve_crash_dir());
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let entries = std::fs::read_dir(&dir).map_err(|e| format!("read crashes dir: {}", e))?;
+    let mut out: Vec<CrashEntry> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let path = e.path();
+            let filename = path.file_name()?.to_str()?.to_string();
+            if validate_crash_filename(&filename).is_err() {
+                return None;
+            }
+            let meta = std::fs::metadata(&path).ok()?;
+            let ts: u64 = filename.trim_end_matches(".log").parse().ok()?;
+            Some(CrashEntry {
+                filename,
+                timestamp_ms: ts,
+                size_bytes: meta.len(),
+            })
+        })
+        .collect();
+    // Newest first — what a "review last crash" UI wants by default.
+    out.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
+    Ok(out)
+}
+
+#[tauri::command]
+fn trust_read_crash(app: AppHandle, filename: String) -> Result<String, String> {
+    validate_crash_filename(&filename)?;
+    let mut path = canonical_crashes_dir(&app)?;
+    path.push(&filename);
+    std::fs::read_to_string(&path).map_err(|e| format!("read crash log: {}", e))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Phase 1 trust floor: install the panic hook FIRST so any panic
+    // after this point — including during Tauri builder setup — lands
+    // in a crash log. Until .setup() resolves the canonical
+    // app_local_data_dir/crashes path, the hook falls back to
+    // std::env::temp_dir/glyph-crashes (resolve_crash_dir).
+    install_panic_hook();
+
     // Decide whether the window-state plugin should own the main window
     // BEFORE the builder runs - its denylist is read at register time and
     // checked inside the window-creation hook (which fires before setup).
@@ -5832,7 +6030,20 @@ pub fn run() {
                 let _ = w.show();
                 let _ = w.set_focus();
             }
+            // The `deep-link` feature on tauri-plugin-single-instance routes
+            // any glyph:// URL passed in `_args` to deep-link's onOpenUrl
+            // handler in the main instance automatically. No-op here — the
+            // emit happens inside the plugin's own code path. Focus +
+            // unminimize above still apply so the user sees the running
+            // window come forward on click.
         }))
+        // PR-polish: glyph:// custom URL handler. Registers Glyph as the OS
+        // protocol handler for glyph:// (configured in tauri.conf.json's
+        // `plugins.deep-link.desktop.schemes`). On Windows the registration
+        // happens at install time via the NSIS/MSI bundler; for dev runs
+        // call register_all() once at first launch. Incoming URLs land in
+        // the JS onOpenUrl listener (App.tsx).
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         // Opens external URLs in the system browser. Without this, plain
         // <a target="_blank"> clicks inside the WebView silently no-op.
@@ -5860,6 +6071,18 @@ pub fn run() {
                         .level(log::LevelFilter::Info)
                         .build(),
                 )?;
+            }
+            // Phase 1 trust floor: now that we have an AppHandle, stash
+            // the canonical crashes dir so the std panic hook stops
+            // falling back to std::env::temp_dir. Best-effort — failures
+            // are swallowed (panics during early boot still got the
+            // fallback path, which is fine).
+            if let Ok(dir) = canonical_crashes_dir(app.handle()) {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = CRASH_DIR.set(dir.clone());
+                eprintln!("[trust crash] canonical dir = {}", dir.display());
+            } else {
+                eprintln!("[trust crash] canonical dir unresolved; using fallback");
             }
             // --reset-settings escape hatch (PR-1 of the comprehensive
             // Settings system — see _plans/2026-05-16-glyph-settings.md).
@@ -6151,7 +6374,10 @@ pub fn run() {
             glyph_ack_multi_account_tos,
             glyph_login_account,
             glyph_request_close_session,
-            glyph_open_account_settings_file
+            glyph_open_account_settings_file,
+            // Phase 1 trust floor — _plans/2026-05-19-glyph-v1-phase1-trust-floor.md
+            trust_list_crashes,
+            trust_read_crash
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

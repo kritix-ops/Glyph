@@ -31,7 +31,19 @@ tauri-plugin-opener = "2"
 # second one. Most useful in production after a user clicks the shortcut
 # twice; also smooths over the dev-mode rebuild flicker on Windows where the
 # old process can briefly outlive the new one.
-tauri-plugin-single-instance = "2"
+#
+# The `deep-link` feature wires single-instance into tauri-plugin-deep-link
+# below: when Windows spawns a fresh Glyph instance from a glyph://… click
+# (the OS routes custom protocols by re-exec'ing the registered handler),
+# single-instance hands the URL off to deep-link's onOpenUrl on the main
+# instance instead of letting a second process flicker into existence.
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+# Registers Glyph as the OS handler for glyph:// URLs. PR-polish of
+# _plans/2026-05-19-custom-themes.md - lets glyph://theme/install?url=…
+# clicks in a browser fetch and import a theme into the running Glyph.
+# Threat model: HTTPS-only URL whitelist + explicit user confirmation
+# before fetch + 16 KiB cap + parseUserTheme schema gate (rule 13).
+tauri-plugin-deep-link = "2"
 # Pseudoterminal plugin powering Phase 2.2's Raw CLI escape hatch. Lets us
 # spawn `claude` interactively (no --print) inside an embedded xterm.js so
 # every REPL feature works — interactive slash commands, OAuth login flows,
@@ -42,6 +54,19 @@ tauri-plugin-pty = "0.2"
 # user's last resize automatically (no JS calls required — the plugin listens
 # to window events on the Rust side).
 tauri-plugin-window-state = "2"
+# Phase 1 trust floor (_plans/2026-05-19-glyph-v1-phase1-trust-floor.md):
+# signed auto-update against the static latest.json published as a GitHub
+# Release asset under kritix-ops/Glyph. Pubkey lives in tauri.conf.json's
+# plugins.updater.pubkey — empty until Yoav runs `cargo tauri signer
+# generate` and pastes the public side in (private side goes to a CI
+# secret, never the repo). With pubkey empty the plugin's check() call
+# errors at runtime; the frontend catches and degrades gracefully.
+tauri-plugin-updater = "2"
+# Companion to the updater: needed for the JS-side @tauri-apps/plugin-process
+# relaunch() the frontend calls after an install. Rust app.restart() works
+# from AppHandle too, but having the plugin registered keeps both sides
+# usable.
+tauri-plugin-process = "2"
 tokio = { version = "1", features = ["full"] }
 # Multi-account (Phase 0.5): each Glyph account gets its own
 # `CLAUDE_CONFIG_DIR` keyed by a v4 UUID under `accounts/<uuid>/`. The
