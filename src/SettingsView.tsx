@@ -32,6 +32,49 @@ import { emit, listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { useTranslation } from 'react-i18next'
 
+// Theme catalog (PR1a of _plans/2026-05-19-custom-themes.md). Imported
+// directly because src/themes/registry.ts is a self-contained data
+// module - not the kind of App.tsx coupling the decoupling pattern in
+// this file is trying to avoid. Keeping the import in SettingsView (vs
+// passing themes as a prop) avoids ballooning the prop surface for what
+// is effectively a static catalog the renderer can read directly.
+import {
+  BUNDLED_THEMES,
+  DEFAULT_THEME_AUTO_PAIR,
+  FALLBACK_THEME_ID,
+  type ThemeFamily,
+} from './themes/registry'
+
+// Display labels for theme cards. Hardcoded English here for PR1a;
+// proper i18n keys (settings.themeCatalog.<id>.label) land alongside
+// the Hebrew + English locale updates in PR1a.1. The lookup falls
+// through to the raw id for any unknown theme so a future bundled
+// theme renders something readable until its label is added.
+const BUNDLED_THEME_LABELS: Record<string, string> = {
+  'glyph-light': 'Glyph Light',
+  'glyph-dark': 'Glyph Dark',
+  'catppuccin-latte': 'Catppuccin Latte',
+  'catppuccin-mocha': 'Catppuccin Mocha',
+  nord: 'Nord',
+  'tokyo-night-day': 'Tokyo Night Day',
+}
+
+// Family chip labels - the small text shown under the theme name
+// alongside the appearance icon. Capitalized variants of the family
+// id; future families ('dracula', 'solarized', 'gruvbox', 'rose-pine')
+// auto-extend this table when PR1b adds those themes.
+const THEME_FAMILY_LABELS: Record<ThemeFamily, string> = {
+  glyph: 'Glyph',
+  accessibility: 'Accessibility',
+  catppuccin: 'Catppuccin',
+  nord: 'Nord',
+  dracula: 'Dracula',
+  solarized: 'Solarized',
+  'tokyo-night': 'Tokyo Night',
+  gruvbox: 'Gruvbox',
+  'rose-pine': 'Rosé Pine',
+}
+
 // Re-declared here to keep SettingsView self-contained - the App.tsx
 // types aren't exported (they're inline in a 16k-line file). The shapes
 // are intentionally narrow: SettingsView only reads what it renders.
@@ -109,8 +152,20 @@ export interface KeybindingActionShape {
   defaultChord: string
 }
 export type LanguageChoiceShape = 'system' | 'he' | 'en'
+
+// PR1a (custom themes): theme axes mirrored from App.tsx's GlyphSettings.
+// All three are optional in the shape so SettingsView renders gracefully
+// while settings load - the AppearanceSection falls back to FALLBACK_THEME_ID
+// and DEFAULT_THEME_AUTO_PAIR when fields are missing.
+export interface ThemeAutoPairShape {
+  light: string
+  dark: string
+}
 export interface GlyphSettingsShape {
   schemaVersion: number
+  themeId?: string
+  themeAutoPair?: ThemeAutoPairShape
+  themeLightnessOffset?: number
   appearance?: AppearanceSettingsShape
   typography?: TypographySettingsShape
   layout?: LayoutSettingsShape
@@ -744,6 +799,47 @@ function AppearanceSection({
     [currentAccent, defaultAppearance.accentColor]
   )
 
+  // PR1a: theme state. Falls back to FALLBACK_THEME_ID / DEFAULT_THEME_AUTO_PAIR
+  // when settings hasn't loaded yet; mirrors the App-side defaults.
+  const currentThemeId = settings.themeId ?? FALLBACK_THEME_ID
+  const currentAutoPair = settings.themeAutoPair
+  const isFollowingSystem = !!currentAutoPair
+  const currentOffset = settings.themeLightnessOffset ?? 0
+
+  const pickTheme = useCallback(
+    (id: string) => {
+      console.info('[glyph settings] theme picked', {
+        id,
+        clearsAutoPair: isFollowingSystem,
+      })
+      onPatch({ themeId: id, themeAutoPair: undefined })
+    },
+    [onPatch, isFollowingSystem]
+  )
+
+  const toggleFollowSystem = useCallback(
+    (on: boolean) => {
+      console.info('[glyph settings] follow-system toggled', { on })
+      if (on) {
+        onPatch({
+          themeAutoPair: { ...DEFAULT_THEME_AUTO_PAIR },
+        })
+      } else {
+        onPatch({ themeAutoPair: undefined })
+      }
+    },
+    [onPatch]
+  )
+
+  const setLightnessOffset = useCallback(
+    (next: number) => {
+      const clamped = Math.max(-10, Math.min(10, Math.round(next)))
+      console.info('[glyph settings] lightness offset', { value: clamped })
+      onPatch({ themeLightnessOffset: clamped })
+    },
+    [onPatch]
+  )
+
   return (
     <section aria-labelledby="settings-appearance-heading">
       <header className="mb-5">
@@ -757,6 +853,161 @@ function AppearanceSection({
           {t('appearanceSection.subtitle')}
         </p>
       </header>
+
+      {/* Theme picker (PR1a of _plans/2026-05-19-custom-themes.md). The
+       *  council resolution made Themes the primitive and Presets the
+       *  macro bundle on top - so the Theme block renders FIRST, above
+       *  Presets, with its own "Follow system" toggle and lightness
+       *  slider. Card grid uses BUNDLED_THEMES from src/themes/registry.
+       *  Labels are hardcoded English+Hebrew strings here for PR1a; full
+       *  i18n keys land alongside the en/he locale updates. */}
+      <div className="rounded-lg border border-gray-200 bg-white mb-6">
+        <div className="px-4 py-3 border-b border-gray-200">
+          <div className="text-sm font-medium text-gray-900">
+            {t('appearanceSection.themeTitle', { defaultValue: 'Theme' })}
+          </div>
+          <div className="text-xs text-gray-500 mt-0.5">
+            {t('appearanceSection.themeHint', {
+              defaultValue:
+                'Re-colors the entire window. Picking a theme clears the "follow system" toggle.',
+            })}
+          </div>
+        </div>
+
+        {/* Follow system row */}
+        <div className="px-4 py-3 border-b border-gray-200 flex items-center justify-between gap-3">
+          <div className="min-w-0 flex-1">
+            <div className="text-sm text-gray-700">
+              {t('appearanceSection.followSystem', {
+                defaultValue: 'Follow system color scheme',
+              })}
+            </div>
+            <div className="text-xs text-gray-500 mt-0.5">
+              {t('appearanceSection.followSystemHint', {
+                defaultValue:
+                  'When on, the active theme follows your OS color-scheme between Glyph Light and Glyph Dark.',
+              })}
+            </div>
+          </div>
+          <ToggleSwitch
+            checked={isFollowingSystem}
+            onChange={toggleFollowSystem}
+            label={
+              isFollowingSystem
+                ? t('appearanceSection.on', { defaultValue: 'On' })
+                : t('appearanceSection.off', { defaultValue: 'Off' })
+            }
+          />
+        </div>
+
+        {/* Card grid */}
+        <div className="p-4 grid grid-cols-2 gap-3">
+          {BUNDLED_THEMES.map((theme) => {
+            const isActive =
+              !isFollowingSystem && theme.id === currentThemeId
+            const familyLabel = THEME_FAMILY_LABELS[theme.family] ?? theme.family
+            const displayLabel = BUNDLED_THEME_LABELS[theme.id] ?? theme.id
+            return (
+              <button
+                key={theme.id}
+                type="button"
+                disabled={isFollowingSystem}
+                onClick={() => pickTheme(theme.id)}
+                aria-pressed={isActive}
+                className={
+                  'rounded-md border p-3 text-start transition-colors ' +
+                  (isActive
+                    ? 'border-gray-900 bg-gray-50 ring-2 ring-gray-900'
+                    : 'border-gray-200 bg-white hover:bg-gray-50') +
+                  (isFollowingSystem ? ' opacity-50 cursor-not-allowed' : '')
+                }
+              >
+                <div className="flex gap-1 mb-2" aria-hidden>
+                  {theme.swatches.map((c, i) => (
+                    <span
+                      key={i}
+                      className="w-6 h-6 rounded-sm border border-gray-200"
+                      style={{ backgroundColor: c }}
+                    />
+                  ))}
+                </div>
+                <div className="text-sm font-medium text-gray-900 truncate">
+                  {displayLabel}
+                </div>
+                <div className="text-xs text-gray-500 mt-0.5 flex items-center gap-1.5">
+                  <span aria-hidden>{theme.appearance === 'dark' ? '🌙' : '☀'}</span>
+                  <span className="truncate">{familyLabel}</span>
+                  {theme.aaContrastVerified && (
+                    <span
+                      className="ms-auto inline-flex items-center rounded-full bg-emerald-50 text-emerald-700 text-[10px] font-medium px-1.5 py-0.5"
+                      title={t('appearanceSection.aaBadge', {
+                        defaultValue: 'Passes WCAG AA contrast on primary text/bg pair',
+                      })}
+                    >
+                      AA
+                    </span>
+                  )}
+                </div>
+              </button>
+            )
+          })}
+        </div>
+
+        {/* Lightness offset slider */}
+        <div className="px-4 py-3 border-t border-gray-200">
+          <div className="flex items-center justify-between gap-3 mb-2">
+            <div className="min-w-0 flex-1">
+              <div className="text-sm text-gray-700">
+                {t('appearanceSection.lightnessOffset', {
+                  defaultValue: 'Lightness offset',
+                })}
+              </div>
+              <div className="text-xs text-gray-500 mt-0.5">
+                {t('appearanceSection.lightnessOffsetHint', {
+                  defaultValue:
+                    'Brightens surfaces and darkens text by the same amount, in percentage points. Useful tweak when you want a softer or sharper feel without picking a new theme.',
+                })}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLightnessOffset(0)}
+              disabled={currentOffset === 0}
+              className={
+                'text-xs whitespace-nowrap ' +
+                (currentOffset === 0
+                  ? 'text-gray-400 cursor-default'
+                  : 'text-gray-600 hover:text-gray-900')
+              }
+            >
+              {t('appearanceSection.reset', { defaultValue: 'Reset' })}
+            </button>
+          </div>
+          <div className="flex items-center gap-3">
+            <span className="text-xs text-gray-500 w-14 text-end tabular-nums">
+              {currentOffset > 0 ? '+' : ''}
+              {currentOffset}%
+            </span>
+            <input
+              type="range"
+              min={-10}
+              max={10}
+              step={1}
+              value={currentOffset}
+              onChange={(e) => setLightnessOffset(Number(e.target.value))}
+              aria-label={t('appearanceSection.lightnessOffset', {
+                defaultValue: 'Lightness offset',
+              })}
+              className="flex-1 accent-gray-900"
+            />
+          </div>
+          <div className="flex justify-between text-[10px] text-gray-400 mt-1 mx-14">
+            <span>-10</span>
+            <span>0</span>
+            <span>+10</span>
+          </div>
+        </div>
+      </div>
 
       {/* Presets row - one-click multi-knob writes. Each preset triggers
        *  a Partial<GlyphSettings> patch (theme + accent + typography +

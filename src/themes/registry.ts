@@ -627,3 +627,103 @@ export const DEFAULT_THEME_AUTO_PAIR = {
 // known at first render. Picked deterministically rather than via
 // matchMedia so the first paint never flashes the wrong theme.
 export const FALLBACK_THEME_ID: string = 'glyph-light'
+
+// ──────────────────────────────────────────────────────────────────────
+// AA contrast verification (rule 13 day-zero).
+//
+// Each bundled theme asserts aaContrastVerified: true on its ThemeMeta.
+// That field is a CLAIM; the function below is the AUDIT. In dev builds
+// the audit runs at module load and warns if any bundled theme drops
+// below WCAG 2.x 4.5:1 contrast on the primary text/bg pair (fg-1 over
+// bg-0) or on code-fg over code-bg.
+//
+// This stand-in for a real unit test runs every time SettingsView (or
+// any consumer of registry.ts) loads in dev. Production builds skip
+// the audit. Adding vitest in PR1a.1 lets this become a proper test;
+// until then, the warning surfaces in the console for any theme
+// regression and the council's "accessibility from day zero" point is
+// met without new dependencies.
+//
+// WCAG 2.x relative-luminance formula. Matches pickAccentFg in App.tsx;
+// duplicated here so the audit has no App.tsx dependency.
+function parseHexToRGBInternal(value: string): [number, number, number] | null {
+  const m = value.trim().match(/^#([0-9a-fA-F]{3,8})$/)
+  if (!m) return null
+  let hex = m[1]
+  if (hex.length === 3) hex = hex.split('').map((c) => c + c).join('')
+  if (hex.length !== 6 && hex.length !== 8) return null
+  const r = parseInt(hex.slice(0, 2), 16)
+  const g = parseInt(hex.slice(2, 4), 16)
+  const b = parseInt(hex.slice(4, 6), 16)
+  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null
+  return [r, g, b]
+}
+function relativeLuminance(value: string): number | null {
+  const rgb = parseHexToRGBInternal(value)
+  if (!rgb) return null
+  const channel = (c: number): number => {
+    const s = c / 255
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+  }
+  const [r, g, b] = rgb
+  return 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+}
+export function contrastRatio(fg: string, bg: string): number | null {
+  const lf = relativeLuminance(fg)
+  const lb = relativeLuminance(bg)
+  if (lf === null || lb === null) return null
+  const lighter = Math.max(lf, lb)
+  const darker = Math.min(lf, lb)
+  return (lighter + 0.05) / (darker + 0.05)
+}
+
+interface ContrastFinding {
+  themeId: string
+  pair: string
+  fg: string
+  bg: string
+  ratio: number | null
+  passAA: boolean
+}
+export function auditBundledThemeContrast(): ContrastFinding[] {
+  const findings: ContrastFinding[] = []
+  for (const theme of BUNDLED_THEMES) {
+    const pairs: Array<[string, SlotKey, SlotKey]> = [
+      ['fg-1 over bg-0', 'fg-1', 'bg-0'],
+      ['code-fg over code-bg', 'code-fg', 'code-bg'],
+    ]
+    for (const [pair, fgKey, bgKey] of pairs) {
+      const fg = theme.palette[fgKey]
+      const bg = theme.palette[bgKey]
+      const ratio = contrastRatio(fg, bg)
+      const passAA = ratio !== null && ratio >= 4.5
+      findings.push({ themeId: theme.id, pair, fg, bg, ratio, passAA })
+    }
+  }
+  return findings
+}
+
+// Dev-only audit on module load. Production builds elide the import
+// when DEV is false (Vite strip), so this has no runtime cost in
+// release builds.
+if (import.meta.env?.DEV) {
+  const findings = auditBundledThemeContrast()
+  const failing = findings.filter((f) => !f.passAA)
+  if (failing.length > 0) {
+    for (const f of failing) {
+      console.warn('[glyph theme audit] AA contrast regression', {
+        themeId: f.themeId,
+        pair: f.pair,
+        fg: f.fg,
+        bg: f.bg,
+        ratio: f.ratio,
+        minimumAA: 4.5,
+      })
+    }
+  } else {
+    console.info('[glyph theme audit] AA contrast OK', {
+      themesChecked: BUNDLED_THEMES.length,
+      pairsPerTheme: 2,
+    })
+  }
+}
