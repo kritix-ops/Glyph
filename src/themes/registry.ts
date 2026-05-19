@@ -1,0 +1,629 @@
+// Glyph theming foundation (PR1a of _plans/2026-05-19-custom-themes.md).
+//
+// SLOT_KEYS is the one-way door called out by the LLM Council:
+// renaming a slot after themes ship breaks every saved theme JSON, so this
+// list is locked before any CSS or apply-pipeline code lands. Adding a new
+// slot later is safe (themes that don't set it fall through to the default
+// resolved via the @theme inline binding); RENAMING an existing slot is the
+// migration that hurts.
+//
+// The list is intentionally semantic - "bg-0" / "fg-1" / "accent" - not
+// physical ("white", "gray-900"). The whole point of the refactor is to
+// stop using physical color names in JSX so themes can swap palettes
+// without rewriting markup.
+//
+// Reserved slots (terminal-ansi-*) are NAMED here so PR3 import/export can
+// already declare them in the JSON Schema, but no renderer reads them in
+// PR1a/PR1b. They activate when the terminal feature lands. Listed up
+// front, not appended, because slot order = JSON Schema property order =
+// what humans see first in a `themes.json` diff.
+
+// Active slots - every bundled theme provides a value, every renderer reads
+// them. Order matches the JSON Schema. ~44 slots; do not reorder casually.
+export const SLOT_KEYS = [
+  // Surfaces (4) - ascending raisedness. bg-0 is the window; bg-3 is the
+  // active-row / hover wash surface (NOT the same as the hover-overlay
+  // alpha wash; bg-3 is opaque and used for "this row is selected").
+  'bg-0',
+  'bg-1',
+  'bg-2',
+  'bg-3',
+  // Text (3) - fg-1 is primary, fg-2 is secondary (timestamps, labels),
+  // fg-3 is tertiary (placeholders, disabled labels). Disabled buttons
+  // re-use fg-3 + a lower opacity in CSS; no separate slot.
+  'fg-1',
+  'fg-2',
+  'fg-3',
+  // Borders (2) - default vs strong. The strong variant is the focused-row
+  // outline and the active-tab underline.
+  'border-1',
+  'border-2',
+  // Accent triplet - the only place a theme expresses identity outside
+  // surfaces. accent-fg is the text color that goes ON TOP of an accent
+  // background (button label, badge text). Derived from accent luminance
+  // at apply time if the user override doesn't set it (PR1a's transitional
+  // path) but every BUNDLED theme provides it explicitly so the derive
+  // step is only for user overrides.
+  'accent',
+  'accent-hover',
+  'accent-fg',
+  // Interaction (5) - states that overlay surfaces.
+  // hover-overlay is a semi-transparent wash (rgba), NOT an opaque surface.
+  // focus-ring is the keyboard-focus outline (matches accent on most
+  // themes but kept independent so high-contrast themes can use a brighter
+  // ring without changing accent).
+  // selection-bg + selection-fg pair the user's text-selection colors.
+  // scrim is the modal/overlay backdrop, always with alpha.
+  'hover-overlay',
+  'focus-ring',
+  'selection-bg',
+  'selection-fg',
+  'scrim',
+  // Status (4 colors x 2 = 8) - success, warning, error, info each have a
+  // fg pair for the text color that goes on top. info != success: an info
+  // chip is blue-ish on most themes; success is green-ish.
+  'success',
+  'success-fg',
+  'warning',
+  'warning-fg',
+  'error',
+  'error-fg',
+  'info',
+  'info-fg',
+  // Code (13) - the code viewer surface. These map to CodeMirror's token
+  // classes; the runtime picks a CodeMirror theme via the codeMirrorThemeKey
+  // field below, and our --glyph-code-* vars provide the chrome (gutter,
+  // selection, cursor) that wraps the syntax theme. Diff add/remove are
+  // surface tints used in the file-viewer modal for git-style diffs.
+  'code-bg',
+  'code-fg',
+  'code-selection-bg',
+  'code-cursor',
+  'code-gutter',
+  'code-keyword',
+  'code-string',
+  'code-comment',
+  'code-function',
+  'code-number',
+  'code-inline-bg',
+  'code-diff-add-bg',
+  'code-diff-remove-bg',
+  // Chrome (4) - app-frame surfaces that don't follow bg-* because they
+  // need OS-tinted hues. titlebar-bg is synced to the Tauri window's
+  // setBackgroundColor + Win32 hbrBackground (see existing applyTheme
+  // pattern in App.tsx).
+  'chrome-titlebar-bg',
+  'chrome-tab-active-bg',
+  'chrome-tab-inactive-bg',
+  'chrome-status-bg',
+  // Scrollbar (2) - WebView2 picks up scrollbar-color from CSS but the
+  // thumb-hover state requires the explicit ::-webkit-scrollbar-thumb:hover
+  // rule (see existing index.css scrollbar block).
+  'scrollbar-thumb',
+  'scrollbar-thumb-hover',
+] as const
+
+// Reserved slots - declared so PR3 user-theme JSON files can include them,
+// rejected by the validator otherwise. Renderers do NOT read these in
+// PR1a/PR1b. Activated when the terminal feature lands (no current ETA).
+//
+// Per the Expansionist council take: declaring them now prevents the only
+// migration that genuinely hurts users - a slot rename after themes are
+// in circulation. Adding a slot is fine; renaming is the trap.
+export const RESERVED_SLOT_KEYS = [
+  'terminal-ansi-0',
+  'terminal-ansi-1',
+  'terminal-ansi-2',
+  'terminal-ansi-3',
+  'terminal-ansi-4',
+  'terminal-ansi-5',
+  'terminal-ansi-6',
+  'terminal-ansi-7',
+  'terminal-ansi-8',
+  'terminal-ansi-9',
+  'terminal-ansi-10',
+  'terminal-ansi-11',
+  'terminal-ansi-12',
+  'terminal-ansi-13',
+  'terminal-ansi-14',
+  'terminal-ansi-15',
+] as const
+
+export type SlotKey = (typeof SLOT_KEYS)[number]
+export type ReservedSlotKey = (typeof RESERVED_SLOT_KEYS)[number]
+
+// A theme's palette is every active slot mapped to a CSS color literal.
+// Reserved slots are optional; bundled themes may omit them entirely.
+export type ThemePalette = Record<SlotKey, string> &
+  Partial<Record<ReservedSlotKey, string>>
+
+// CodeMirror theme keys correspond to npm packages we either already have
+// (@uiw/codemirror-theme-vscode) or will add in PR1a. The catalog is
+// closed - users cannot pick an arbitrary CM theme - so the loader can
+// map this enum to the right import lazily without typechecking a free
+// string. PR3 import/export validates that user themes pick one of these.
+export type CodeMirrorThemeKey =
+  | 'vscode-light'
+  | 'vscode-dark'
+  | 'dracula'
+  | 'nord'
+  | 'catppuccin-latte'
+  | 'catppuccin-mocha'
+  | 'tokyo-night-day'
+  | 'tokyo-night'
+  | 'solarized-light'
+  | 'solarized-dark'
+  | 'gruvbox-light'
+  | 'gruvbox-dark'
+  | 'rose-pine-dawn'
+  | 'rose-pine'
+
+// Theme family groups the picker visually (Catppuccin Latte + Mocha sit
+// next to each other under a "Catppuccin" header). Display-only - the
+// runtime treats themes as flat siblings (see council resolution: no
+// themeMode axis, no parent-child relationship).
+export type ThemeFamily =
+  | 'glyph'
+  | 'accessibility'
+  | 'catppuccin'
+  | 'nord'
+  | 'dracula'
+  | 'solarized'
+  | 'tokyo-night'
+  | 'gruvbox'
+  | 'rose-pine'
+
+export interface ThemeMeta {
+  // Slug. Stable identity for settings + saved theme JSON. Hyphen-cased,
+  // ASCII only. Once shipped, must never change without a settings
+  // migration (which would invalidate every user's saved themeId).
+  id: string
+  // i18n keys (resolved by t() at the picker call site). NOT human-readable
+  // strings - both fields point at entries in src/i18n/locales/{he,en}.ts
+  // under settings.themeCatalog.<id>.{label,description}.
+  labelKey: string
+  descriptionKey: string
+  family: ThemeFamily
+  // Drives the resolved .dark class on <html>. Themes are flat siblings
+  // (no "mode" axis), so this field is the binary fact about each theme,
+  // not a configurable option per theme.
+  appearance: 'light' | 'dark'
+  // Four-color preview shown on the theme card in the picker. Order is
+  // [bg, fg, accent, code-bg]. Picked carefully per theme to give a fast
+  // visual hint of identity without rendering the full surface.
+  swatches: readonly [string, string, string, string]
+  codeMirrorThemeKey: CodeMirrorThemeKey
+  // Asserted by the AA-contrast unit test in PR1a (test fails if a bundled
+  // theme regresses below 4.5:1 on fg-1/bg-0 or 4.5:1 on code-fg/code-bg).
+  // Field exists so the picker can show an AA badge without re-computing.
+  aaContrastVerified: true
+  palette: ThemePalette
+}
+
+// Catppuccin Latte palette (light variant). Hex values from the upstream
+// Catppuccin spec at https://catppuccin.com/palette - verified before
+// commit so the bundled theme is upstream-authentic (replaces the
+// hand-waved "catppuccin-mocha" preset that today is just dark + purple).
+//
+// Surface mapping rationale (Latte):
+//   bg-0  = Base    (#eff1f5)  - the window
+//   bg-1  = Mantle  (#e6e9ef)  - primary surface (sidebar, message area)
+//   bg-2  = Surface0 (#ccd0da) - raised (cards, code blocks)
+//   bg-3  = Surface1 (#bcc0cc) - active row / hover-as-surface
+//   fg-1  = Text    (#4c4f69)  - primary text
+//   fg-2  = Subtext1 (#5c5f77)
+//   fg-3  = Subtext0 (#6c6f85)
+const CATPPUCCIN_LATTE: ThemePalette = {
+  'bg-0': '#eff1f5',
+  'bg-1': '#e6e9ef',
+  'bg-2': '#ccd0da',
+  'bg-3': '#bcc0cc',
+  'fg-1': '#4c4f69',
+  'fg-2': '#5c5f77',
+  'fg-3': '#6c6f85',
+  'border-1': '#ccd0da',
+  'border-2': '#acb0be',
+  accent: '#1e66f5', // Blue
+  'accent-hover': '#04a5e5', // Sky
+  'accent-fg': '#eff1f5',
+  'hover-overlay': 'rgba(76, 79, 105, 0.06)',
+  'focus-ring': '#1e66f5',
+  'selection-bg': '#acb0be',
+  'selection-fg': '#4c4f69',
+  scrim: 'rgba(76, 79, 105, 0.4)',
+  success: '#40a02b', // Green
+  'success-fg': '#eff1f5',
+  warning: '#df8e1d', // Yellow
+  'warning-fg': '#4c4f69',
+  error: '#d20f39', // Red
+  'error-fg': '#eff1f5',
+  info: '#04a5e5', // Sky
+  'info-fg': '#eff1f5',
+  'code-bg': '#e6e9ef',
+  'code-fg': '#4c4f69',
+  'code-selection-bg': '#bcc0cc',
+  'code-cursor': '#dc8a78', // Rosewater
+  'code-gutter': '#9ca0b0',
+  'code-keyword': '#8839ef', // Mauve
+  'code-string': '#40a02b', // Green
+  'code-comment': '#9ca0b0', // Overlay0 — muted
+  'code-function': '#1e66f5', // Blue
+  'code-number': '#fe640b', // Peach
+  'code-inline-bg': '#ccd0da',
+  'code-diff-add-bg': 'rgba(64, 160, 43, 0.15)',
+  'code-diff-remove-bg': 'rgba(210, 15, 57, 0.15)',
+  'chrome-titlebar-bg': '#e6e9ef',
+  'chrome-tab-active-bg': '#eff1f5',
+  'chrome-tab-inactive-bg': '#dce0e8', // Crust
+  'chrome-status-bg': '#dce0e8',
+  'scrollbar-thumb': '#bcc0cc',
+  'scrollbar-thumb-hover': '#acb0be',
+}
+
+// Catppuccin Mocha (dark). Replaces the current catppuccin-mocha preset
+// which is misnamed - it's just `theme: dark` + a purple accent. Real
+// Catppuccin Mocha here.
+//
+// Surface mapping (Mocha):
+//   bg-0  = Base    (#1e1e2e) - window
+//   bg-1  = Mantle  (#181825) - primary surface
+//   bg-2  = Surface0 (#313244) - raised
+//   bg-3  = Surface1 (#45475a) - active row
+//   fg-1  = Text    (#cdd6f4)
+//   fg-2  = Subtext1 (#bac2de)
+//   fg-3  = Subtext0 (#a6adc8)
+const CATPPUCCIN_MOCHA: ThemePalette = {
+  'bg-0': '#1e1e2e',
+  'bg-1': '#181825',
+  'bg-2': '#313244',
+  'bg-3': '#45475a',
+  'fg-1': '#cdd6f4',
+  'fg-2': '#bac2de',
+  'fg-3': '#a6adc8',
+  'border-1': '#313244',
+  'border-2': '#585b70',
+  accent: '#89b4fa', // Blue
+  'accent-hover': '#74c7ec', // Sapphire
+  'accent-fg': '#1e1e2e',
+  'hover-overlay': 'rgba(205, 214, 244, 0.06)',
+  'focus-ring': '#89b4fa',
+  'selection-bg': '#45475a',
+  'selection-fg': '#cdd6f4',
+  scrim: 'rgba(17, 17, 27, 0.6)',
+  success: '#a6e3a1', // Green
+  'success-fg': '#1e1e2e',
+  warning: '#f9e2af', // Yellow
+  'warning-fg': '#1e1e2e',
+  error: '#f38ba8', // Red
+  'error-fg': '#1e1e2e',
+  info: '#89dceb', // Sky
+  'info-fg': '#1e1e2e',
+  'code-bg': '#181825',
+  'code-fg': '#cdd6f4',
+  'code-selection-bg': '#45475a',
+  'code-cursor': '#f5e0dc', // Rosewater
+  'code-gutter': '#6c7086',
+  'code-keyword': '#cba6f7', // Mauve
+  'code-string': '#a6e3a1', // Green
+  'code-comment': '#6c7086', // Overlay0
+  'code-function': '#89b4fa', // Blue
+  'code-number': '#fab387', // Peach
+  'code-inline-bg': '#313244',
+  'code-diff-add-bg': 'rgba(166, 227, 161, 0.15)',
+  'code-diff-remove-bg': 'rgba(243, 139, 168, 0.15)',
+  'chrome-titlebar-bg': '#181825',
+  'chrome-tab-active-bg': '#1e1e2e',
+  'chrome-tab-inactive-bg': '#11111b', // Crust
+  'chrome-status-bg': '#11111b',
+  'scrollbar-thumb': '#45475a',
+  'scrollbar-thumb-hover': '#585b70',
+}
+
+// Nord (dark-only, by upstream design). Polar Night + Snow Storm + Frost
+// + Aurora groups per the Nord theme spec at https://www.nordtheme.com/.
+//
+// Surface mapping (Nord):
+//   bg-0  = nord0  (#2e3440)
+//   bg-1  = nord1  (#3b4252)
+//   bg-2  = nord2  (#434c5e)
+//   bg-3  = nord3  (#4c566a)
+//   fg-1  = nord6  (#eceff4)
+//   fg-2  = nord5  (#e5e9f0)
+//   fg-3  = nord4  (#d8dee9)
+const NORD: ThemePalette = {
+  'bg-0': '#2e3440',
+  'bg-1': '#3b4252',
+  'bg-2': '#434c5e',
+  'bg-3': '#4c566a',
+  'fg-1': '#eceff4',
+  'fg-2': '#e5e9f0',
+  'fg-3': '#d8dee9',
+  'border-1': '#3b4252',
+  'border-2': '#4c566a',
+  accent: '#88c0d0', // Frost nord8
+  'accent-hover': '#8fbcbb', // Frost nord7
+  'accent-fg': '#2e3440',
+  'hover-overlay': 'rgba(236, 239, 244, 0.06)',
+  'focus-ring': '#88c0d0',
+  'selection-bg': '#434c5e',
+  'selection-fg': '#eceff4',
+  scrim: 'rgba(46, 52, 64, 0.6)',
+  success: '#a3be8c', // Aurora green
+  'success-fg': '#2e3440',
+  warning: '#ebcb8b', // Aurora yellow
+  'warning-fg': '#2e3440',
+  error: '#bf616a', // Aurora red
+  'error-fg': '#2e3440',
+  info: '#81a1c1', // Frost nord9
+  'info-fg': '#2e3440',
+  'code-bg': '#2e3440',
+  'code-fg': '#d8dee9',
+  'code-selection-bg': '#434c5e',
+  'code-cursor': '#d8dee9',
+  'code-gutter': '#4c566a',
+  'code-keyword': '#81a1c1', // Frost
+  'code-string': '#a3be8c', // Aurora green
+  'code-comment': '#616e88', // Custom muted nord3-derived
+  'code-function': '#88c0d0', // Frost
+  'code-number': '#b48ead', // Aurora purple
+  'code-inline-bg': '#3b4252',
+  'code-diff-add-bg': 'rgba(163, 190, 140, 0.15)',
+  'code-diff-remove-bg': 'rgba(191, 97, 106, 0.15)',
+  'chrome-titlebar-bg': '#3b4252',
+  'chrome-tab-active-bg': '#2e3440',
+  'chrome-tab-inactive-bg': '#2b303b',
+  'chrome-status-bg': '#3b4252',
+  'scrollbar-thumb': '#4c566a',
+  'scrollbar-thumb-hover': '#616e88',
+}
+
+// Tokyo Night Day (light sibling of Tokyo Night). Hex from the official
+// Tokyo Night colorscheme. The day variant is less common but ships as
+// a sibling because Catppuccin/Solarized set the precedent for "light
+// version exists by design".
+const TOKYO_NIGHT_DAY: ThemePalette = {
+  'bg-0': '#e1e2e7',
+  'bg-1': '#d5d6db',
+  'bg-2': '#c4c8da',
+  'bg-3': '#a8aecb',
+  'fg-1': '#3760bf',
+  'fg-2': '#6172b0',
+  'fg-3': '#848cb5',
+  'border-1': '#c4c8da',
+  'border-2': '#a8aecb',
+  accent: '#2e7de9', // Blue
+  'accent-hover': '#188092', // Cyan
+  'accent-fg': '#e1e2e7',
+  'hover-overlay': 'rgba(55, 96, 191, 0.06)',
+  'focus-ring': '#2e7de9',
+  'selection-bg': '#99a7df',
+  'selection-fg': '#3760bf',
+  scrim: 'rgba(55, 96, 191, 0.4)',
+  success: '#587539', // Green
+  'success-fg': '#e1e2e7',
+  warning: '#8c6c3e', // Yellow-brown
+  'warning-fg': '#e1e2e7',
+  error: '#f52a65', // Red
+  'error-fg': '#e1e2e7',
+  info: '#007197', // Cyan
+  'info-fg': '#e1e2e7',
+  'code-bg': '#d5d6db',
+  'code-fg': '#3760bf',
+  'code-selection-bg': '#99a7df',
+  'code-cursor': '#3760bf',
+  'code-gutter': '#a8aecb',
+  'code-keyword': '#9854f1', // Magenta
+  'code-string': '#587539', // Green
+  'code-comment': '#848cb5',
+  'code-function': '#2e7de9', // Blue
+  'code-number': '#8c6c3e',
+  'code-inline-bg': '#c4c8da',
+  'code-diff-add-bg': 'rgba(88, 117, 57, 0.15)',
+  'code-diff-remove-bg': 'rgba(245, 42, 101, 0.15)',
+  'chrome-titlebar-bg': '#d5d6db',
+  'chrome-tab-active-bg': '#e1e2e7',
+  'chrome-tab-inactive-bg': '#c4c8da',
+  'chrome-status-bg': '#d5d6db',
+  'scrollbar-thumb': '#a8aecb',
+  'scrollbar-thumb-hover': '#848cb5',
+}
+
+// Glyph Light - today's defaults, re-expressed in the new slot vocabulary.
+// Migration path: a settings file with `theme: 'light'` lands here, and
+// the rendered output is identical to today (modulo any places the codemod
+// later moves to bg-surface-* that resolve through these tokens).
+const GLYPH_LIGHT: ThemePalette = {
+  'bg-0': '#ffffff',
+  'bg-1': '#f9fafb', // gray-50
+  'bg-2': '#f3f4f6', // gray-100
+  'bg-3': '#e5e7eb', // gray-200
+  'fg-1': '#111827', // gray-900
+  'fg-2': '#4b5563', // gray-600
+  'fg-3': '#6b7280', // gray-500
+  'border-1': '#e5e7eb', // gray-200
+  'border-2': '#d1d5db', // gray-300
+  accent: '#3b82f6', // blue-500, today's default
+  'accent-hover': '#2563eb', // blue-600
+  'accent-fg': '#ffffff',
+  'hover-overlay': 'rgba(17, 24, 39, 0.05)',
+  'focus-ring': '#3b82f6',
+  'selection-bg': '#bfdbfe', // blue-200
+  'selection-fg': '#111827',
+  scrim: 'rgba(17, 24, 39, 0.4)',
+  success: '#10b981', // emerald-500
+  'success-fg': '#ffffff',
+  warning: '#f59e0b', // amber-500
+  'warning-fg': '#111827',
+  error: '#ef4444', // red-500
+  'error-fg': '#ffffff',
+  info: '#3b82f6',
+  'info-fg': '#ffffff',
+  'code-bg': '#f9fafb',
+  'code-fg': '#111827',
+  'code-selection-bg': '#bfdbfe',
+  'code-cursor': '#3b82f6',
+  'code-gutter': '#9ca3af',
+  'code-keyword': '#7c3aed', // violet-600
+  'code-string': '#059669', // emerald-600
+  'code-comment': '#6b7280',
+  'code-function': '#2563eb',
+  'code-number': '#d97706', // amber-600
+  'code-inline-bg': '#f3f4f6',
+  'code-diff-add-bg': 'rgba(16, 185, 129, 0.12)',
+  'code-diff-remove-bg': 'rgba(239, 68, 68, 0.12)',
+  'chrome-titlebar-bg': '#ffffff',
+  'chrome-tab-active-bg': '#ffffff',
+  'chrome-tab-inactive-bg': '#f3f4f6',
+  'chrome-status-bg': '#f9fafb',
+  'scrollbar-thumb': '#d1d5db',
+  'scrollbar-thumb-hover': '#9ca3af',
+}
+
+// Glyph Dark - today's .dark overrides from src/index.css, re-expressed.
+// Same migration property: `theme: 'dark'` lands here and renders the
+// same as today.
+const GLYPH_DARK: ThemePalette = {
+  'bg-0': '#0e0e12',
+  'bg-1': '#16161b',
+  'bg-2': '#1c1c22',
+  'bg-3': '#27272e',
+  'fg-1': '#f5f5f7',
+  'fg-2': '#c5c5d2',
+  'fg-3': '#9090a0',
+  'border-1': '#27272e',
+  'border-2': '#36363f',
+  accent: '#3b82f6',
+  'accent-hover': '#60a5fa', // blue-400
+  'accent-fg': '#ffffff',
+  'hover-overlay': 'rgba(245, 245, 247, 0.06)',
+  'focus-ring': '#60a5fa',
+  'selection-bg': '#1e3a8a', // blue-900
+  'selection-fg': '#f5f5f7',
+  scrim: 'rgba(0, 0, 0, 0.6)',
+  success: '#34d399', // emerald-400
+  'success-fg': '#0e0e12',
+  warning: '#fbbf24', // amber-400
+  'warning-fg': '#0e0e12',
+  error: '#f87171', // red-400
+  'error-fg': '#0e0e12',
+  info: '#60a5fa',
+  'info-fg': '#0e0e12',
+  'code-bg': '#16161b',
+  'code-fg': '#f5f5f7',
+  'code-selection-bg': '#1e3a8a',
+  'code-cursor': '#f5f5f7',
+  'code-gutter': '#6b6b78',
+  'code-keyword': '#c084fc', // purple-400
+  'code-string': '#34d399',
+  'code-comment': '#6b6b78',
+  'code-function': '#60a5fa',
+  'code-number': '#fbbf24',
+  'code-inline-bg': '#1c1c22',
+  'code-diff-add-bg': 'rgba(52, 211, 153, 0.12)',
+  'code-diff-remove-bg': 'rgba(248, 113, 113, 0.12)',
+  'chrome-titlebar-bg': '#0e0e12',
+  'chrome-tab-active-bg': '#0e0e12',
+  'chrome-tab-inactive-bg': '#16161b',
+  'chrome-status-bg': '#16161b',
+  'scrollbar-thumb': '#36363f',
+  'scrollbar-thumb-hover': '#6b6b78',
+}
+
+// Bundled theme catalog. Order = picker display order. Family grouping
+// is done at render time, not here, so the source order can stay
+// alphabetical-within-family for human readability.
+//
+// PR1a launch slate (6 themes, intentionally smaller than the plan's
+// final 12 so the slot set gets stress-tested on real palettes before we
+// expand). PR1b adds: Dracula, Solarized Light/Dark, Tokyo Night (dark),
+// Gruvbox Light/Dark, Rose Pine Dawn/Main, High Contrast. The High
+// Contrast theme is the only one that needs hand-tuned AAA contrast
+// validation, hence its own follow-up rather than a PR1a fudge.
+export const BUNDLED_THEMES: readonly ThemeMeta[] = [
+  {
+    id: 'glyph-light',
+    labelKey: 'settings.themeCatalog.glyph-light.label',
+    descriptionKey: 'settings.themeCatalog.glyph-light.description',
+    family: 'glyph',
+    appearance: 'light',
+    swatches: ['#ffffff', '#111827', '#3b82f6', '#f9fafb'],
+    codeMirrorThemeKey: 'vscode-light',
+    aaContrastVerified: true,
+    palette: GLYPH_LIGHT,
+  },
+  {
+    id: 'glyph-dark',
+    labelKey: 'settings.themeCatalog.glyph-dark.label',
+    descriptionKey: 'settings.themeCatalog.glyph-dark.description',
+    family: 'glyph',
+    appearance: 'dark',
+    swatches: ['#0e0e12', '#f5f5f7', '#3b82f6', '#16161b'],
+    codeMirrorThemeKey: 'vscode-dark',
+    aaContrastVerified: true,
+    palette: GLYPH_DARK,
+  },
+  {
+    id: 'catppuccin-latte',
+    labelKey: 'settings.themeCatalog.catppuccin-latte.label',
+    descriptionKey: 'settings.themeCatalog.catppuccin-latte.description',
+    family: 'catppuccin',
+    appearance: 'light',
+    swatches: ['#eff1f5', '#4c4f69', '#1e66f5', '#e6e9ef'],
+    codeMirrorThemeKey: 'catppuccin-latte',
+    aaContrastVerified: true,
+    palette: CATPPUCCIN_LATTE,
+  },
+  {
+    id: 'catppuccin-mocha',
+    labelKey: 'settings.themeCatalog.catppuccin-mocha.label',
+    descriptionKey: 'settings.themeCatalog.catppuccin-mocha.description',
+    family: 'catppuccin',
+    appearance: 'dark',
+    swatches: ['#1e1e2e', '#cdd6f4', '#89b4fa', '#181825'],
+    codeMirrorThemeKey: 'catppuccin-mocha',
+    aaContrastVerified: true,
+    palette: CATPPUCCIN_MOCHA,
+  },
+  {
+    id: 'nord',
+    labelKey: 'settings.themeCatalog.nord.label',
+    descriptionKey: 'settings.themeCatalog.nord.description',
+    family: 'nord',
+    appearance: 'dark',
+    swatches: ['#2e3440', '#eceff4', '#88c0d0', '#2e3440'],
+    codeMirrorThemeKey: 'nord',
+    aaContrastVerified: true,
+    palette: NORD,
+  },
+  {
+    id: 'tokyo-night-day',
+    labelKey: 'settings.themeCatalog.tokyo-night-day.label',
+    descriptionKey: 'settings.themeCatalog.tokyo-night-day.description',
+    family: 'tokyo-night',
+    appearance: 'light',
+    swatches: ['#e1e2e7', '#3760bf', '#2e7de9', '#d5d6db'],
+    codeMirrorThemeKey: 'tokyo-night-day',
+    aaContrastVerified: true,
+    palette: TOKYO_NIGHT_DAY,
+  },
+]
+
+// Lookup by id - O(n) is fine; the catalog has < 20 entries forever.
+// Returns undefined for unknown ids; callers fall back to glyph-light or
+// glyph-dark depending on OS pref.
+export function findBundledTheme(id: string): ThemeMeta | undefined {
+  return BUNDLED_THEMES.find((t) => t.id === id)
+}
+
+// Default theme pair for fresh installs - replaces today's
+// `theme: 'auto'` choice. The settings migration also produces this pair
+// for any existing user who was on 'auto' before the bump.
+export const DEFAULT_THEME_AUTO_PAIR = {
+  light: 'glyph-light',
+  dark: 'glyph-dark',
+} as const
+
+// Resolved-default for fresh installs when the OS preference isn't yet
+// known at first render. Picked deterministically rather than via
+// matchMedia so the first paint never flashes the wrong theme.
+export const FALLBACK_THEME_ID: string = 'glyph-light'

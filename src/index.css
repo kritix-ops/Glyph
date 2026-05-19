@@ -2,57 +2,141 @@
 @import "tailwindcss";
 
 /* Bind Tailwind v4's `dark:` variant to our `.dark` class on <html> instead
- * of the default `prefers-color-scheme` media query. Combined with the
- * CSS-variable override below this gives us two complementary tools:
- *   1) The variable override auto-flips every existing bg-white / bg-gray-X
- *      / text-gray-X utility - covers ~95% of the UI for free.
- *   2) The `dark:` variant lets us surgically fix the few spots where a
- *      light *accent* background (e.g. bg-blue-50 used as a selection
- *      highlight) collides with text that the variable override already
- *      flipped to near-white. Accent palettes are NOT overridden globally
- *      because they read fine on both light and dark surfaces; the
- *      collisions only happen at accent-bg + gray-text pairs. */
+ * of the default `prefers-color-scheme` media query. The `.dark` class is
+ * added/removed by applyTheme based on the RESOLVED theme's `appearance`
+ * field (see src/themes/registry.ts), so a user on Catppuccin Mocha gets
+ * `.dark` and a user on Catppuccin Latte does not.
+ *
+ * In PR1a/PR1b the `dark:` variant continues to gate the handful of accent
+ * collision fixes (e.g. bg-blue-50 used as a selection highlight that
+ * collides with neutral text). After PR1b's codemod most of those become
+ * unnecessary - the semantic-class layer below auto-flips per theme.
+ */
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Tailwind v4 `@theme` block: design tokens that Tailwind translates into
+ * utility classes at build time. Two responsibilities here:
+ *
+ *   1) Font tokens (--font-sans, --font-mono) - unchanged from before;
+ *      `applyTypography` writes these at runtime to swap font stacks.
+ *
+ *   2) Semantic color tokens (--color-surface-*, --color-fg-*, etc.) - NEW.
+ *      Each token points at a --glyph-* runtime variable. Tailwind generates
+ *      bg-surface-0, text-fg-1, border-default, ring-accent, etc. as real
+ *      utility classes. PR1b's codemod migrates JSX off bg-white/bg-gray-*
+ *      onto these.
+ *
+ *      Why @theme (build-time) AND --glyph-* (runtime)? @theme bakes the
+ *      utility classes into Tailwind's output once; --glyph-* lets a user
+ *      override per-theme without a rebuild. Pointing one at the other
+ *      gives us the best of both: typed utility classes that re-resolve per
+ *      active theme.
+ */
 @theme {
   --font-sans: "Heebo", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+
+  /* Surfaces - bg-surface-0 (window) through bg-surface-3 (active row) */
+  --color-surface-0: var(--glyph-bg-0);
+  --color-surface-1: var(--glyph-bg-1);
+  --color-surface-2: var(--glyph-bg-2);
+  --color-surface-3: var(--glyph-bg-3);
+  /* Foreground - text-fg-1 primary, text-fg-2 secondary, text-fg-3 tertiary */
+  --color-fg-1: var(--glyph-fg-1);
+  --color-fg-2: var(--glyph-fg-2);
+  --color-fg-3: var(--glyph-fg-3);
+  /* Borders - border-default vs border-strong */
+  --color-border-default: var(--glyph-border-1);
+  --color-border-strong: var(--glyph-border-2);
+  /* Accent triplet */
+  --color-accent: var(--glyph-accent);
+  --color-accent-hover: var(--glyph-accent-hover);
+  --color-accent-fg: var(--glyph-accent-fg);
+  /* Status colors - each has a -fg variant for text on the colored bg */
+  --color-success: var(--glyph-success);
+  --color-success-fg: var(--glyph-success-fg);
+  --color-warning: var(--glyph-warning);
+  --color-warning-fg: var(--glyph-warning-fg);
+  --color-error: var(--glyph-error);
+  --color-error-fg: var(--glyph-error-fg);
+  --color-info: var(--glyph-info);
+  --color-info-fg: var(--glyph-info-fg);
 }
 
 /* ──────────────────────────────────────────────────────────────────
- * Glyph user-customization layer (PR-1 of the Settings system - see
- * _plans/2026-05-16-glyph-settings.md).
- *
- * Deliberately SEPARATE from Tailwind v4's `@theme` block above:
- *   - `@theme` is compile-time; Tailwind owns it and rebinds at build.
- *   - This layer is runtime; the React app patches each --glyph-* var
- *     via document.documentElement.style.setProperty(...) whenever the
- *     user changes a knob. Crossing the streams would force a full
- *     rebuild on every change.
+ * Glyph runtime customization layer.
  *
  * The :root[data-glyph-settings] selector activates the moment App.tsx
  * sets that attribute on <html> at mount, so the default values below
- * are visible before the load completes - no flash of the wrong
- * underline color while settings JSON is being parsed.
+ * are visible before settings JSON parsing completes - no flash of the
+ * wrong color while the file loads.
  *
- * PR-1 wires only --glyph-accent. PR-2 will add typography/density vars;
- * PR-3 will add code-viewer vars. Keep new vars in this layer, not in
- * @theme.
+ * Two groups of variables here:
+ *
+ *   - Typography / layout (--glyph-accent, font-size-*, line-height,
+ *     density-gap, composer-min). Owned by applyTypography/applyLayout;
+ *     runtime-overridable via document.documentElement.style.setProperty.
+ *
+ *   - Theme palette (--glyph-bg-0..3, --glyph-fg-1..3, etc.). NEW in
+ *     PR1a. Default values here match the "Glyph Light" theme from
+ *     src/themes/registry.ts. The applyTheme pipeline overrides these
+ *     per-theme at runtime; .dark below provides a sensible fallback if
+ *     applyTheme hasn't run yet (FOUC window).
+ *
+ *     Listed in slot order matching SLOT_KEYS so diffs are scan-able.
  * ──────────────────────────────────────────────────────────────────*/
 :root[data-glyph-settings] {
   --glyph-accent: #3b82f6;
-  /* PR-2: typography defaults. These get overridden at runtime by
-   * applyTypography(). Keeping defaults here so the FOUC-window
-   * (before the load effect resolves) renders the right text shape. */
   --glyph-font-size-chat: 15px;
   --glyph-font-size-mono: 13px;
   --glyph-line-height: 1.6;
-  /* PR-2: layout defaults. --glyph-density-gap is consumed by the
-   * message-list container's `gap`, --glyph-composer-min by the
-   * composer wrapper's min-height. Both are runtime-overridable via
-   * applyLayout(). */
   --glyph-density-gap: 12px;
   --glyph-composer-min: 56px;
+
+  /* Theme palette - Glyph Light defaults. */
+  --glyph-bg-0: #ffffff;
+  --glyph-bg-1: #f9fafb;
+  --glyph-bg-2: #f3f4f6;
+  --glyph-bg-3: #e5e7eb;
+  --glyph-fg-1: #111827;
+  --glyph-fg-2: #4b5563;
+  --glyph-fg-3: #6b7280;
+  --glyph-border-1: #e5e7eb;
+  --glyph-border-2: #d1d5db;
+  --glyph-accent-hover: #2563eb;
+  --glyph-accent-fg: #ffffff;
+  --glyph-hover-overlay: rgba(17, 24, 39, 0.05);
+  --glyph-focus-ring: #3b82f6;
+  --glyph-selection-bg: #bfdbfe;
+  --glyph-selection-fg: #111827;
+  --glyph-scrim: rgba(17, 24, 39, 0.4);
+  --glyph-success: #10b981;
+  --glyph-success-fg: #ffffff;
+  --glyph-warning: #f59e0b;
+  --glyph-warning-fg: #111827;
+  --glyph-error: #ef4444;
+  --glyph-error-fg: #ffffff;
+  --glyph-info: #3b82f6;
+  --glyph-info-fg: #ffffff;
+  --glyph-code-bg: #f9fafb;
+  --glyph-code-fg: #111827;
+  --glyph-code-selection-bg: #bfdbfe;
+  --glyph-code-cursor: #3b82f6;
+  --glyph-code-gutter: #9ca3af;
+  --glyph-code-keyword: #7c3aed;
+  --glyph-code-string: #059669;
+  --glyph-code-comment: #6b7280;
+  --glyph-code-function: #2563eb;
+  --glyph-code-number: #d97706;
+  --glyph-code-inline-bg: #f3f4f6;
+  --glyph-code-diff-add-bg: rgba(16, 185, 129, 0.12);
+  --glyph-code-diff-remove-bg: rgba(239, 68, 68, 0.12);
+  --glyph-chrome-titlebar-bg: #ffffff;
+  --glyph-chrome-tab-active-bg: #ffffff;
+  --glyph-chrome-tab-inactive-bg: #f3f4f6;
+  --glyph-chrome-status-bg: #f9fafb;
+  --glyph-scrollbar-thumb: #d1d5db;
+  --glyph-scrollbar-thumb-hover: #9ca3af;
 }
 
 /* PR-2: opt-in utility class for chat message bubbles. Both the user
@@ -68,16 +152,9 @@
 .glyph-chat-mono {
   font-size: var(--glyph-font-size-mono, 13px);
 }
-/* PR-2: message-list container reads density from the runtime var.
- * Existing markup uses `space-y-3` (Tailwind = 12px); the rule below
- * tag-overrides that on the specific container by setting `gap` via
- * the var when the container is flagged with `.glyph-chat-list`. */
 .glyph-chat-list {
   gap: var(--glyph-density-gap, 12px);
 }
-/* PR-2: composer wrapper min-height. Used by the textarea wrapper so
- * the input area always shows at least N pixels of vertical space at
- * idle, even with no draft content. */
 .glyph-composer-min {
   min-height: var(--glyph-composer-min, 56px);
 }
@@ -94,49 +171,156 @@ body,
   -moz-osx-font-smoothing: grayscale;
   /* Explicit body bg so the rendered page color at the chat's right margin
    * exactly matches the OS window class brush (set via glyph_set_window_class_bg).
-   * Without this, Chromium falls back to its own default body color
-   * (~#1b1b1b in dark mode) which differs from our --color-white (#0e0e12)
-   * - visible as a sharp vertical edge during the sidebar's window resize. */
+   * Without this, Chromium falls back to its own default body color which
+   * differs from --color-white - visible as a sharp vertical edge during the
+   * sidebar's window resize. */
   background-color: var(--color-white);
 }
 
+/* ::selection inherits from the active theme's selection slot pair. */
+::selection {
+  background-color: var(--glyph-selection-bg, #bfdbfe);
+  color: var(--glyph-selection-fg, #111827);
+}
+
 /* ──────────────────────────────────────────────────────────────────
- * Dark mode (Phase 2.5 / option B)
+ * Dark-mode foundation (resolved-mode hook).
  *
- * Strategy: redefine Tailwind v4's neutral-color CSS variables under
- * the `.dark` class. Every existing `bg-white` / `text-gray-900` /
- * `border-gray-200` class auto-flips - no JSX changes required.
+ * Two responsibilities, both PR1a-bounded:
+ *
+ *   1) FOUC fallback: if applyTheme hasn't yet written inline-style
+ *      vars on <html>, .dark provides "Glyph Dark" defaults so the
+ *      first paint isn't a white flash on dark-themed users.
+ *
+ *   2) Transitional --color-* rebinding: PR1a's applyTheme writes
+ *      --color-white and --color-gray-* to inline style for whichever
+ *      theme is active. .dark below sets the same vars to Glyph Dark
+ *      values so existing bg-white / bg-gray-* JSX continues to flip
+ *      to dark on OS-pref users even before applyTheme runs. PR1b's
+ *      codemod removes the need for both layers.
  *
  * Accent palettes (blue/red/green/amber/emerald/purple/rose) are NOT
- * overridden because they read fine on both light and dark backgrounds.
- *
- * Theme is toggled by setting `class="dark"` on `<html>` from React.
- * The system pref is applied as the default via the auto branch in
- * the theme switcher.
+ * overridden because they read fine on both light and dark surfaces.
+ * The few accent-bg + neutral-text collisions are fixed surgically
+ * via the `dark:` utility variant.
  * ──────────────────────────────────────────────────────────────────*/
-
 .dark {
   color-scheme: dark;
 
-  /* Background / surface - flipped from near-white to near-black */
+  /* Transitional: --color-* overrides so existing bg-white / bg-gray-*
+   * JSX flips to dark. Removed in PR1b after the codemod migrates JSX
+   * to bg-surface-* / text-fg-*. */
   --color-white: #0e0e12;
   --color-gray-50: #16161b;
   --color-gray-100: #1c1c22;
   --color-gray-200: #27272e;
   --color-gray-300: #36363f;
-  /* Mid-grays stay roughly mid (visible on both backgrounds) */
   --color-gray-400: #6b6b78;
   --color-gray-500: #9090a0;
-  /* Text - flipped from near-black to near-white */
   --color-gray-600: #c5c5d2;
   --color-gray-700: #d9d9e1;
   --color-gray-800: #ececf1;
   --color-gray-900: #f5f5f7;
+
+  /* --glyph-* tokens flipped to the "Glyph Dark" palette for FOUC. */
+  --glyph-bg-0: #0e0e12;
+  --glyph-bg-1: #16161b;
+  --glyph-bg-2: #1c1c22;
+  --glyph-bg-3: #27272e;
+  --glyph-fg-1: #f5f5f7;
+  --glyph-fg-2: #c5c5d2;
+  --glyph-fg-3: #9090a0;
+  --glyph-border-1: #27272e;
+  --glyph-border-2: #36363f;
+  --glyph-accent: #3b82f6;
+  --glyph-accent-hover: #60a5fa;
+  --glyph-accent-fg: #ffffff;
+  --glyph-hover-overlay: rgba(245, 245, 247, 0.06);
+  --glyph-focus-ring: #60a5fa;
+  --glyph-selection-bg: #1e3a8a;
+  --glyph-selection-fg: #f5f5f7;
+  --glyph-scrim: rgba(0, 0, 0, 0.6);
+  --glyph-success: #34d399;
+  --glyph-success-fg: #0e0e12;
+  --glyph-warning: #fbbf24;
+  --glyph-warning-fg: #0e0e12;
+  --glyph-error: #f87171;
+  --glyph-error-fg: #0e0e12;
+  --glyph-info: #60a5fa;
+  --glyph-info-fg: #0e0e12;
+  --glyph-code-bg: #16161b;
+  --glyph-code-fg: #f5f5f7;
+  --glyph-code-selection-bg: #1e3a8a;
+  --glyph-code-cursor: #f5f5f7;
+  --glyph-code-gutter: #6b6b78;
+  --glyph-code-keyword: #c084fc;
+  --glyph-code-string: #34d399;
+  --glyph-code-comment: #6b6b78;
+  --glyph-code-function: #60a5fa;
+  --glyph-code-number: #fbbf24;
+  --glyph-code-inline-bg: #1c1c22;
+  --glyph-code-diff-add-bg: rgba(52, 211, 153, 0.12);
+  --glyph-code-diff-remove-bg: rgba(248, 113, 113, 0.12);
+  --glyph-chrome-titlebar-bg: #0e0e12;
+  --glyph-chrome-tab-active-bg: #0e0e12;
+  --glyph-chrome-tab-inactive-bg: #16161b;
+  --glyph-chrome-status-bg: #16161b;
+  --glyph-scrollbar-thumb: #36363f;
+  --glyph-scrollbar-thumb-hover: #6b6b78;
 }
 
 @media (prefers-color-scheme: dark) {
   html {
     color-scheme: dark;
+  }
+}
+
+/* ──────────────────────────────────────────────────────────────────
+ * Accessibility (rule 13 day-zero):
+ *
+ *   1) prefers-reduced-motion: collapse all transition/animation
+ *      durations to a non-zero floor that still resolves transitionend
+ *      events but visually feels instant. Theme swap animations and
+ *      every other CSS transition the codebase has all flatten here.
+ *
+ *   2) forced-colors: active (Windows High Contrast Mode): the OS
+ *      forces a system palette and ignores most colors. Fall through
+ *      to the system tokens (Canvas/CanvasText/LinkText/Highlight/etc.)
+ *      so the app remains legible. forced-color-adjust: auto on the
+ *      root lets the browser do its job; only the few elements that
+ *      need to opt out of the system palette (e.g. a deliberately
+ *      colored brand mark) would set forced-color-adjust: none.
+ * ──────────────────────────────────────────────────────────────────*/
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.001ms !important;
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media (forced-colors: active) {
+  :root[data-glyph-settings],
+  .dark {
+    --glyph-bg-0: Canvas;
+    --glyph-bg-1: Canvas;
+    --glyph-bg-2: Canvas;
+    --glyph-bg-3: Canvas;
+    --glyph-fg-1: CanvasText;
+    --glyph-fg-2: CanvasText;
+    --glyph-fg-3: GrayText;
+    --glyph-border-1: GrayText;
+    --glyph-border-2: CanvasText;
+    --glyph-accent: LinkText;
+    --glyph-accent-hover: LinkText;
+    --glyph-accent-fg: Canvas;
+    --glyph-focus-ring: Highlight;
+    --glyph-selection-bg: Highlight;
+    --glyph-selection-fg: HighlightText;
+    --glyph-scrim: Canvas;
   }
 }
 
@@ -150,26 +334,18 @@ body,
  * styling - visible as a ~14-17px white-ish vertical strip at the
  * window's right edge for one frame.
  *
- * Fixes layered together:
- *   1. Explicit `scrollbar-color` (standard property) so the thumb is
- *      always dark and the track is always transparent - no white
- *      track regardless of paint timing.
- *   2. `scrollbar-gutter: stable` on overflow-y-auto containers so
- *      the scrollbar's reserved space doesn't toggle when content
- *      reflows mid-animation (preventing a "scrollbar pops in/out"
- *      flicker on the right edge).
- *   3. Explicit ::-webkit-scrollbar styles for WebView2 specifically
- *      (the standard scrollbar-color is supported but the browser
- *      sometimes ignores it during transitions).
+ * Layered fixes:
+ *   1. `scrollbar-color` (standard) reads from --glyph-scrollbar-thumb
+ *      so theme swaps re-color in one frame.
+ *   2. `scrollbar-gutter: stable` on overflow-y-auto containers so the
+ *      scrollbar's reserved space doesn't toggle mid-animation.
+ *   3. Explicit ::-webkit-scrollbar styles for WebView2 (the standard
+ *      property is sometimes ignored during transitions).
  * ──────────────────────────────────────────────────────────────────*/
 
 * {
-  scrollbar-color: var(--color-gray-400, #cbd5e1) transparent;
+  scrollbar-color: var(--glyph-scrollbar-thumb, #d1d5db) transparent;
   scrollbar-width: thin;
-}
-
-.dark * {
-  scrollbar-color: var(--color-gray-300) transparent;
 }
 
 ::-webkit-scrollbar {
@@ -183,12 +359,12 @@ body,
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--color-gray-400, #cbd5e1);
+  background: var(--glyph-scrollbar-thumb, #d1d5db);
   border-radius: 5px;
 }
 
-.dark ::-webkit-scrollbar-thumb {
-  background: var(--color-gray-300);
+::-webkit-scrollbar-thumb:hover {
+  background: var(--glyph-scrollbar-thumb-hover, #9ca3af);
 }
 
 ::-webkit-scrollbar-corner {
