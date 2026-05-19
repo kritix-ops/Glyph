@@ -6072,6 +6072,33 @@ pub fn run() {
                         .build(),
                 )?;
             }
+            // PR-polish: register Glyph as the OS handler for glyph:// at
+            // app startup. On production Windows the NSIS/MSI bundler
+            // writes the protocol entry to HKLM at install time, but dev
+            // runs (`npm run tauri dev`) skip the installer - register_all
+            // here writes the entry to HKCU so the dev build can also be
+            // tested via glyph://theme/install?url=… from a browser.
+            //
+            // On Linux this generates a .desktop file in
+            // ~/.local/share/applications/. On macOS the bundle's
+            // Info.plist owns it; the call below is a harmless no-op
+            // there. Idempotent everywhere - safe to call on every
+            // boot. Failures are logged but not fatal (the user can
+            // still use the Import from URL… button).
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                if let Err(e) = app.deep_link().register_all() {
+                    eprintln!(
+                        "[glyph themes] deep-link register_all failed: {}",
+                        e
+                    );
+                } else {
+                    eprintln!(
+                        "[glyph themes] deep-link register_all OK (glyph:// is the OS handler)"
+                    );
+                }
+            }
             // Phase 1 trust floor: now that we have an AppHandle, stash
             // the canonical crashes dir so the std panic hook stops
             // falling back to std::env::temp_dir. Best-effort — failures
