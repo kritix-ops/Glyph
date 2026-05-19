@@ -486,14 +486,14 @@ export function RightSidebar({
           e.preventDefault()
           onContextMenuArchived(row.uid, e)
         }}
-        className="w-full text-right border-s-4 ps-3 pe-3 py-2 hover:bg-gray-200 active:bg-gray-300 flex flex-col gap-0.5 select-none transition-colors"
+        className="w-full text-right border-s-4 ps-3 pe-3 py-2 hover:bg-surface-3 active:bg-surface-3 flex flex-col gap-0.5 select-none transition-colors"
         style={{ borderInlineStartColor: row.color || 'transparent' }}
         title={row.title}
         aria-label={tr('sidebar.openItemAria', { title: row.title })}
       >
         <span className="flex items-baseline justify-between gap-2">
           <span
-            className="text-sm font-medium text-gray-900 truncate"
+            className="text-sm font-medium text-fg-1 truncate"
             dir="auto"
           >
             {row.title}
@@ -505,7 +505,7 @@ export function RightSidebar({
             />
           )}
         </span>
-        <span className="text-xs text-gray-500">
+        <span className="text-xs text-fg-2">
           {formatRelativeTime(row.archivedAt)}
         </span>
       </button>
@@ -591,21 +591,21 @@ export function RightSidebar({
           e.preventDefault()
           onContextMenuClaudeNative(row, e)
         }}
-        className="w-full text-right border-s-4 border-transparent ps-3 pe-3 py-2 hover:bg-gray-200 active:bg-gray-300 flex flex-col gap-0.5 select-none transition-colors"
+        className="w-full text-right border-s-4 border-transparent ps-3 pe-3 py-2 hover:bg-surface-3 active:bg-surface-3 flex flex-col gap-0.5 select-none transition-colors"
         title={row.title}
         aria-label={tr('sidebar.openItemAria', { title: row.title })}
       >
         <span
-          className="text-sm font-medium text-gray-900 truncate"
+          className="text-sm font-medium text-fg-1 truncate"
           dir="auto"
         >
           {row.title}
         </span>
-        <span className="text-xs text-gray-500 flex items-baseline gap-2">
+        <span className="text-xs text-fg-2 flex items-baseline gap-2">
           <span>{formatRelativeTime(row.lastModified)}</span>
           {showAllProjects && (
             <span
-              className="truncate text-gray-400"
+              className="truncate text-fg-3"
               dir="ltr"
               title={row.projectDir}
             >
@@ -627,7 +627,7 @@ export function RightSidebar({
     // both directions via inset-inline-start.
     <aside
       style={{ width }}
-      className="relative h-full flex flex-col bg-gray-100 text-gray-900"
+      className="relative h-full flex flex-col bg-surface-2 text-fg-1"
       aria-label={tr('sidebar.ariaLabel')}
     >
       <div
@@ -642,14 +642,14 @@ export function RightSidebar({
         role="separator"
         aria-orientation="vertical"
       >
-        <div className="absolute top-0 start-0 h-full w-px bg-gray-300 group-hover:bg-sky-400 transition-colors" />
+        <div className="absolute top-0 start-0 h-full w-px bg-border-strong group-hover:bg-sky-400 transition-colors" />
       </div>
 
-      <header className="flex items-center justify-between px-3 py-2 border-b border-gray-200">
+      <header className="flex items-center justify-between px-3 py-2 border-b border-default">
         <h2 className="text-sm font-semibold select-none">{tr('sidebar.title')}</h2>
         <button
           onClick={onClose}
-          className="w-6 h-6 flex items-center justify-center rounded hover:bg-gray-200 text-gray-600 hover:text-gray-900 transition-colors"
+          className="w-6 h-6 flex items-center justify-center rounded hover:bg-surface-3 text-fg-2 hover:text-fg-1 transition-colors"
           title={tr('sidebar.closeTitle')}
           aria-label={tr('sidebar.closeAria')}
         >
@@ -657,11 +657,11 @@ export function RightSidebar({
         </button>
       </header>
 
-      <div className="px-3 py-2 border-b border-gray-200 flex items-center justify-between text-xs">
+      <div className="px-3 py-2 border-b border-default flex items-center justify-between text-xs">
         <button
           type="button"
           onClick={onToggleAllProjects}
-          className="text-gray-700 hover:text-gray-900 underline-offset-2 hover:underline"
+          className="text-fg-2 hover:text-fg-1 underline-offset-2 hover:underline"
           title={
             showAllProjects
               ? tr('sidebar.scopeShowCurrent')
@@ -671,13 +671,13 @@ export function RightSidebar({
           {showAllProjects ? tr('sidebar.scopeCurrent') : tr('sidebar.scopeAll')}
         </button>
         {claudeNativeLoading && (
-          <span className="text-gray-400" aria-live="polite">
+          <span className="text-fg-3" aria-live="polite">
             {tr('sidebar.loading')}
           </span>
         )}
       </div>
 
-      <div className="px-3 py-2 border-b border-gray-200">
+      <div className="px-3 py-2 border-b border-default">
         <input
           ref={searchInputRef}
           type="text"
@@ -698,7 +698,7 @@ export function RightSidebar({
             }
           }}
           placeholder={tr('sidebar.search')}
-          className="w-full px-2 py-1 text-xs bg-white border border-gray-200 rounded focus:outline-none focus:ring-2 focus:ring-sky-200 focus:border-sky-400 placeholder:text-gray-400"
+          className="w-full px-2 py-1 text-xs bg-surface-0 border border-default rounded focus:outline-none focus:ring-2 focus:ring-sky-200 focus:border-sky-400 placeholder:text-fg-3"
           dir="auto"
           spellCheck={false}
         />
@@ -713,7 +713,7 @@ export function RightSidebar({
 
         {pinnedRows.length > 0 && (
           <section>
-            <h3 className="px-3 py-2 text-xs font-bold uppercase tracking-wider text-gray-700 select-none bg-gray-200">
+            <h3 className="px-3 py-2 text-xs font-bold uppercase tracking-wider text-fg-1 select-none bg-surface-3">
               {tr('sidebar.pinned')}
             </h3>
             <ul>
@@ -736,7 +736,7 @@ export function RightSidebar({
 
         {unpinnedArchive.length > 0 && (
           <section>
-            <h3 className="px-3 py-2 text-xs font-bold uppercase tracking-wider text-gray-700 select-none bg-gray-200">
+            <h3 className="px-3 py-2 text-xs font-bold uppercase tracking-wider text-fg-1 select-none bg-surface-3">
               {tr('sidebar.recentlyOpened')}
             </h3>
             {BUCKET_ORDER.map((bucket) => {
@@ -744,7 +744,7 @@ export function RightSidebar({
               if (rows.length === 0) return null
               return (
                 <div key={`archive-${bucket}`}>
-                  <h4 className="px-3 pt-2 pb-1 text-[10px] font-semibold text-gray-500 select-none">
+                  <h4 className="px-3 pt-2 pb-1 text-[10px] font-semibold text-fg-2 select-none">
                     {tr(`sidebar.buckets.${bucket}`)}
                   </h4>
                   <ul>
@@ -760,10 +760,10 @@ export function RightSidebar({
 
         {unpinnedClaude.length > 0 && (
           <section>
-            <h3 className="px-3 py-2 text-xs font-bold uppercase tracking-wider text-gray-700 select-none bg-gray-200">
+            <h3 className="px-3 py-2 text-xs font-bold uppercase tracking-wider text-fg-1 select-none bg-surface-3">
               {tr('sidebar.fromSystem')}
               {showAllProjects && (
-                <span className="ms-2 font-normal text-gray-500 normal-case tracking-normal">
+                <span className="ms-2 font-normal text-fg-2 normal-case tracking-normal">
                   {tr('sidebar.fromSystemAllProjects')}
                 </span>
               )}
@@ -773,7 +773,7 @@ export function RightSidebar({
               if (rows.length === 0) return null
               return (
                 <div key={`claude-${bucket}`}>
-                  <h4 className="px-3 pt-2 pb-1 text-[10px] font-semibold text-gray-500 select-none">
+                  <h4 className="px-3 pt-2 pb-1 text-[10px] font-semibold text-fg-2 select-none">
                     {tr(`sidebar.buckets.${bucket}`)}
                   </h4>
                   <ul>
@@ -788,13 +788,13 @@ export function RightSidebar({
         )}
 
         {totalVisible === 0 && !claudeNativeLoading && !claudeNativeError && (
-          <div className="px-4 py-8 text-center text-sm text-gray-500">
+          <div className="px-4 py-8 text-center text-sm text-fg-2">
             {normalizedQuery ? (
               <p>{tr('sidebar.emptyQuery', { query })}</p>
             ) : (
               <>
                 <p>{tr('sidebar.empty1')}</p>
-                <p className="mt-2 text-xs text-gray-400">{tr('sidebar.empty2')}</p>
+                <p className="mt-2 text-xs text-fg-3">{tr('sidebar.empty2')}</p>
               </>
             )}
           </div>

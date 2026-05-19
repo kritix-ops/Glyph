@@ -415,7 +415,7 @@ export function SettingsView({
       // half — the council's "live chat preview" arrives by simply not
       // covering the chat. ~640px is wide enough for the section UIs
       // but max-60vw keeps small windows usable.
-      className="fixed inset-y-0 end-0 z-30 flex flex-col bg-white border-s border-gray-200 shadow-2xl w-[640px] max-w-[60vw]"
+      className="fixed inset-y-0 end-0 z-30 flex flex-col bg-surface-0 border-s border-default shadow-2xl w-[640px] max-w-[60vw]"
       role="dialog"
       aria-label={t('title')}
     >
@@ -432,7 +432,7 @@ export function SettingsView({
         }}
         aria-label={t('closeAria')}
         title={t('closeTitle')}
-        className="absolute top-3 end-3 z-10 w-7 h-7 rounded-md text-gray-500 hover:text-gray-900 hover:bg-gray-100 flex items-center justify-center text-sm"
+        className="absolute top-3 end-3 z-10 w-7 h-7 rounded-md text-fg-2 hover:text-fg-1 hover:bg-surface-2 flex items-center justify-center text-sm"
       >
         ×
       </button>
@@ -446,10 +446,10 @@ export function SettingsView({
          *  the content area flows freely on the other side. */}
         <nav
           aria-label={t('categoriesAria')}
-          className="w-64 shrink-0 border-s border-gray-200 overflow-y-auto p-3"
+          className="w-64 shrink-0 border-s border-default overflow-y-auto p-3"
         >
           <div className="px-2 pb-3">
-            <h1 className="text-base font-semibold text-gray-900">{t('title')}</h1>
+            <h1 className="text-base font-semibold text-fg-1">{t('title')}</h1>
           </div>
           {/* PR-3: search box - filters the categories list by label/hint.
            *  When the query is non-empty and nothing matches, the content
@@ -461,12 +461,12 @@ export function SettingsView({
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder={t('searchPlaceholder')}
               aria-label={t('searchAria')}
-              className="w-full rounded-md border border-gray-300 px-2.5 py-1.5 text-sm focus:outline-none focus:border-gray-500"
+              className="w-full rounded-md border border-strong px-2.5 py-1.5 text-sm focus:outline-none focus:border-strong"
             />
           </div>
           <ul className="flex flex-col gap-1">
             {filteredCategories.length === 0 && (
-              <li className="px-3 py-2 text-xs text-gray-500">
+              <li className="px-3 py-2 text-xs text-fg-2">
                 {t('common.noResults')}
               </li>
             )}
@@ -486,8 +486,8 @@ export function SettingsView({
                     className={
                       'w-full text-right rounded-md px-3 py-2 transition-colors ' +
                       (isActive
-                        ? 'bg-gray-100 text-gray-900'
-                        : 'text-gray-700 hover:bg-gray-50')
+                        ? 'bg-surface-2 text-fg-1'
+                        : 'text-fg-1 hover:bg-surface-1')
                     }
                     style={
                       isActive
@@ -496,7 +496,7 @@ export function SettingsView({
                     }
                   >
                     <div className="text-sm font-medium">{c.label}</div>
-                    <div className="text-xs text-gray-500 mt-0.5">{c.hint}</div>
+                    <div className="text-xs text-fg-2 mt-0.5">{c.hint}</div>
                   </button>
                 </li>
               )
@@ -585,7 +585,7 @@ export function SettingsView({
        *  thin border-t separates it from the scrollable content above.
        *  Centered text works for both RTL Hebrew and LTR English without
        *  favoring either edge. */}
-      <footer className="shrink-0 border-t border-gray-200 py-2.5 text-center">
+      <footer className="shrink-0 border-t border-default py-2.5 text-center">
         <button
           type="button"
           onClick={() => {
@@ -594,7 +594,7 @@ export function SettingsView({
             void openUrl(url)
           }}
           title={t('chrome:about.madeByTitle')}
-          className="text-[11px] text-gray-400 hover:text-gray-700 hover:underline transition-colors"
+          className="text-[11px] text-fg-3 hover:text-fg-1 hover:underline transition-colors"
         >
           {t('chrome:about.madeBy')}
         </button>
@@ -618,12 +618,12 @@ interface SettingRowProps {
 function SettingRow({ label, hint, resetDisabled, onReset, children }: SettingRowProps) {
   const { t } = useTranslation('settings')
   return (
-    <div className="px-4 py-4 border-b border-gray-200 last:border-b-0">
+    <div className="px-4 py-4 border-b border-default last:border-b-0">
       <div className="flex items-start justify-between gap-4 mb-2">
         <div className="min-w-0">
-          <div className="text-sm font-medium text-gray-900">{label}</div>
+          <div className="text-sm font-medium text-fg-1">{label}</div>
           {hint && (
-            <div className="text-xs text-gray-500 mt-0.5">{hint}</div>
+            <div className="text-xs text-fg-2 mt-0.5">{hint}</div>
           )}
         </div>
         {onReset && (
@@ -634,8 +634,8 @@ function SettingRow({ label, hint, resetDisabled, onReset, children }: SettingRo
             className={
               'text-xs px-2 py-1 rounded-md border transition-colors shrink-0 ' +
               (resetDisabled
-                ? 'border-gray-200 text-gray-300 cursor-default'
-                : 'border-gray-300 text-gray-600 hover:bg-gray-50 hover:text-gray-900')
+                ? 'border-default text-fg-3 cursor-default'
+                : 'border-strong text-fg-2 hover:bg-surface-1 hover:text-fg-1')
             }
             title={t('common.resetToDefault')}
           >
@@ -697,19 +697,19 @@ function LanguageSection({ settings, onPatch }: LanguageSectionProps) {
       <header className="mb-5">
         <h2
           id="settings-language-heading"
-          className="text-lg font-semibold text-gray-900"
+          className="text-lg font-semibold text-fg-1"
         >
           {t('language.title')}
         </h2>
-        <p className="text-sm text-gray-500 mt-1">{t('language.hint')}</p>
+        <p className="text-sm text-fg-2 mt-1">{t('language.hint')}</p>
       </header>
 
       <div
-        className="rounded-lg border border-gray-200 bg-white overflow-hidden"
+        className="rounded-lg border border-default bg-surface-0 overflow-hidden"
         role="radiogroup"
         aria-labelledby="settings-language-heading"
       >
-        <ul className="divide-y divide-gray-200">
+        <ul className="divide-y divide-border-default">
           {options.map((opt) => {
             const isPicked = opt.value === current
             return (
@@ -721,7 +721,7 @@ function LanguageSection({ settings, onPatch }: LanguageSectionProps) {
                   onClick={() => choose(opt.value)}
                   className={
                     'w-full text-start ps-4 pe-3 py-3 flex items-start gap-3 transition-colors ' +
-                    (isPicked ? 'bg-gray-50' : 'hover:bg-gray-50')
+                    (isPicked ? 'bg-surface-1' : 'hover:bg-surface-1')
                   }
                 >
                   <span
@@ -729,16 +729,16 @@ function LanguageSection({ settings, onPatch }: LanguageSectionProps) {
                     className={
                       'mt-1 w-4 h-4 rounded-full shrink-0 border-2 transition-colors ' +
                       (isPicked
-                        ? 'border-gray-900 bg-gray-900'
-                        : 'border-gray-300 bg-white')
+                        ? 'border-fg-1 bg-fg-1'
+                        : 'border-strong bg-surface-0')
                     }
                   />
                   <span className="min-w-0 flex-1">
-                    <span className="text-sm font-medium text-gray-900 block">
+                    <span className="text-sm font-medium text-fg-1 block">
                       {opt.label}
                     </span>
                     {opt.hint && (
-                      <span className="text-xs text-gray-500 mt-0.5 block">
+                      <span className="text-xs text-fg-2 mt-0.5 block">
                         {opt.hint}
                       </span>
                     )}
@@ -845,11 +845,11 @@ function AppearanceSection({
       <header className="mb-5">
         <h2
           id="settings-appearance-heading"
-          className="text-lg font-semibold text-gray-900"
+          className="text-lg font-semibold text-fg-1"
         >
           {t('appearanceSection.title')}
         </h2>
-        <p className="text-sm text-gray-500 mt-1">
+        <p className="text-sm text-fg-2 mt-1">
           {t('appearanceSection.subtitle')}
         </p>
       </header>
@@ -861,12 +861,12 @@ function AppearanceSection({
        *  slider. Card grid uses BUNDLED_THEMES from src/themes/registry.
        *  Labels are hardcoded English+Hebrew strings here for PR1a; full
        *  i18n keys land alongside the en/he locale updates. */}
-      <div className="rounded-lg border border-gray-200 bg-white mb-6">
-        <div className="px-4 py-3 border-b border-gray-200">
-          <div className="text-sm font-medium text-gray-900">
+      <div className="rounded-lg border border-default bg-surface-0 mb-6">
+        <div className="px-4 py-3 border-b border-default">
+          <div className="text-sm font-medium text-fg-1">
             {t('appearanceSection.themeTitle', { defaultValue: 'Theme' })}
           </div>
-          <div className="text-xs text-gray-500 mt-0.5">
+          <div className="text-xs text-fg-2 mt-0.5">
             {t('appearanceSection.themeHint', {
               defaultValue:
                 'Re-colors the entire window. Picking a theme clears the "follow system" toggle.',
@@ -875,14 +875,14 @@ function AppearanceSection({
         </div>
 
         {/* Follow system row */}
-        <div className="px-4 py-3 border-b border-gray-200 flex items-center justify-between gap-3">
+        <div className="px-4 py-3 border-b border-default flex items-center justify-between gap-3">
           <div className="min-w-0 flex-1">
-            <div className="text-sm text-gray-700">
+            <div className="text-sm text-fg-1">
               {t('appearanceSection.followSystem', {
                 defaultValue: 'Follow system color scheme',
               })}
             </div>
-            <div className="text-xs text-gray-500 mt-0.5">
+            <div className="text-xs text-fg-2 mt-0.5">
               {t('appearanceSection.followSystemHint', {
                 defaultValue:
                   'When on, the active theme follows your OS color-scheme between Glyph Light and Glyph Dark.',
@@ -917,8 +917,8 @@ function AppearanceSection({
                 className={
                   'rounded-md border p-3 text-start transition-colors ' +
                   (isActive
-                    ? 'border-gray-900 bg-gray-50 ring-2 ring-gray-900'
-                    : 'border-gray-200 bg-white hover:bg-gray-50') +
+                    ? 'border-fg-1 bg-surface-1 ring-2 ring-fg-1'
+                    : 'border-default bg-surface-0 hover:bg-surface-1') +
                   (isFollowingSystem ? ' opacity-50 cursor-not-allowed' : '')
                 }
               >
@@ -926,15 +926,15 @@ function AppearanceSection({
                   {theme.swatches.map((c, i) => (
                     <span
                       key={i}
-                      className="w-6 h-6 rounded-sm border border-gray-200"
+                      className="w-6 h-6 rounded-sm border border-default"
                       style={{ backgroundColor: c }}
                     />
                   ))}
                 </div>
-                <div className="text-sm font-medium text-gray-900 truncate">
+                <div className="text-sm font-medium text-fg-1 truncate">
                   {displayLabel}
                 </div>
-                <div className="text-xs text-gray-500 mt-0.5 flex items-center gap-1.5">
+                <div className="text-xs text-fg-2 mt-0.5 flex items-center gap-1.5">
                   <span aria-hidden>{theme.appearance === 'dark' ? '🌙' : '☀'}</span>
                   <span className="truncate">{familyLabel}</span>
                   {theme.aaContrastVerified && (
@@ -954,15 +954,15 @@ function AppearanceSection({
         </div>
 
         {/* Lightness offset slider */}
-        <div className="px-4 py-3 border-t border-gray-200">
+        <div className="px-4 py-3 border-t border-default">
           <div className="flex items-center justify-between gap-3 mb-2">
             <div className="min-w-0 flex-1">
-              <div className="text-sm text-gray-700">
+              <div className="text-sm text-fg-1">
                 {t('appearanceSection.lightnessOffset', {
                   defaultValue: 'Lightness offset',
                 })}
               </div>
-              <div className="text-xs text-gray-500 mt-0.5">
+              <div className="text-xs text-fg-2 mt-0.5">
                 {t('appearanceSection.lightnessOffsetHint', {
                   defaultValue:
                     'Brightens surfaces and darkens text by the same amount, in percentage points. Useful tweak when you want a softer or sharper feel without picking a new theme.',
@@ -976,15 +976,15 @@ function AppearanceSection({
               className={
                 'text-xs whitespace-nowrap ' +
                 (currentOffset === 0
-                  ? 'text-gray-400 cursor-default'
-                  : 'text-gray-600 hover:text-gray-900')
+                  ? 'text-fg-3 cursor-default'
+                  : 'text-fg-2 hover:text-fg-1')
               }
             >
               {t('appearanceSection.reset', { defaultValue: 'Reset' })}
             </button>
           </div>
           <div className="flex items-center gap-3">
-            <span className="text-xs text-gray-500 w-14 text-end tabular-nums">
+            <span className="text-xs text-fg-2 w-14 text-end tabular-nums">
               {currentOffset > 0 ? '+' : ''}
               {currentOffset}%
             </span>
@@ -998,10 +998,10 @@ function AppearanceSection({
               aria-label={t('appearanceSection.lightnessOffset', {
                 defaultValue: 'Lightness offset',
               })}
-              className="flex-1 accent-gray-900"
+              className="flex-1 accent-fg-1"
             />
           </div>
-          <div className="flex justify-between text-[10px] text-gray-400 mt-1 mx-14">
+          <div className="flex justify-between text-[10px] text-fg-3 mt-1 mx-14">
             <span>-10</span>
             <span>0</span>
             <span>+10</span>
@@ -1012,14 +1012,14 @@ function AppearanceSection({
       {/* Presets row - one-click multi-knob writes. Each preset triggers
        *  a Partial<GlyphSettings> patch (theme + accent + typography +
        *  layout) through onApplyPreset. */}
-      <div className="rounded-lg border border-gray-200 bg-white mb-6">
-        <div className="px-4 py-3 border-b border-gray-200">
-          <div className="text-sm font-medium text-gray-900">{t('appearanceSection.presetsTitle')}</div>
-          <div className="text-xs text-gray-500 mt-0.5">
+      <div className="rounded-lg border border-default bg-surface-0 mb-6">
+        <div className="px-4 py-3 border-b border-default">
+          <div className="text-sm font-medium text-fg-1">{t('appearanceSection.presetsTitle')}</div>
+          <div className="text-xs text-fg-2 mt-0.5">
             {t('appearanceSection.presetsHint')}
           </div>
         </div>
-        <ul className="divide-y divide-gray-200">
+        <ul className="divide-y divide-border-default">
           {presets.map((p) => (
             <li key={p.id}>
               <button
@@ -1028,7 +1028,7 @@ function AppearanceSection({
                   console.info('[glyph settings] preset clicked', { id: p.id })
                   onApplyPreset(p.id)
                 }}
-                className="w-full text-right px-4 py-3 hover:bg-gray-50 transition-colors flex items-start gap-3"
+                className="w-full text-right px-4 py-3 hover:bg-surface-1 transition-colors flex items-start gap-3"
               >
                 <span
                   aria-hidden
@@ -1053,8 +1053,8 @@ function AppearanceSection({
                   }}
                 />
                 <div className="min-w-0 flex-1">
-                  <div className="text-sm font-medium text-gray-900">{p.label}</div>
-                  <div className="text-xs text-gray-500 mt-0.5">{p.description}</div>
+                  <div className="text-sm font-medium text-fg-1">{p.label}</div>
+                  <div className="text-xs text-fg-2 mt-0.5">{p.description}</div>
                 </div>
               </button>
             </li>
@@ -1063,7 +1063,7 @@ function AppearanceSection({
       </div>
 
       {/* Accent color knob - same shape as PR-1. */}
-      <div className="rounded-lg border border-gray-200 bg-white">
+      <div className="rounded-lg border border-default bg-surface-0">
         <SettingRow
           label={t('appearanceSection.accentColor')}
           hint={t('appearanceSection.accentColorHint')}
@@ -1084,8 +1084,8 @@ function AppearanceSection({
                   className={
                     'w-7 h-7 rounded-full border-2 transition-transform ' +
                     (isPicked
-                      ? 'border-gray-900 scale-110'
-                      : 'border-gray-200 hover:scale-105')
+                      ? 'border-fg-1 scale-110'
+                      : 'border-default hover:scale-105')
                   }
                   style={{ backgroundColor: sw }}
                 />
@@ -1099,7 +1099,7 @@ function AppearanceSection({
               value={currentAccent}
               onChange={(e) => setAccent(e.target.value)}
               aria-label={t('appearanceSection.colorPickerAria')}
-              className="h-9 w-12 rounded-md border border-gray-300 cursor-pointer p-0"
+              className="h-9 w-12 rounded-md border border-strong cursor-pointer p-0"
             />
             <input
               type="text"
@@ -1130,11 +1130,11 @@ function AppearanceSection({
                 }
               }}
               placeholder="#3b82f6"
-              className="h-9 flex-1 max-w-[10rem] rounded-md border border-gray-300 px-2 text-sm font-mono focus:outline-none focus:border-gray-500"
+              className="h-9 flex-1 max-w-[10rem] rounded-md border border-strong px-2 text-sm font-mono focus:outline-none focus:border-strong"
             />
             <span
               aria-hidden
-              className="h-9 w-9 rounded-md border border-gray-200"
+              className="h-9 w-9 rounded-md border border-default"
               style={{ backgroundColor: 'var(--glyph-accent)' }}
               title={t('appearanceSection.livePreviewTitle')}
             />
@@ -1142,7 +1142,7 @@ function AppearanceSection({
         </SettingRow>
       </div>
 
-      <p className="text-xs text-gray-400 mt-3 leading-relaxed">
+      <p className="text-xs text-fg-3 mt-3 leading-relaxed">
         {t('appearanceSection.soon')}
       </p>
     </section>
@@ -1181,16 +1181,16 @@ function TypographySection({
       <header className="mb-5">
         <h2
           id="settings-typography-heading"
-          className="text-lg font-semibold text-gray-900"
+          className="text-lg font-semibold text-fg-1"
         >
           {t('typographySection.title')}
         </h2>
-        <p className="text-sm text-gray-500 mt-1">
+        <p className="text-sm text-fg-2 mt-1">
           {t('typographySection.subtitle')}
         </p>
       </header>
 
-      <div className="rounded-lg border border-gray-200 bg-white">
+      <div className="rounded-lg border border-default bg-surface-0">
         <SettingRow
           label={t('typographySection.chatFont')}
           hint={t('typographySection.chatFontHint')}
@@ -1279,7 +1279,7 @@ function TypographySection({
         </SettingRow>
       </div>
 
-      <p className="text-xs text-gray-400 mt-3 leading-relaxed">
+      <p className="text-xs text-fg-3 mt-3 leading-relaxed">
         {t('typographySection.footer')}
       </p>
     </section>
@@ -1301,7 +1301,7 @@ function FontChoice<K extends string>({
 }: FontChoiceProps<K>) {
   const keys = Object.keys(labels) as K[]
   return (
-    <div role="radiogroup" className="inline-flex rounded-md border border-gray-300 overflow-hidden">
+    <div role="radiogroup" className="inline-flex rounded-md border border-strong overflow-hidden">
       {keys.map((k) => {
         const picked = k === value
         return (
@@ -1314,8 +1314,8 @@ function FontChoice<K extends string>({
             className={
               'px-3 py-1.5 text-sm transition-colors ' +
               (picked
-                ? 'bg-gray-900 text-white'
-                : 'bg-white text-gray-700 hover:bg-gray-50')
+                ? 'bg-fg-1 text-white'
+                : 'bg-surface-0 text-fg-1 hover:bg-surface-1')
             }
           >
             {labels[k]}
@@ -1369,12 +1369,12 @@ function NumberStepper({
   )
 
   return (
-    <div className="inline-flex items-stretch rounded-md border border-gray-300 overflow-hidden">
+    <div className="inline-flex items-stretch rounded-md border border-strong overflow-hidden">
       <button
         type="button"
         onClick={() => commit((value - step).toFixed(decimals))}
         disabled={value <= min}
-        className="px-2.5 text-gray-600 hover:bg-gray-50 disabled:text-gray-300 disabled:cursor-default"
+        className="px-2.5 text-fg-2 hover:bg-surface-1 disabled:text-fg-3 disabled:cursor-default"
         aria-label={t('common.decrease')}
       >
         −
@@ -1395,19 +1395,19 @@ function NumberStepper({
             setDraft(value.toFixed(decimals))
           }
         }}
-        className="w-16 text-center text-sm font-mono border-x border-gray-300 focus:outline-none focus:bg-gray-50"
+        className="w-16 text-center text-sm font-mono border-x border-strong focus:outline-none focus:bg-surface-1"
       />
       <button
         type="button"
         onClick={() => commit((value + step).toFixed(decimals))}
         disabled={value >= max}
-        className="px-2.5 text-gray-600 hover:bg-gray-50 disabled:text-gray-300 disabled:cursor-default"
+        className="px-2.5 text-fg-2 hover:bg-surface-1 disabled:text-fg-3 disabled:cursor-default"
         aria-label={t('common.increase')}
       >
         +
       </button>
       {unit && (
-        <span className="px-2 flex items-center text-xs text-gray-500 bg-gray-50 border-r border-gray-300">
+        <span className="px-2 flex items-center text-xs text-fg-2 bg-surface-1 border-r border-strong">
           {unit}
         </span>
       )}
@@ -1442,23 +1442,23 @@ function LayoutSection({ settings, onPatch, defaultLayout }: LayoutSectionProps)
       <header className="mb-5">
         <h2
           id="settings-layout-heading"
-          className="text-lg font-semibold text-gray-900"
+          className="text-lg font-semibold text-fg-1"
         >
           {t('layoutSection.title')}
         </h2>
-        <p className="text-sm text-gray-500 mt-1">
+        <p className="text-sm text-fg-2 mt-1">
           {t('layoutSection.subtitle')}
         </p>
       </header>
 
-      <div className="rounded-lg border border-gray-200 bg-white">
+      <div className="rounded-lg border border-default bg-surface-0">
         <SettingRow
           label={t('layoutSection.density')}
           hint={t('layoutSection.densityHint')}
           resetDisabled={current.density === defaultLayout.density}
           onReset={() => patchLayout({ density: defaultLayout.density })}
         >
-          <div role="radiogroup" className="inline-flex rounded-md border border-gray-300 overflow-hidden">
+          <div role="radiogroup" className="inline-flex rounded-md border border-strong overflow-hidden">
             {(Object.keys(DENSITY_LABELS) as DensityShape[]).map((k) => {
               const picked = k === current.density
               return (
@@ -1472,8 +1472,8 @@ function LayoutSection({ settings, onPatch, defaultLayout }: LayoutSectionProps)
                   className={
                     'px-3 py-1.5 text-sm transition-colors ' +
                     (picked
-                      ? 'bg-gray-900 text-white'
-                      : 'bg-white text-gray-700 hover:bg-gray-50')
+                      ? 'bg-fg-1 text-white'
+                      : 'bg-surface-0 text-fg-1 hover:bg-surface-1')
                   }
                 >
                   {DENSITY_LABELS[k].label}
@@ -1504,7 +1504,7 @@ function LayoutSection({ settings, onPatch, defaultLayout }: LayoutSectionProps)
         </SettingRow>
       </div>
 
-      <p className="text-xs text-gray-400 mt-3 leading-relaxed">
+      <p className="text-xs text-fg-3 mt-3 leading-relaxed">
         {t('layoutSection.soon')}
       </p>
     </section>
@@ -1537,16 +1537,16 @@ function ComposerSection({ settings, onPatch, defaultComposer }: ComposerSection
       <header className="mb-5">
         <h2
           id="settings-composer-heading"
-          className="text-lg font-semibold text-gray-900"
+          className="text-lg font-semibold text-fg-1"
         >
           {t('composerSection.title')}
         </h2>
-        <p className="text-sm text-gray-500 mt-1">
+        <p className="text-sm text-fg-2 mt-1">
           {t('composerSection.subtitle')}
         </p>
       </header>
 
-      <div className="rounded-lg border border-gray-200 bg-white">
+      <div className="rounded-lg border border-default bg-surface-0">
         <SettingRow
           label={t('composerSection.submitOnEnter')}
           hint={t('composerSection.submitOnEnterHint')}
@@ -1563,7 +1563,7 @@ function ComposerSection({ settings, onPatch, defaultComposer }: ComposerSection
         </SettingRow>
       </div>
 
-      <p className="text-xs text-gray-400 mt-3 leading-relaxed">
+      <p className="text-xs text-fg-3 mt-3 leading-relaxed">
         {t('composerSection.soon')}
       </p>
     </section>
@@ -1587,14 +1587,14 @@ function ToggleSwitch({ checked, onChange, label }: ToggleSwitchProps) {
       className={
         'inline-flex items-center gap-2 rounded-full border px-3 py-1 text-sm transition-colors ' +
         (checked
-          ? 'border-gray-900 bg-gray-900 text-white'
-          : 'border-gray-300 bg-white text-gray-700 hover:bg-gray-50')
+          ? 'border-fg-1 bg-fg-1 text-white'
+          : 'border-strong bg-surface-0 text-fg-1 hover:bg-surface-1')
       }
     >
       <span
         aria-hidden
         className={
-          'w-2.5 h-2.5 rounded-full ' + (checked ? 'bg-white' : 'bg-gray-300')
+          'w-2.5 h-2.5 rounded-full ' + (checked ? 'bg-surface-0' : 'bg-border-strong')
         }
       />
       {label}
@@ -1655,28 +1655,28 @@ function DiagnosticsSection({
       <header className="mb-5">
         <h2
           id="settings-diagnostics-heading"
-          className="text-lg font-semibold text-gray-900"
+          className="text-lg font-semibold text-fg-1"
         >
           {t('diagnostics.title')}
         </h2>
-        <p className="text-sm text-gray-500 mt-1">
+        <p className="text-sm text-fg-2 mt-1">
           {t('diagnostics.subtitle')}
         </p>
       </header>
 
-      <dl className="rounded-lg border border-gray-200 bg-white divide-y divide-gray-200">
+      <dl className="rounded-lg border border-default bg-surface-0 divide-y divide-border-default">
         <div className="px-4 py-3 flex items-baseline justify-between gap-4">
-          <dt className="text-sm text-gray-700">{t('diagnostics.schemaVersion')}</dt>
-          <dd className="text-sm font-mono text-gray-900" dir="ltr">
+          <dt className="text-sm text-fg-1">{t('diagnostics.schemaVersion')}</dt>
+          <dd className="text-sm font-mono text-fg-1" dir="ltr">
             {settings.schemaVersion}
           </dd>
         </div>
         <div className="px-4 py-3 flex items-baseline justify-between gap-4">
-          <dt className="text-sm text-gray-700">{t('diagnostics.settingsFile')}</dt>
-          <dd className="text-xs font-mono text-gray-500" dir="ltr">
+          <dt className="text-sm text-fg-1">{t('diagnostics.settingsFile')}</dt>
+          <dd className="text-xs font-mono text-fg-2" dir="ltr">
             glyph-settings.json
             <br />
-            <span className="text-gray-400">
+            <span className="text-fg-3">
               app_local_data_dir
             </span>
           </dd>
@@ -1696,7 +1696,7 @@ function DiagnosticsSection({
               'text-xs px-3 py-1.5 rounded-md border transition-colors ' +
               (resetPending
                 ? 'border-red-300 bg-red-100 text-red-900 hover:bg-red-200'
-                : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-100')
+                : 'border-amber-300 bg-surface-0 text-amber-900 hover:bg-amber-100')
             }
           >
             {resetPending ? t('diagnostics.resetConfirm') : t('diagnostics.resetAction')}
@@ -1730,14 +1730,14 @@ function DiagnosticsSection({
         )}
       </div>
 
-      <div className="mt-6 rounded-lg border border-gray-200 bg-gray-50 p-4">
-        <h3 className="text-sm font-semibold text-gray-900">{t('diagnostics.rescueTitle')}</h3>
-        <p className="text-xs text-gray-700 mt-1 leading-relaxed">
+      <div className="mt-6 rounded-lg border border-default bg-surface-1 p-4">
+        <h3 className="text-sm font-semibold text-fg-1">{t('diagnostics.rescueTitle')}</h3>
+        <p className="text-xs text-fg-1 mt-1 leading-relaxed">
           {t('diagnostics.rescueBody')}
         </p>
         <pre
           dir="ltr"
-          className="mt-2 text-xs font-mono bg-gray-900 text-gray-100 rounded-md p-3 overflow-x-auto"
+          className="mt-2 text-xs font-mono bg-fg-1 text-surface-0 rounded-md p-3 overflow-x-auto"
         >
 {`glyph --reset-settings`}
         </pre>
@@ -2276,8 +2276,8 @@ function AccountsSection() {
   return (
     <section className="flex flex-col gap-4">
       <header>
-        <h2 className="text-base font-semibold text-gray-900">{t('accounts.title')}</h2>
-        <p className="mt-1 text-xs text-gray-500">{t('accounts.subtitle')}</p>
+        <h2 className="text-base font-semibold text-fg-1">{t('accounts.title')}</h2>
+        <p className="mt-1 text-xs text-fg-2">{t('accounts.subtitle')}</p>
       </header>
 
       {loadError && (
@@ -2287,7 +2287,7 @@ function AccountsSection() {
       )}
 
       {file && file.accounts.length === 0 && (
-        <p className="text-sm text-gray-500">{t('accounts.empty')}</p>
+        <p className="text-sm text-fg-2">{t('accounts.empty')}</p>
       )}
 
       {file && file.accounts.length > 0 && (
@@ -2302,7 +2302,7 @@ function AccountsSection() {
                   ? t('accounts.statusLoggedOut')
                   : t('accounts.statusUnknown')
             const statusColor =
-              status === true ? 'text-emerald-600' : status === false ? 'text-amber-600' : 'text-gray-500'
+              status === true ? 'text-emerald-600' : status === false ? 'text-amber-600' : 'text-fg-2'
             // Identity tagline: prefer email (ground truth from the CLI),
             // fall back to label if we haven't refreshed yet. The label
             // alone wasn't enough — auto-named "Account 1" tells the user
@@ -2317,7 +2317,7 @@ function AccountsSection() {
                 // glance — no squinting at a tiny 3px dot. Matches the
                 // PR4 per-tab indicator visual language so the stripe
                 // here is a preview of what the tab will look like.
-                className="rounded-lg border border-gray-200 bg-white shadow-sm overflow-hidden relative"
+                className="rounded-lg border border-default bg-surface-0 shadow-sm overflow-hidden relative"
                 style={{ borderInlineStart: `4px solid ${acct.color}` }}
               >
                 {/* Identity row: label (never truncates), DEFAULT pill,
@@ -2337,7 +2337,7 @@ function AccountsSection() {
                           colorPickingId === acct.id ? null : acct.id,
                         )
                       }
-                      className="w-5 h-5 rounded-full border border-gray-300 hover:border-gray-500 shrink-0"
+                      className="w-5 h-5 rounded-full border border-strong hover:border-strong shrink-0"
                       style={{ backgroundColor: acct.color }}
                       title={t('accounts.colorTitle')}
                       aria-label={t('accounts.colorTitle')}
@@ -2362,7 +2362,7 @@ function AccountsSection() {
                         }}
                         dir="auto"
                         autoFocus
-                        className="text-sm font-semibold text-gray-900 bg-white border border-gray-400 rounded px-1.5 py-0.5 focus:outline-none focus:border-gray-700"
+                        className="text-sm font-semibold text-fg-1 bg-surface-0 border border-strong rounded px-1.5 py-0.5 focus:outline-none focus:border-strong"
                       />
                     ) : (
                       <button
@@ -2370,7 +2370,7 @@ function AccountsSection() {
                         onClick={() =>
                           setRenaming({ id: acct.id, label: acct.label })
                         }
-                        className="text-sm font-semibold text-gray-900 hover:bg-gray-100 rounded px-1.5 py-0.5 -mx-1.5 -my-0.5"
+                        className="text-sm font-semibold text-fg-1 hover:bg-surface-2 rounded px-1.5 py-0.5 -mx-1.5 -my-0.5"
                         title={t('accounts.renameTitle')}
                         dir="auto"
                       >
@@ -2378,7 +2378,7 @@ function AccountsSection() {
                       </button>
                     )}
                     {isDefault && (
-                      <span className="text-[10px] uppercase tracking-wider rounded bg-gray-900 text-white px-1.5 py-0.5">
+                      <span className="text-[10px] uppercase tracking-wider rounded bg-fg-1 text-white px-1.5 py-0.5">
                         {t('accounts.defaultBadge')}
                       </span>
                     )}
@@ -2387,12 +2387,12 @@ function AccountsSection() {
                     </span>
                   </div>
                   {tagline && (
-                    <div className="text-xs text-gray-600 flex items-baseline gap-1.5 flex-wrap" dir="ltr">
+                    <div className="text-xs text-fg-2 flex items-baseline gap-1.5 flex-wrap" dir="ltr">
                       <span className="break-all">{tagline}</span>
                       {subBadge && (
                         <>
-                          <span className="text-gray-400">·</span>
-                          <span className="text-gray-500">{subBadge}</span>
+                          <span className="text-fg-3">·</span>
+                          <span className="text-fg-2">{subBadge}</span>
                         </>
                       )}
                     </div>
@@ -2401,12 +2401,12 @@ function AccountsSection() {
                 {/* Actions row: smaller, right-aligned, with a divider
                  *  above so they read as secondary chrome and don't
                  *  compete with the identity above. */}
-                <div className="px-3 py-2 border-t border-gray-100 flex items-center justify-end gap-1 flex-wrap">
+                <div className="px-3 py-2 border-t border-default flex items-center justify-end gap-1 flex-wrap">
                   {!isDefault && (
                     <button
                       type="button"
                       onClick={() => void setDefault(acct)}
-                      className="text-xs px-2 py-1 rounded text-gray-700 hover:bg-gray-100 whitespace-nowrap"
+                      className="text-xs px-2 py-1 rounded text-fg-1 hover:bg-surface-2 whitespace-nowrap"
                       title={t('accounts.setDefault')}
                     >
                       {t('accounts.setDefault')}
@@ -2416,7 +2416,7 @@ function AccountsSection() {
                     type="button"
                     onClick={() => void refresh(acct)}
                     disabled={refreshingId === acct.id}
-                    className="text-xs px-2 py-1 rounded text-gray-700 hover:bg-gray-100 disabled:opacity-50 whitespace-nowrap"
+                    className="text-xs px-2 py-1 rounded text-fg-1 hover:bg-surface-2 disabled:opacity-50 whitespace-nowrap"
                     title={t('accounts.refresh')}
                   >
                     {refreshingId === acct.id ? '…' : t('accounts.refresh')}
@@ -2437,7 +2437,7 @@ function AccountsSection() {
                         console.error('[glyph account] open_settings_file failed', e)
                       }
                     }}
-                    className="text-xs px-2 py-1 rounded text-gray-700 hover:bg-gray-100 whitespace-nowrap"
+                    className="text-xs px-2 py-1 rounded text-fg-1 hover:bg-surface-2 whitespace-nowrap"
                     title={t('accounts.editSettingsTitle')}
                   >
                     {t('accounts.editSettings')}
@@ -2452,8 +2452,8 @@ function AccountsSection() {
                   </button>
                 </div>
                 {colorPickingId === acct.id && (
-                  <div className="px-3 py-3 border-t border-gray-100 bg-gray-50">
-                    <div className="text-[11px] text-gray-600 mb-2">
+                  <div className="px-3 py-3 border-t border-default bg-surface-1">
+                    <div className="text-[11px] text-fg-2 mb-2">
                       {t('accounts.colorPickerHint')}
                     </div>
                     <div className="flex items-center gap-2 flex-wrap">
@@ -2468,8 +2468,8 @@ function AccountsSection() {
                             className={
                               'w-6 h-6 rounded-full border transition-transform ' +
                               (isCurrent
-                                ? 'border-gray-900 ring-2 ring-offset-1 ring-gray-900 cursor-default'
-                                : 'border-gray-300 hover:border-gray-700 hover:scale-110')
+                                ? 'border-fg-1 ring-2 ring-offset-1 ring-fg-1 cursor-default'
+                                : 'border-strong hover:border-strong hover:scale-110')
                             }
                             style={{ backgroundColor: c }}
                             title={c}
@@ -2481,7 +2481,7 @@ function AccountsSection() {
                       <button
                         type="button"
                         onClick={() => setColorPickingId(null)}
-                        className="ms-auto text-xs px-2 py-1 rounded text-gray-600 hover:bg-gray-100"
+                        className="ms-auto text-xs px-2 py-1 rounded text-fg-2 hover:bg-surface-2"
                       >
                         {t('accounts.cancel')}
                       </button>
@@ -2498,7 +2498,7 @@ function AccountsSection() {
         <button
           type="button"
           onClick={startAdd}
-          className="px-3 py-1.5 rounded bg-gray-900 text-white text-sm hover:bg-gray-800"
+          className="px-3 py-1.5 rounded bg-fg-1 text-white text-sm hover:bg-fg-1"
         >
           + {t('accounts.addButton')}
         </button>
@@ -2507,17 +2507,17 @@ function AccountsSection() {
       {/* ── Add account modal ── */}
       {add.kind === 'form' && (
         <div className="fixed inset-0 z-40 bg-black/40 flex items-center justify-center p-4">
-          <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-4">
-            <h3 className="text-base font-semibold text-gray-900">{t('accounts.addTitle')}</h3>
+          <div className="bg-surface-0 rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-4">
+            <h3 className="text-base font-semibold text-fg-1">{t('accounts.addTitle')}</h3>
             <label className="flex flex-col gap-1 text-sm">
-              <span className="text-gray-700">{t('accounts.labelField')}</span>
+              <span className="text-fg-1">{t('accounts.labelField')}</span>
               <input
                 type="text"
                 value={add.label}
                 onChange={(e) => setAdd({ ...add, label: e.target.value })}
                 placeholder={t('accounts.labelPlaceholder')}
                 dir="auto"
-                className="rounded border border-gray-300 px-2 py-1.5 text-sm focus:outline-none focus:border-gray-500"
+                className="rounded border border-strong px-2 py-1.5 text-sm focus:outline-none focus:border-strong"
                 autoFocus
               />
             </label>
@@ -2528,12 +2528,12 @@ function AccountsSection() {
                 className={
                   'text-start rounded border px-3 py-2 ' +
                   (add.mode === 'claudeai'
-                    ? 'border-gray-900 bg-gray-50'
-                    : 'border-gray-200 hover:bg-gray-50')
+                    ? 'border-fg-1 bg-surface-1'
+                    : 'border-default hover:bg-surface-1')
                 }
               >
                 <div className="text-sm font-medium">{t('accounts.modeClaudeai')}</div>
-                <div className="text-xs text-gray-500 mt-0.5">{t('accounts.modeClaudeaiHint')}</div>
+                <div className="text-xs text-fg-2 mt-0.5">{t('accounts.modeClaudeaiHint')}</div>
               </button>
               <button
                 type="button"
@@ -2541,26 +2541,26 @@ function AccountsSection() {
                 className={
                   'text-start rounded border px-3 py-2 ' +
                   (add.mode === 'console'
-                    ? 'border-gray-900 bg-gray-50'
-                    : 'border-gray-200 hover:bg-gray-50')
+                    ? 'border-fg-1 bg-surface-1'
+                    : 'border-default hover:bg-surface-1')
                 }
               >
                 <div className="text-sm font-medium">{t('accounts.modeConsole')}</div>
-                <div className="text-xs text-gray-500 mt-0.5">{t('accounts.modeConsoleHint')}</div>
+                <div className="text-xs text-fg-2 mt-0.5">{t('accounts.modeConsoleHint')}</div>
               </button>
             </div>
             <div className="flex items-center justify-end gap-2 mt-2">
               <button
                 type="button"
                 onClick={() => setAdd({ kind: 'closed' })}
-                className="px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 rounded"
+                className="px-3 py-1.5 text-sm text-fg-1 hover:bg-surface-2 rounded"
               >
                 {t('accounts.cancel')}
               </button>
               <button
                 type="button"
                 onClick={() => void submitAdd()}
-                className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white hover:bg-gray-800"
+                className="px-3 py-1.5 text-sm rounded bg-fg-1 text-white hover:bg-fg-1"
               >
                 {t('accounts.addContinue')}
               </button>
@@ -2580,23 +2580,23 @@ function AccountsSection() {
       {/* ── Login in flight: shows OAuth URL + cancel ── */}
       {login && (
         <div className="fixed inset-0 z-40 bg-black/40 flex items-center justify-center p-4">
-          <div className="bg-white rounded-lg shadow-xl max-w-lg w-full p-5 flex flex-col gap-4">
-            <h3 className="text-base font-semibold text-gray-900">
+          <div className="bg-surface-0 rounded-lg shadow-xl max-w-lg w-full p-5 flex flex-col gap-4">
+            <h3 className="text-base font-semibold text-fg-1">
               {login.label}
             </h3>
             {login.error ? (
               <p className="text-sm text-red-600">{t('accounts.loginFail')}{login.error}</p>
             ) : login.url ? (
               <>
-                <p className="text-sm text-gray-700">{t('accounts.loginUrlPrompt')}</p>
-                <code className="text-xs bg-gray-100 rounded p-2 break-all" dir="ltr">
+                <p className="text-sm text-fg-1">{t('accounts.loginUrlPrompt')}</p>
+                <code className="text-xs bg-surface-2 rounded p-2 break-all" dir="ltr">
                   {login.url}
                 </code>
                 <div className="flex items-center justify-end gap-2">
                   <button
                     type="button"
                     onClick={() => void copyUrl(login.url!)}
-                    className="px-3 py-1.5 text-sm rounded border border-gray-300 hover:bg-gray-50"
+                    className="px-3 py-1.5 text-sm rounded border border-strong hover:bg-surface-1"
                   >
                     {t('accounts.copyUrl')}
                   </button>
@@ -2611,7 +2611,7 @@ function AccountsSection() {
               </>
             ) : (
               <>
-                <p className="text-sm text-gray-700">{t('accounts.loginOpening')}</p>
+                <p className="text-sm text-fg-1">{t('accounts.loginOpening')}</p>
                 <div className="flex items-center justify-end">
                   <button
                     type="button"
@@ -2630,14 +2630,14 @@ function AccountsSection() {
       {/* ── Remove confirm modal ── */}
       {remove && (
         <div className="fixed inset-0 z-40 bg-black/40 flex items-center justify-center p-4">
-          <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-3">
-            <h3 className="text-base font-semibold text-gray-900">
+          <div className="bg-surface-0 rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-3">
+            <h3 className="text-base font-semibold text-fg-1">
               {t('accounts.removeConfirmTitle')}<span dir="auto">{remove.account.label}</span>?
             </h3>
             {remove.in_use ? (
               <>
-                <p className="text-sm text-gray-700">{t('accounts.removeConfirmBodyInUse')}</p>
-                <ul className="text-sm text-gray-800 max-h-48 overflow-y-auto rounded border border-gray-200 divide-y divide-gray-100">
+                <p className="text-sm text-fg-1">{t('accounts.removeConfirmBodyInUse')}</p>
+                <ul className="text-sm text-fg-1 max-h-48 overflow-y-auto rounded border border-default divide-y divide-border-default">
                   {remove.in_use.sessions.slice(0, 30).map((s) => (
                     <li
                       key={`${s.window_label}:${s.uid}`}
@@ -2647,7 +2647,7 @@ function AccountsSection() {
                         {s.title}
                       </span>
                       <span
-                        className="text-[10px] text-gray-400 whitespace-nowrap"
+                        className="text-[10px] text-fg-3 whitespace-nowrap"
                         dir="ltr"
                       >
                         {s.window_label === 'main' ? t('accounts.windowMain') : t('accounts.windowPopout')}
@@ -2655,7 +2655,7 @@ function AccountsSection() {
                       <button
                         type="button"
                         onClick={() => void requestCloseOne(s.window_label, s.uid)}
-                        className="w-5 h-5 flex items-center justify-center rounded text-gray-400 hover:text-red-600 hover:bg-red-50"
+                        className="w-5 h-5 flex items-center justify-center rounded text-fg-3 hover:text-red-600 hover:bg-red-50"
                         title={t('accounts.closeOne')}
                         aria-label={t('accounts.closeOne')}
                       >
@@ -2664,19 +2664,19 @@ function AccountsSection() {
                     </li>
                   ))}
                   {remove.in_use.sessions.length > 30 && (
-                    <li className="px-3 py-1.5 text-xs text-gray-500">
+                    <li className="px-3 py-1.5 text-xs text-fg-2">
                       + {remove.in_use.sessions.length - 30} {t('accounts.moreSessions')}
                     </li>
                   )}
                 </ul>
                 {remove.in_use.archived_count > 0 && (
-                  <p className="text-xs text-gray-500">
+                  <p className="text-xs text-fg-2">
                     {t('accounts.archivedNote', { count: remove.in_use.archived_count })}
                   </p>
                 )}
               </>
             ) : (
-              <p className="text-sm text-gray-700">{t('accounts.removeConfirmBodyEmpty')}</p>
+              <p className="text-sm text-fg-1">{t('accounts.removeConfirmBodyEmpty')}</p>
             )}
             <div className="flex items-center justify-end gap-2 mt-2">
               {remove.in_use && remove.in_use.sessions.length > 1 && (
@@ -2691,7 +2691,7 @@ function AccountsSection() {
               <button
                 type="button"
                 onClick={() => setRemove(null)}
-                className="px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 rounded"
+                className="px-3 py-1.5 text-sm text-fg-1 hover:bg-surface-2 rounded"
                 autoFocus
               >
                 {t('accounts.cancel')}
@@ -2720,10 +2720,10 @@ function AccountsToSGate({ onCancel, onAccept }: { onCancel: () => void; onAccep
   const ready = okHuman && okAuth
   return (
     <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
-      <div className="bg-white rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-4">
-        <h3 className="text-base font-semibold text-gray-900">{t('accounts.tosTitle')}</h3>
-        <p className="text-sm text-gray-700">{t('accounts.tosBody1')}</p>
-        <label className="flex items-start gap-2 text-sm text-gray-800">
+      <div className="bg-surface-0 rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-4">
+        <h3 className="text-base font-semibold text-fg-1">{t('accounts.tosTitle')}</h3>
+        <p className="text-sm text-fg-1">{t('accounts.tosBody1')}</p>
+        <label className="flex items-start gap-2 text-sm text-fg-1">
           <input
             type="checkbox"
             checked={okHuman}
@@ -2732,7 +2732,7 @@ function AccountsToSGate({ onCancel, onAccept }: { onCancel: () => void; onAccep
           />
           <span>{t('accounts.tosCheckHuman')}</span>
         </label>
-        <label className="flex items-start gap-2 text-sm text-gray-800">
+        <label className="flex items-start gap-2 text-sm text-fg-1">
           <input
             type="checkbox"
             checked={okAuth}
@@ -2741,13 +2741,13 @@ function AccountsToSGate({ onCancel, onAccept }: { onCancel: () => void; onAccep
           />
           <span>{t('accounts.tosCheckAuthorized')}</span>
         </label>
-        <p className="text-xs text-gray-500">{t('accounts.tosFoot')}</p>
+        <p className="text-xs text-fg-2">{t('accounts.tosFoot')}</p>
         <div className="flex items-center justify-end gap-2 mt-2">
           <button
             type="button"
             onClick={onCancel}
             autoFocus
-            className="px-3 py-1.5 text-sm text-gray-700 hover:bg-gray-100 rounded"
+            className="px-3 py-1.5 text-sm text-fg-1 hover:bg-surface-2 rounded"
           >
             {t('accounts.tosCancel')}
           </button>
@@ -2755,7 +2755,7 @@ function AccountsToSGate({ onCancel, onAccept }: { onCancel: () => void; onAccep
             type="button"
             onClick={onAccept}
             disabled={!ready}
-            className="px-3 py-1.5 text-sm rounded bg-gray-900 text-white hover:bg-gray-800 disabled:opacity-40 disabled:cursor-not-allowed"
+            className="px-3 py-1.5 text-sm rounded bg-fg-1 text-white hover:bg-fg-1 disabled:opacity-40 disabled:cursor-not-allowed"
           >
             {t('accounts.tosConfirm')}
           </button>
@@ -2801,16 +2801,16 @@ function DefaultsSection({
       <header className="mb-5">
         <h2
           id="settings-defaults-heading"
-          className="text-lg font-semibold text-gray-900"
+          className="text-lg font-semibold text-fg-1"
         >
           {t('defaultsSection.title')}
         </h2>
-        <p className="text-sm text-gray-500 mt-1">
+        <p className="text-sm text-fg-2 mt-1">
           {t('defaultsSection.subtitle')}
         </p>
       </header>
 
-      <div className="rounded-lg border border-gray-200 bg-white">
+      <div className="rounded-lg border border-default bg-surface-0">
         <SettingRow
           label={t('defaultsSection.model')}
           hint={t('defaultsSection.modelHint')}
@@ -2829,9 +2829,9 @@ function DefaultsSection({
             // via the OS dropdown widget. colorScheme: 'light dark'
             // tells the browser to use proper system rendering in both
             // modes, fixing the gray-on-near-black unreadable state.
-            // bg-white/text-gray-900 on the select itself flips via
+            // bg-surface-0/text-fg-1 on the select itself flips via
             // index.css's .dark var override.
-            className="rounded-md border border-gray-300 bg-white text-gray-900 px-2 py-1.5 text-sm focus:outline-none focus:border-gray-500"
+            className="rounded-md border border-strong bg-surface-0 text-fg-1 px-2 py-1.5 text-sm focus:outline-none focus:border-strong"
             style={{ colorScheme: 'light dark' }}
           >
             {modelOptions.map((opt) => (
@@ -2873,9 +2873,9 @@ function DefaultsSection({
             // via the OS dropdown widget. colorScheme: 'light dark'
             // tells the browser to use proper system rendering in both
             // modes, fixing the gray-on-near-black unreadable state.
-            // bg-white/text-gray-900 on the select itself flips via
+            // bg-surface-0/text-fg-1 on the select itself flips via
             // index.css's .dark var override.
-            className="rounded-md border border-gray-300 bg-white text-gray-900 px-2 py-1.5 text-sm focus:outline-none focus:border-gray-500"
+            className="rounded-md border border-strong bg-surface-0 text-fg-1 px-2 py-1.5 text-sm focus:outline-none focus:border-strong"
             style={{ colorScheme: 'light dark' }}
           >
             {(Object.keys(SESSION_PERMISSION_LABELS) as SessionPermissionShape[]).map(
@@ -2905,9 +2905,9 @@ function DefaultsSection({
             // via the OS dropdown widget. colorScheme: 'light dark'
             // tells the browser to use proper system rendering in both
             // modes, fixing the gray-on-near-black unreadable state.
-            // bg-white/text-gray-900 on the select itself flips via
+            // bg-surface-0/text-fg-1 on the select itself flips via
             // index.css's .dark var override.
-            className="rounded-md border border-gray-300 bg-white text-gray-900 px-2 py-1.5 text-sm focus:outline-none focus:border-gray-500"
+            className="rounded-md border border-strong bg-surface-0 text-fg-1 px-2 py-1.5 text-sm focus:outline-none focus:border-strong"
             style={{ colorScheme: 'light dark' }}
           >
             {(Object.keys(SESSION_EFFORT_LABELS) as SessionEffortShape[]).map(
@@ -2949,15 +2949,15 @@ function CodeViewerSection({
       <header className="mb-5">
         <h2
           id="settings-codeviewer-heading"
-          className="text-lg font-semibold text-gray-900"
+          className="text-lg font-semibold text-fg-1"
         >
           {t('codeViewerSection.title')}
         </h2>
-        <p className="text-sm text-gray-500 mt-1">
+        <p className="text-sm text-fg-2 mt-1">
           {t('codeViewerSection.subtitle')}
         </p>
       </header>
-      <div className="rounded-lg border border-gray-200 bg-white">
+      <div className="rounded-lg border border-default bg-surface-0">
         <SettingRow
           label={t('codeViewerSection.theme')}
           hint={t('codeViewerSection.themeHint')}
@@ -2974,9 +2974,9 @@ function CodeViewerSection({
             // via the OS dropdown widget. colorScheme: 'light dark'
             // tells the browser to use proper system rendering in both
             // modes, fixing the gray-on-near-black unreadable state.
-            // bg-white/text-gray-900 on the select itself flips via
+            // bg-surface-0/text-fg-1 on the select itself flips via
             // index.css's .dark var override.
-            className="rounded-md border border-gray-300 bg-white text-gray-900 px-2 py-1.5 text-sm focus:outline-none focus:border-gray-500"
+            className="rounded-md border border-strong bg-surface-0 text-fg-1 px-2 py-1.5 text-sm focus:outline-none focus:border-strong"
             style={{ colorScheme: 'light dark' }}
           >
             {(Object.keys(CODE_VIEWER_THEME_LABELS) as CodeViewerThemeShape[]).map(
@@ -3073,15 +3073,15 @@ function WindowSection({
       <header className="mb-5">
         <h2
           id="settings-window-heading"
-          className="text-lg font-semibold text-gray-900"
+          className="text-lg font-semibold text-fg-1"
         >
           {t('windowSection.title')}
         </h2>
-        <p className="text-sm text-gray-500 mt-1">
+        <p className="text-sm text-fg-2 mt-1">
           {t('windowSection.subtitle')}
         </p>
       </header>
-      <div className="rounded-lg border border-gray-200 bg-white">
+      <div className="rounded-lg border border-default bg-surface-0">
         <SettingRow
           label={t('windowSection.alwaysOnTop')}
           hint={t('windowSection.alwaysOnTopHint')}
@@ -3297,11 +3297,11 @@ function KeybindingsSection({
         <div>
           <h2
             id="settings-keybindings-heading"
-            className="text-lg font-semibold text-gray-900"
+            className="text-lg font-semibold text-fg-1"
           >
             {t('keybindingsSection.title')}
           </h2>
-          <p className="text-sm text-gray-500 mt-1">
+          <p className="text-sm text-fg-2 mt-1">
             {t('keybindingsSection.subtitle')}
           </p>
         </div>
@@ -3312,8 +3312,8 @@ function KeybindingsSection({
           className={
             'text-xs px-3 py-1.5 rounded-md border transition-colors shrink-0 ' +
             (hasAnyOverride
-              ? 'border-gray-300 text-gray-700 hover:bg-gray-50 hover:text-gray-900'
-              : 'border-gray-200 text-gray-300 cursor-default')
+              ? 'border-strong text-fg-1 hover:bg-surface-1 hover:text-fg-1'
+              : 'border-default text-fg-3 cursor-default')
           }
           title={t('keybindingsSection.resetAllTitle')}
         >
@@ -3321,7 +3321,7 @@ function KeybindingsSection({
         </button>
       </header>
 
-      <div className="rounded-lg border border-gray-200 bg-white divide-y divide-gray-200">
+      <div className="rounded-lg border border-default bg-surface-0 divide-y divide-border-default">
         {actions.map((a) => {
           const current = effectiveChordLocal(a.id, keybindings, a.defaultChord)
           const isCustom = current !== a.defaultChord
@@ -3347,7 +3347,7 @@ function KeybindingsSection({
           return (
             <div key={a.id} className="px-4 py-3">
               <div className="flex items-center justify-between gap-3">
-                <div className="text-sm text-gray-700 min-w-0">{a.label}</div>
+                <div className="text-sm text-fg-1 min-w-0">{a.label}</div>
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
@@ -3374,7 +3374,7 @@ function KeybindingsSection({
                         ? 'bg-amber-100 border-amber-400 text-amber-900 animate-pulse'
                         : isCustom
                         ? 'bg-blue-50 border-blue-300 text-blue-900 hover:bg-blue-100'
-                        : 'bg-gray-100 border-gray-200 text-gray-800 hover:bg-gray-200')
+                        : 'bg-surface-2 border-default text-fg-1 hover:bg-surface-3')
                     }
                     title={
                       isCapturing
@@ -3391,8 +3391,8 @@ function KeybindingsSection({
                     className={
                       'text-xs px-2 py-1 rounded-md border transition-colors ' +
                       (isCustom
-                        ? 'border-gray-300 text-gray-600 hover:bg-gray-50 hover:text-gray-900'
-                        : 'border-gray-200 text-gray-300 cursor-default')
+                        ? 'border-strong text-fg-2 hover:bg-surface-1 hover:text-fg-1'
+                        : 'border-default text-fg-3 cursor-default')
                     }
                     title={t('keybindingsSection.defaultTitle')}
                   >
@@ -3425,17 +3425,17 @@ function KeybindingsSection({
        *      depend on cursor position semantics inside the textarea.
        *      Enter behavior is toggleable via Settings > תיבת כתיבה. */}
       <header className="mt-8 mb-3">
-        <h3 className="text-sm font-semibold text-gray-900">
+        <h3 className="text-sm font-semibold text-fg-1">
           {t('keybindingsSection.fixedTitle')}
         </h3>
-        <p className="text-xs text-gray-500 mt-1">
+        <p className="text-xs text-fg-2 mt-1">
           {t('keybindingsSection.fixedIntro')}
         </p>
       </header>
-      <div className="rounded-lg border border-gray-200 bg-gray-50 divide-y divide-gray-200">
+      <div className="rounded-lg border border-default bg-surface-1 divide-y divide-border-default">
         {fixedGroups.map((group) => (
           <div key={group.title} className="px-4 py-3">
-            <h4 className="text-xs font-semibold text-gray-700 mb-2">
+            <h4 className="text-xs font-semibold text-fg-1 mb-2">
               {group.title}
             </h4>
             <dl className="space-y-1.5">
@@ -3444,10 +3444,10 @@ function KeybindingsSection({
                   key={`${group.title}-${it.action}-${it.keys}`}
                   className="flex items-baseline justify-between gap-3"
                 >
-                  <dt className="text-sm text-gray-700">{it.action}</dt>
+                  <dt className="text-sm text-fg-1">{it.action}</dt>
                   <dd
                     dir="ltr"
-                    className="text-xs font-mono bg-white border border-gray-200 rounded px-1.5 py-0.5 text-gray-800 shrink-0"
+                    className="text-xs font-mono bg-surface-0 border border-default rounded px-1.5 py-0.5 text-fg-1 shrink-0"
                   >
                     {it.keys}
                   </dd>

@@ -64,8 +64,10 @@ const FIELD_BADGE: Record<SearchField, { label: string; classes: string }> = {
   },
   assistant: {
     label: 'Claude',
-    classes:
-      'bg-gray-100 text-gray-700 dark:bg-gray-200/60 dark:text-gray-900',
+    // PR1b codemod: bg-gray-100/text-gray-700 + dark variants -> the
+    // semantic class layer auto-flips per theme so the dark: override
+    // becomes redundant.
+    classes: 'bg-surface-2 text-fg-1',
   },
   thinking: {
     label: 'חשיבה',
@@ -74,8 +76,7 @@ const FIELD_BADGE: Record<SearchField, { label: string; classes: string }> = {
   },
   notice: {
     label: 'הודעה',
-    classes:
-      'bg-gray-100 text-gray-600 dark:bg-gray-200/60 dark:text-gray-900',
+    classes: 'bg-surface-2 text-fg-2',
   },
   'tool.name': {
     label: 'כלי',
@@ -129,7 +130,7 @@ const FIELD_BADGE: Record<SearchField, { label: string; classes: string }> = {
 function togglePillClass(active: boolean): string {
   return active
     ? 'bg-sky-100 text-sky-700 border-sky-300 dark:bg-sky-900/50 dark:text-sky-200 dark:border-sky-700'
-    : 'bg-white text-gray-500 border-gray-200 hover:text-gray-700 hover:border-gray-300'
+    : 'bg-surface-0 text-fg-2 border-default hover:text-fg-1 hover:border-strong'
 }
 
 export function FindBar({
@@ -179,7 +180,7 @@ export function FindBar({
       ? 'text-amber-600 dark:text-amber-400'
       : totalCount === 0 && query
       ? 'text-amber-600 dark:text-amber-400'
-      : 'text-gray-500'
+      : 'text-fg-2'
 
   // Keep the peek dropdown's active row in view as the user navigates.
   const peekListRef = useRef<HTMLDivElement>(null)
@@ -241,7 +242,7 @@ export function FindBar({
     <div
       role="search"
       aria-label="חיפוש בשיחה"
-      className="border-b border-gray-200 bg-white shadow-sm"
+      className="border-b border-default bg-surface-0 shadow-sm"
     >
       {/* Main bar row. RTL: input on the right (start), arrows + toggles +
           close on the left (end). 44 px height keeps it slim. */}
@@ -259,14 +260,14 @@ export function FindBar({
           // saturated sky-500/40 in dark so the focused border reads
           // clearly against the dark surface. Without the dark variant,
           // the pale sky-200 ring nearly disappears on a dark page.
-          className="flex-1 min-w-0 px-3 py-1.5 text-sm bg-white border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-200 dark:focus:ring-sky-500/40 focus:border-sky-400 dark:focus:border-sky-500 placeholder:text-gray-400 dark:placeholder:text-gray-500"
+          className="flex-1 min-w-0 px-3 py-1.5 text-sm bg-surface-0 border border-default rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-200 dark:focus:ring-sky-500/40 focus:border-sky-400 dark:focus:border-sky-500 placeholder:text-fg-3"
         />
 
         <button
           type="button"
           onClick={onPeekToggle}
           disabled={totalCount === 0}
-          className={`shrink-0 w-7 h-7 inline-flex items-center justify-center rounded-md text-gray-500 hover:bg-gray-100 disabled:opacity-30 disabled:hover:bg-transparent transition-colors`}
+          className={`shrink-0 w-7 h-7 inline-flex items-center justify-center rounded-md text-fg-2 hover:bg-surface-2 disabled:opacity-30 disabled:hover:bg-transparent transition-colors`}
           title={peekOpen ? 'הסתר את רשימת התוצאות' : 'הצג את כל התוצאות'}
           aria-label="הצג את כל התוצאות"
           aria-expanded={peekOpen}
@@ -294,7 +295,7 @@ export function FindBar({
             type="button"
             onClick={() => onAdvance('prev')}
             disabled={totalCount === 0}
-            className="w-7 h-7 inline-flex items-center justify-center rounded-md text-gray-500 hover:bg-gray-100 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
+            className="w-7 h-7 inline-flex items-center justify-center rounded-md text-fg-2 hover:bg-surface-2 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
             title="תוצאה קודמת (Shift+Enter)"
             aria-label="תוצאה קודמת"
           >
@@ -304,7 +305,7 @@ export function FindBar({
             type="button"
             onClick={() => onAdvance('next')}
             disabled={totalCount === 0}
-            className="w-7 h-7 inline-flex items-center justify-center rounded-md text-gray-500 hover:bg-gray-100 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
+            className="w-7 h-7 inline-flex items-center justify-center rounded-md text-fg-2 hover:bg-surface-2 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
             title="תוצאה הבאה (Enter)"
             aria-label="תוצאה הבאה"
           >
@@ -362,7 +363,7 @@ export function FindBar({
         <button
           type="button"
           onClick={onClose}
-          className="shrink-0 w-7 h-7 inline-flex items-center justify-center rounded-md text-gray-500 hover:bg-gray-100 hover:text-gray-900 transition-colors"
+          className="shrink-0 w-7 h-7 inline-flex items-center justify-center rounded-md text-fg-2 hover:bg-surface-2 hover:text-fg-1 transition-colors"
           title="סגור (Esc)"
           aria-label="סגור חיפוש"
         >
@@ -374,7 +375,7 @@ export function FindBar({
       {peekOpen && totalCount > 0 && (
         <div
           ref={peekListRef}
-          className="max-h-[40vh] overflow-y-auto border-t border-gray-100 bg-gray-50"
+          className="max-h-[40vh] overflow-y-auto border-t border-default bg-surface-1"
           role="listbox"
           aria-label="כל התוצאות"
         >
@@ -399,17 +400,17 @@ export function FindBar({
             // disappear on the pale-blue light-mode bg.
             const rowBgClass = isActive
               ? 'bg-sky-50 dark:bg-sky-900/30 hover:bg-sky-100 dark:hover:bg-sky-900/50 border-s-[3px] border-sky-500 dark:border-sky-400'
-              : 'border-s-[3px] border-transparent hover:bg-gray-100'
+              : 'border-s-[3px] border-transparent hover:bg-surface-2'
             const snippetTextClass = isActive
               ? 'text-sky-900 dark:text-sky-100'
-              : 'text-gray-700 dark:text-gray-200'
+              : 'text-fg-1'
             return (
               <button
                 key={match.globalIndex}
                 type="button"
                 data-peek-index={match.globalIndex}
                 onClick={() => onJumpTo(match.globalIndex)}
-                className={`w-full text-right ps-2 pe-3 py-2 text-xs flex items-baseline gap-2 border-b border-gray-100 last:border-b-0 transition-colors ${rowBgClass}`}
+                className={`w-full text-right ps-2 pe-3 py-2 text-xs flex items-baseline gap-2 border-b border-default last:border-b-0 transition-colors ${rowBgClass}`}
                 role="option"
                 aria-selected={isActive}
               >
@@ -426,21 +427,27 @@ export function FindBar({
                   title={snippetLine}
                 >
                   {snippet.truncatedStart && (
-                    <span className="text-gray-400 dark:text-gray-500">…</span>
+                    <span className="text-fg-3">…</span>
                   )}
                   <span>{snippet.before}</span>
-                  {/* The match itself: dark text on yellow in BOTH modes
-                      (yellow is an accent that doesn't auto-flip, so we
-                      pin gray-900 explicitly; otherwise dark-mode would
-                      give us near-white text on pale-yellow = unreadable).
-                      Slightly bolder weight so the eye finds the match
-                      inside the snippet at a glance. */}
-                  <span className="bg-yellow-200 text-gray-900 dark:bg-amber-300 dark:text-gray-900 rounded-sm px-0.5 font-semibold">
+                  {/* The match itself: dark text on yellow in BOTH modes.
+                   *  Yellow is an accent that doesn't auto-flip, so the
+                   *  text color is pinned with an explicit literal
+                   *  (#111827, equivalent to old gray-900 in light mode)
+                   *  rather than text-fg-1 which would flip to near-white
+                   *  in dark mode and disappear on the pale-yellow bg.
+                   *  PR1b note: the prior `text-gray-900 dark:text-gray-900`
+                   *  was a latent bug - both branches resolved through
+                   *  the same overridden var, so dark mode WAS rendering
+                   *  white-on-yellow until this fix. Slightly bolder
+                   *  weight so the eye finds the match inside the
+                   *  snippet at a glance. */}
+                  <span className="bg-yellow-200 text-[#111827] dark:bg-amber-300 dark:text-[#111827] rounded-sm px-0.5 font-semibold">
                     {snippet.match}
                   </span>
                   <span>{snippet.after}</span>
                   {snippet.truncatedEnd && (
-                    <span className="text-gray-400 dark:text-gray-500">…</span>
+                    <span className="text-fg-3">…</span>
                   )}
                 </span>
               </button>
