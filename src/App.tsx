@@ -89,6 +89,12 @@ import {
 // PR2: in-app theme editor (modal lives in its own file to keep
 // SettingsView lean - it's already over 3500 lines).
 import { ThemeEditor } from './ThemeEditor'
+// PR-polish: confirmation modal for glyph:// deep-link installs.
+// Sits between the OS-routed URL and the fetch so a drive-by click
+// gets a Glyph-styled prompt with the origin domain highlighted
+// rather than a native window.confirm() that breaks the visual
+// surface and gives less context.
+import { ThemeInstallConfirm } from './ThemeInstallConfirm'
 
 // PR1a polish: theme labels live in src/i18n/locales/{en,he}.ts under
 // settings.themeCatalog.<id>.label and are resolved at render time via
@@ -13031,6 +13037,16 @@ function App() {
   const [themeEditorState, setThemeEditorState] = useState<{
     initialTheme: ThemeMeta | undefined
   } | null>(null)
+  // PR-polish: deep-link install confirmation state. Set by the
+  // onOpenUrl handler when a glyph://theme/install?url=… arrives;
+  // ThemeInstallConfirm reads it and renders the Glyph-styled confirm
+  // modal. null = no install pending. The state lives outside the
+  // handler closure so subsequent deep-link arrivals (while a prompt
+  // is already open) can replace the pending URL safely.
+  const [pendingThemeInstall, setPendingThemeInstall] = useState<{
+    fetchUrl: string
+    triggerUrl: string
+  } | null>(null)
   const [keybindingsModalOpen, setKeybindingsModalOpen] = useState(false)
   const [statuslineModalOpen, setStatuslineModalOpen] = useState(false)
   const [renameModalOpen, setRenameModalOpen] = useState(false)
@@ -13619,28 +13635,19 @@ function App() {
               )
               continue
             }
-            // Explicit user consent. The native confirm() dialog shows
-            // the EXACT URL Glyph is about to fetch so a drive-by click
-            // can't silently install a malicious theme. The recipient
-            // sees the origin (github.com vs evil.com) before any
-            // network read happens.
-            const proceed = window.confirm(
-              `Install a theme from this URL?\n\n${fetchUrl}\n\nClick OK to fetch and install, or Cancel.`
-            )
-            if (!proceed) {
-              console.info('[glyph themes] deep-link cancelled by user', {
-                fetchUrl,
-              })
-              continue
-            }
-            // Reuse the Import-from-URL pipeline. Same security
-            // gauntlet: HTTPS-only protocol, 16 KiB cap on both header
-            // and body, parseUserTheme schema + slot validation,
-            // saveUserTheme parser round-trip, Rust file size cap.
-            importUserThemeFromUrl(fetchUrl).catch((e) => {
-              console.warn('[glyph themes] deep-link import failed', e)
-              alert(`Theme install failed: ${e.message ?? e}`)
+            // Explicit user consent gate (rule 13). Setting state
+            // pops the ThemeInstallConfirm modal which shows the origin
+            // domain in large text, the full URL in monospace, the
+            // triggering glyph:// URL as the "source", and an explicit
+            // Install button. Esc / Enter / backdrop click all cancel;
+            // Install requires an explicit click. Replaces the native
+            // window.confirm() that the first cut used - jarring visual
+            // surface + less context.
+            console.info('[glyph themes] deep-link prompting user', {
+              fetchUrl,
+              triggerUrl: url,
             })
+            setPendingThemeInstall({ fetchUrl, triggerUrl: url })
           }
         })
         if (cancelled) {
@@ -20614,6 +20621,34 @@ function App() {
               glyphSettings.appearance?.accentColor,
               userThemes
             )
+          }}
+        />
+      )}
+      {/* PR-polish: deep-link install confirmation. Rendered when
+       *  pendingThemeInstall is set (by the onOpenUrl handler in the
+       *  glyph:// deep-link effect). On confirm, kicks off the same
+       *  importUserThemeFromUrl pipeline as the manual paste-URL path.
+       *  On cancel, dismisses without any network read. */}
+      {pendingThemeInstall && (
+        <ThemeInstallConfirm
+          fetchUrl={pendingThemeInstall.fetchUrl}
+          triggerUrl={pendingThemeInstall.triggerUrl}
+          onConfirm={() => {
+            const { fetchUrl } = pendingThemeInstall
+            console.info('[glyph themes] deep-link confirmed by user', {
+              fetchUrl,
+            })
+            setPendingThemeInstall(null)
+            importUserThemeFromUrl(fetchUrl).catch((e) => {
+              console.warn('[glyph themes] deep-link import failed', e)
+              alert(`Theme install failed: ${e.message ?? e}`)
+            })
+          }}
+          onCancel={() => {
+            console.info('[glyph themes] deep-link cancelled by user', {
+              fetchUrl: pendingThemeInstall.fetchUrl,
+            })
+            setPendingThemeInstall(null)
           }}
         />
       )}
