@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   type ErrorInfo,
+  type ReactElement,
   type ReactNode,
 } from 'react'
 import { invoke, convertFileSrc } from '@tauri-apps/api/core'
@@ -262,6 +263,22 @@ export interface ChatMessage {
     name: string
     input: Record<string, unknown>
     status: 'running' | 'done' | 'error'
+    // Phase 1 (harness coverage v0.1): tool_use_id is required so the UI can
+    // post back a tool_result via send_tool_result. Empty string for legacy
+    // tool bubbles created before stdin was bidirectional — we just won't be
+    // able to respond to those.
+    tool_use_id?: string
+    // AskUserQuestion + future host-rendered harness tools store the user's
+    // chosen answers here once submitted. Keyed by the question text so the
+    // natural-language summary string can be reconstructed in canonical order.
+    askAnswers?: Record<string, string>
+    askSubmitted?: boolean
+    permission_request_id?: string
+    // v0.2 #5 (2026-05-21): set when this tool_use was emitted by a
+    // subagent (Task/Agent). Carries the parent agent's tool_use_id so
+    // the renderer can show a "via subagent" badge instead of having
+    // subagent calls interleave with the main flow as peers.
+    parent_tool_use_id?: string
   }
   // Pattern B result card payload. Populated when `role === 'diff'` so the
   // DiffBubble can render the raw git output with line-level highlighting
@@ -417,6 +434,34 @@ export interface Session {
     fiveHour?: { usedPercentage: number; resetsAt: number | null }
     sevenDay?: { usedPercentage: number; resetsAt: number | null }
   }
+  // Phase 6a (2026-05-21): in-progress assistant text accumulated from
+  // sdk:assistant_delta events when --include-partial-messages is on.
+  // Rendered as a ghost bubble at the bottom of the chat while claude
+  // streams. Cleared on sdk:assistant (full message arrived) or
+  // sdk:assistant_stream_done (turn ended). Empty/undefined when
+  // partials are off — the existing sdk:assistant path runs unchanged.
+  streamingAssistantText?: string
+  // AskUserQuestion correction watchdog (added 2026-05-20).
+  // Why: when claude routes AskUserQuestion through the MCP permission
+  // bridge, the bridge replies with `behavior:"deny" + message:"User has
+  // answered..."`. Claude's CLI then forwards that to the model as a
+  // tool_result with `is_error=true`, even though the answer is right
+  // there in the content. The model probabilistically reads the flag
+  // and narrates "the tool errored out / timed out," then falls back to
+  // inline questions or guessed defaults. The system-prompt nudge bans
+  // the wording, but is not 100% reliable. The watchdog catches the
+  // banned wording post-turn and auto-injects a corrective follow-up
+  // turn so the model re-reads the tool_result and continues normally.
+  //
+  // Fields:
+  //   askUserSubmittedAt    - ms epoch of the most recent successful
+  //                           AskUserQuestion submit. Set by the card,
+  //                           consumed by the sdk:result handler.
+  //   askUserWatchdogFiredAt - ms epoch of the watchdog's last firing.
+  //                            Used to enforce a single correction per
+  //                            arming (no infinite loops).
+  askUserSubmittedAt?: number
+  askUserWatchdogFiredAt?: number
 }
 
 // Step 2 of _plans/2026-05-18-split-panes-per-tab.md. Runtime contract for
@@ -1044,27 +1089,30 @@ const BASELINE_SLASH_COMMANDS = [
 // To fill in a `null`: verify the URL from Anthropic's docs or by observing
 // what the CLI actually opens, then replace the null and remove this comment
 // for that entry. Don't guess.
-const EXTERNAL_SHORTCUTS: Record<string, { url: string | null; label: string }> = {
+// labelKey is an i18n key inside chrome:externalShortcuts.*. Labels are
+// resolved via i18n.t at usage time so a language switch reflows them
+// without a rebuild.
+const EXTERNAL_SHORTCUTS: Record<string, { url: string | null; labelKey: string }> = {
   upgrade: {
     url: 'https://claude.ai/upgrade',
-    label: 'דף השדרוג של Claude',
+    labelKey: 'chrome:externalShortcuts.upgrade',
   },
   'privacy-settings': {
     url: 'https://claude.ai/settings/privacy',
-    label: 'הגדרות פרטיות של Claude',
+    labelKey: 'chrome:externalShortcuts.privacySettings',
   },
   desktop: {
     url: 'https://claude.com/download',
-    label: 'דף ההורדה של Claude (Desktop)',
+    labelKey: 'chrome:externalShortcuts.desktop',
   },
   mobile: {
     url: 'https://claude.com/download',
-    label: 'דף ההורדה של Claude (Mobile)',
+    labelKey: 'chrome:externalShortcuts.mobile',
   },
-  chrome: { url: null, label: 'התקנת Claude ב-Chrome' },
-  radio: { url: null, label: 'Claude FM (lo-fi radio)' },
-  stickers: { url: null, label: 'הזמנת מדבקות Claude Code' },
-  passes: { url: null, label: 'שיתוף שבוע חינם של Claude Code' },
+  chrome: { url: null, labelKey: 'chrome:externalShortcuts.chrome' },
+  radio: { url: null, labelKey: 'chrome:externalShortcuts.radio' },
+  stickers: { url: null, labelKey: 'chrome:externalShortcuts.stickers' },
+  passes: { url: null, labelKey: 'chrome:externalShortcuts.passes' },
 }
 
 // Glyph-level user settings persisted to `app_local_data_dir/glyph-settings.json`
@@ -1111,7 +1159,7 @@ function playDoneChime() {
     })
     setTimeout(() => ctx.close().catch(() => {}), 600)
   } catch (e) {
-    // eslint-disable-next-line no-console
+     
     console.warn('[glyph sound] playDoneChime failed:', e)
   }
 }
@@ -1202,7 +1250,7 @@ interface ComposerSettings {
 // (resolved at session-create time, see handleNewSession); '' = no
 // override, claude picks its built-in default; any other value is
 // passed to `claude --model <value>` - family alias ('opus', 'sonnet',
-// 'haiku') or a pinned id from MODEL_CHOICES.
+// 'haiku') or a pinned id from modelChoices().
 type SessionModelChoice = string
 type SessionEffortChoice = 'inherit' | 'none' | Effort
 interface SessionDefaultsSettings {
@@ -1376,6 +1424,113 @@ interface GlyphSettings {
   // forward-compatibly and pick up 'system' via the deep-merge.
   // See _plans/2026-05-17-i18n-english-rtl-preserved.md.
   language?: 'system' | 'he' | 'en'
+  // Phase 3 (harness coverage v0.1): experimental opt-in to the new L1
+  // dispatcher in src-tauri/src/dispatch.rs. Off by default — the legacy
+  // `match msg_type` block runs unchanged. When on, every stream-json
+  // line goes through normalize → typed handler, plus `rate_limit_event`
+  // and any unrecognized event are surfaced instead of silently dropped.
+  // Restart required (the Rust side reads this at session-spawn time).
+  // See _plans/2026-05-20-phase3-registry-and-l1-dispatcher.md.
+  harness?: HarnessSettings
+}
+
+interface HarnessSettings {
+  // Phase 3. Default: OFF. Restart required. The legacy `match
+  // msg_type` block runs unchanged when off; when on, every line goes
+  // through dispatch_stream_event. Read with `Boolean(...)`.
+  useNewPipeline?: boolean
+  // Phase 4. Both sub-toggles default: ON (read with `!== false`).
+  // `enabled` is the master switch (no diff, no events, no pill);
+  // `banner` only hides the top-bar pill while the gap list keeps
+  // populating in the background. See
+  // _plans/2026-05-20-phase4-drift-detector.md.
+  drift?: HarnessDriftSettings
+  // Phase 5. `warn` defaults: ON (read with `!== false`). Fires a
+  // one-time-per-launch notice when the installed Claude CLI doesn't
+  // match Glyph's pinned tested-against version. See
+  // _plans/2026-05-21-phase5-safety-nets.md.
+  versionMismatch?: HarnessVersionMismatchSettings
+  // v0.2 #3. Default: OFF (read with `Boolean(...)`). Restart required.
+  // Passes --include-hook-events on spawn so user-configured hooks
+  // (PostToolUse, PreCommit, etc.) surface as notice lines in chat.
+  // Most installs have no hooks; the events are background noise.
+  includeHookEvents?: boolean
+  // v0.2 #6. Default: OFF (read with `Boolean(...)`). Restart required.
+  // Passes --include-partial-messages on spawn. Frontend currently
+  // renders char-by-char via Phase 6a defensive handler; if the wire
+  // shape diverges from Anthropic SDK, partial events fall to the
+  // unknown-event surface for capture.
+  includePartialMessages?: boolean
+  // Phase 6b. `enabled` defaults: ON (read with `!== false`). When on,
+  // image attachments go to claude as base64 vision blocks. Off falls
+  // back to legacy @<path> + Read. Each image costs tokens; per-image
+  // 5 MB cap; per-turn 8-image cap. See
+  // _plans/2026-05-21-phase6b-image-vision-input.md.
+  imageVision?: HarnessImageVisionSettings
+  // Phase 6c. `enabled` defaults: OFF (read with `Boolean(...)`).
+  // When on, every stream-json line claude emits gets appended to a
+  // .jsonl under app-local-data/glyph/fixtures/. Files grow ~1 MB /
+  // minute and contain everything claude sees + emits — debug only.
+  fixtureCapture?: HarnessFixtureCaptureSettings
+}
+
+interface HarnessImageVisionSettings {
+  enabled?: boolean
+}
+
+interface HarnessFixtureCaptureSettings {
+  enabled?: boolean
+}
+
+interface HarnessDriftSettings {
+  enabled?: boolean
+  banner?: boolean
+}
+
+// Phase 5 (_plans/2026-05-21-phase5-safety-nets.md): one-time-per-launch
+// notice when the installed claude version doesn't match Glyph's pinned
+// tested-against constant. Default true; user can suppress via the
+// toggle in Settings → Claude Coverage.
+interface HarnessVersionMismatchSettings {
+  warn?: boolean
+}
+
+// Wire shape returned by glyph_get_claude_version. Mirrors the Rust
+// ClaudeVersionInfo struct (camelCase via serde rename).
+type ClaudeVersionStatus = 'match' | 'newer' | 'older' | 'unknown'
+
+interface ClaudeVersionInfo {
+  installed: string | null
+  testedAgainst: string
+  status: ClaudeVersionStatus
+}
+
+// Phase 4: feature-drift detector wire types. Match the
+// src-tauri/src/drift.rs structs (serde rename_all = "camelCase" on the
+// Gap struct so these fields arrive camelCase off the IPC channel).
+type GapKind =
+  | 'tool'
+  | 'slashCommand'
+  | 'skill'
+  | 'plugin'
+  | 'mcpServer'
+  | 'agent'
+  | 'cliVersion'
+  | 'streamEventKey'
+
+type GapStatus = 'new' | 'acknowledged' | 'wontDo'
+
+interface FeatureGap {
+  id: string
+  detectedAtMs: number
+  kind: GapKind
+  name: string
+  status: GapStatus
+}
+
+interface FeatureGapsBlob {
+  schemaVersion: number
+  gaps: FeatureGap[]
 }
 // Bump when a schema change is incompatible with the previous shape (i.e.
 // requires more than a forward-compatible deep-merge with defaults).
@@ -1625,29 +1780,9 @@ function resolveAction(
   return null
 }
 
-// Return the action whose effective chord matches `chord`, excluding
-// `excludeAction`. Used by the editor to surface a warning before the
-// user commits a conflict. Returns null when no conflict exists.
-function findChordConflict(
-  chord: string,
-  excludeAction: KeybindingActionId,
-  bindings: KeybindingsSettings | undefined
-): KeybindingActionId | null {
-  for (const action of Object.keys(DEFAULT_KEYBINDINGS) as KeybindingActionId[]) {
-    if (action === excludeAction) continue
-    const effective = bindings?.[action] ?? DEFAULT_KEYBINDINGS[action]
-    if (effective === chord) return action
-  }
-  return null
-}
-
-// Return the effective chord (user override if set, else default).
-function effectiveChord(
-  action: KeybindingActionId,
-  bindings: KeybindingsSettings | undefined
-): string {
-  return bindings?.[action] ?? DEFAULT_KEYBINDINGS[action]
-}
+// (PR-4 keybinding helpers `findChordConflict` and `effectiveChord` live
+// in SettingsView.tsx as `effectiveChordLocal` — the App-level copies
+// were superseded when conflict detection moved into the editor.)
 
 // PR-2: font stacks. The key choices map to a small set of curated
 // stacks. Heebo + JetBrains Mono are imported in index.css; "system"
@@ -1692,6 +1827,7 @@ const DEFAULT_GLYPH_SETTINGS: GlyphSettings = {
   codeViewer: DEFAULT_CODE_VIEWER,
   window: DEFAULT_WINDOW,
   language: 'system',
+  harness: { useNewPipeline: false },
 }
 
 // PR-2: preset catalog. Each preset is a typed JSON object describing
@@ -2386,7 +2522,7 @@ function applyLanguage(choice: LanguageChoice | undefined): void {
 
   if (i18n.language !== resolved) {
     i18n.changeLanguage(resolved).catch((e) => {
-      // eslint-disable-next-line no-console
+       
       console.error('[glyph i18n] changeLanguage failed:', e)
     })
   }
@@ -2618,7 +2754,11 @@ function newSession(index: number): Session {
     accountId: __currentWindowAccountIdForNewSession,
     workspaceCwd: __defaultWorkspaceForNewSession,
     claudeSessionId: null,
-    title: `שיחה ${index}`,
+    // Localized default title — UI language determines "Session N" vs
+    // "שיחה N". The load-time counter regex matches both prefixes so
+    // sessions persisted in one language hydrate the counter when
+    // reopened in the other.
+    title: i18n.t('chrome:tabs.defaultTitle', { n: index }),
     messages: [],
     totalCost: 0,
     totalTokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
@@ -2707,75 +2847,92 @@ function buildPaletteItems(inv: PaletteInventory): PaletteItem[] {
 // labels in a flat list was confusing - leaving the alias unadorned makes the
 // distinction clear: bare name = whatever Anthropic latest, explicit ID =
 // pinned to that release.
-const MODEL_CHOICES: Array<{ value: string; label: string }> = [
-  { value: '', label: 'ברירת מחדל' },
-  { value: 'opus', label: 'Opus' },
-  { value: 'claude-opus-4-7', label: 'Opus 4.7' },
-  { value: 'claude-opus-4-7[1m]', label: 'Opus 4.7 · 1M context' },
-  { value: 'sonnet', label: 'Sonnet' },
-  { value: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
-  { value: 'haiku', label: 'Haiku' },
-  { value: 'claude-haiku-4-5', label: 'Haiku 4.5' },
-]
+// The "Default" entry is a meta-choice (let claude pick); its label is
+// resolved via i18n at render time using the same approach the locale
+// picker uses for sessionModels.systemDefault.
+function modelChoices(): Array<{ value: string; label: string }> {
+  return [
+    { value: '', label: i18n.t('chat:toolbar.modelDefault') },
+    { value: 'opus', label: 'Opus' },
+    { value: 'claude-opus-4-7', label: 'Opus 4.7' },
+    { value: 'claude-opus-4-7[1m]', label: 'Opus 4.7 · 1M context' },
+    { value: 'sonnet', label: 'Sonnet' },
+    { value: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
+    { value: 'haiku', label: 'Haiku' },
+    { value: 'claude-haiku-4-5', label: 'Haiku 4.5' },
+  ]
+}
 
 // Matches the 5 modes in Claude Code's mode picker (the icons + friendly labels).
-// We map them to the CLI's `--permission-mode` values internally.
-const PERMISSION_CHOICES: Array<{
+// We map them to the CLI's `--permission-mode` values internally. Labels +
+// descriptions live in the chat:toolbar / chat:toolbar.permDesc keys.
+function permissionChoices(): Array<{
   value: PermissionMode
   icon: string
   label: string
   description: string
-}> = [
-  {
-    value: 'default',
-    icon: '✋',
-    label: 'Ask before edits',
-    description: 'אישור לכל פעולה (חוסם כלים ב--print)',
-  },
-  {
-    value: 'acceptEdits',
-    icon: '✏️',
-    label: 'Edit automatically',
-    description: 'עריכות וכלי קריאה אוטומטית',
-  },
-  {
-    value: 'plan',
-    icon: '📋',
-    label: 'Plan mode',
-    description: 'תכנון בלבד, ללא ביצוע',
-  },
-  {
-    value: 'auto',
-    icon: '⚡',
-    label: 'Auto mode',
-    description: 'Claude בוחר את ההרשאות המתאימות לכל משימה',
-  },
-  {
-    value: 'bypassPermissions',
-    icon: '🔓',
-    label: 'Bypass permissions',
-    description: 'ביצוע כל הפעולות ללא אישור',
-  },
-]
+}> {
+  return [
+    {
+      value: 'default',
+      icon: '✋',
+      label: i18n.t('chat:toolbar.permAsk'),
+      description: i18n.t('chat:toolbar.permAskDesc'),
+    },
+    {
+      value: 'acceptEdits',
+      icon: '✏️',
+      label: i18n.t('chat:toolbar.permAcceptEdits'),
+      description: i18n.t('chat:toolbar.permAcceptEditsDesc'),
+    },
+    {
+      value: 'plan',
+      icon: '📋',
+      label: i18n.t('chat:toolbar.permPlan'),
+      description: i18n.t('chat:toolbar.permPlanDesc'),
+    },
+    {
+      value: 'auto',
+      icon: '⚡',
+      label: i18n.t('chat:toolbar.permAuto'),
+      description: i18n.t('chat:toolbar.permAutoDesc'),
+    },
+    {
+      value: 'bypassPermissions',
+      icon: '🔓',
+      label: i18n.t('chat:toolbar.permBypass'),
+      description: i18n.t('chat:toolbar.permBypassDesc'),
+    },
+  ]
+}
 
 // `--effort` controls how hard Claude thinks before responding. null = default.
-const EFFORT_CHOICES: Array<{ value: Effort | null; label: string }> = [
-  { value: null, label: 'Default' },
-  { value: 'low', label: 'Low' },
-  { value: 'medium', label: 'Medium' },
-  { value: 'high', label: 'High' },
-  { value: 'xhigh', label: 'Extra high' },
-  { value: 'max', label: 'Max' },
-]
+function effortChoices(): Array<{ value: Effort | null; label: string }> {
+  return [
+    { value: null, label: i18n.t('chat:toolbar.effortDefault') },
+    { value: 'low', label: i18n.t('chat:toolbar.effortLow') },
+    { value: 'medium', label: i18n.t('chat:toolbar.effortMedium') },
+    { value: 'high', label: i18n.t('chat:toolbar.effortHigh') },
+    { value: 'xhigh', label: i18n.t('chat:toolbar.effortXHigh') },
+    { value: 'max', label: i18n.t('chat:toolbar.effortMax') },
+  ]
+}
 
 function AttachmentChip({
   attachment,
   size = 'md',
   onRemove,
+  visionEnabled,
 }: {
   attachment: Attachment
   size?: 'sm' | 'md'
   onRemove?: () => void
+  // Phase 6b: when an image attachment will go to claude as a vision
+  // content block (Settings → Claude Coverage → image vision is on),
+  // surface a tiny "vision" badge so the user can tell at a glance
+  // which files are being sent as pixels vs. as @<path> references.
+  // Only meaningful when attachment.kind === 'image'; ignored otherwise.
+  visionEnabled?: boolean
 }) {
   const dim = size === 'sm' ? 'w-12 h-12' : 'w-16 h-16'
   const renderPreview = () => {
@@ -2817,13 +2974,24 @@ function AttachmentChip({
       {renderPreview()}
       <div className="flex flex-col min-w-0 max-w-[140px]">
         <span className="truncate text-fg-1">{attachment.name}</span>
-        <span className="truncate text-fg-3 text-[10px]">{attachment.kind}</span>
+        <span className="truncate text-fg-3 text-[10px] inline-flex items-center gap-1">
+          <span>{attachment.kind}</span>
+          {visionEnabled && attachment.kind === 'image' && (
+            <span
+              dir="ltr"
+              className="rounded-full bg-purple-100 text-purple-700 px-1.5 py-0.5 text-[9px] leading-none"
+              title="Will be sent as a base64 vision content block (Settings → Claude Coverage)"
+            >
+              vision
+            </span>
+          )}
+        </span>
       </div>
       {onRemove && (
         <button
           onClick={onRemove}
           className="text-fg-3 hover:text-red-600 px-1 leading-none"
-          aria-label="הסר קובץ מצורף"
+          aria-label={i18n.t('chat:bubble.attachmentRemoveAria')}
         >
           ×
         </button>
@@ -2851,9 +3019,13 @@ function UserBubble({
   findHighlights?: FindMatch[]
   findActiveMatch?: FindMatch | null
 }) {
-  const overallDir = detectDir(message.text)
+  const { t: tr } = useTranslation('chat')
+  // Per-line direction and alignment (memory: feedback_rtl_per_line). The
+  // bubble container uses dir="auto" so the *layout* is direction-aware,
+  // but each line below computes its own dir + textAlign from its own
+  // content so a Hebrew message containing an English code block keeps
+  // the code block LTR and left-aligned.
   const lines = message.text.split('\n')
-  const lineAlign: 'right' | 'left' = overallDir === 'rtl' ? 'right' : 'left'
   const pending = message.pending === true
   // Pre-filter highlights to the 'user' field. attachment.name matches are
   // rendered separately on the AttachmentChip via title prop (not visible
@@ -2866,9 +3038,9 @@ function UserBubble({
       ? findActiveMatch.localIndex
       : null
   return (
-    <div dir="rtl" className="flex justify-start">
+    <div dir="auto" className="flex justify-start">
       <div
-        dir={overallDir}
+        dir="auto"
         // PR-2: `glyph-chat-bubble` reads font-size + line-height from
         // the user's typography settings via CSS vars. Replaces the old
         // hard-coded `text-[15px] leading-relaxed` so size/line-height
@@ -2883,23 +3055,23 @@ function UserBubble({
             className="text-[11px] font-semibold mb-1 opacity-90 flex items-center gap-1.5"
           >
             <span className="inline-block w-1.5 h-1.5 rounded-full bg-surface-0/80 animate-pulse shrink-0" />
-            <span>ממתין בתור</span>
+            <span>{tr('bubble.queued')}</span>
             {onPendingAction && (
               <span className="ml-auto flex items-center gap-1">
                 <button
                   type="button"
                   onClick={() => onPendingAction('fire')}
                   className="text-[10px] uppercase tracking-wide font-semibold bg-surface-0/20 hover:bg-surface-0/30 rounded px-2 py-0.5"
-                  title="עצור את התשובה הנוכחית ושלח הודעה זו עכשיו"
+                  title={tr('bubble.sendNowTitle')}
                 >
-                  שלח עכשיו
+                  {tr('bubble.sendNow')}
                 </button>
                 <button
                   type="button"
                   onClick={() => onPendingAction('cancel')}
                   className="text-[12px] leading-none hover:bg-surface-0/20 rounded px-1.5 py-0.5"
-                  title="הסר מהתור"
-                  aria-label="הסר מהתור"
+                  title={tr('bubble.removeFromQueue')}
+                  aria-label={tr('bubble.removeFromQueue')}
                 >
                   ×
                 </button>
@@ -2923,12 +3095,13 @@ function UserBubble({
             return lines.map((line, i) => {
               const lineOffset = offset
               offset += line.length + 1 // +1 for the consumed \n
+              const lineDir = detectDir(line)
               return (
                 <div
                   key={i}
-                  dir={detectDir(line)}
+                  dir={lineDir}
                   className="whitespace-pre-wrap"
-                  style={{ textAlign: lineAlign }}
+                  style={{ textAlign: lineDir === 'rtl' ? 'right' : 'left' }}
                 >
                   {line ? (
                     <HighlightedText
@@ -2967,8 +3140,10 @@ function AssistantBubble({
   findOpts?: FindOpts
   findActiveMatch?: FindMatch | null
 }) {
-  const overallDir = detectDir(message.text)
-  const textAlign: 'right' | 'left' = overallDir === 'rtl' ? 'right' : 'left'
+  // Per-line direction is handled by the markdown component handlers
+  // below (p, li, blockquote each call detectDir on their own content),
+  // so the bubble itself stays `dir="auto"` and gets no global textAlign
+  // override (memory: feedback_rtl_per_line).
   // Active local index for THIS message+field, else null. The rehype
   // plugin gives the matching <mark> a louder visual treatment.
   const assistantActiveLocalIndex =
@@ -2992,11 +3167,16 @@ function AssistantBubble({
         ]
       : undefined
   return (
-    <div dir="rtl" className="flex justify-end">
+    <div dir="auto" className="flex justify-end">
       <div
-        dir={overallDir}
+        dir="auto"
+        // aria-live: streamed assistant responses arrive in deltas; polite
+        // announcement lets screen readers narrate new content without
+        // interrupting the current speech buffer (rule 16, IS 5568).
+        aria-live="polite"
+        aria-atomic="false"
+        role="article"
         className="glyph-chat-bubble max-w-2xl rounded-2xl px-4 py-3 bg-surface-0 text-fg-1 border border-default shadow-sm"
-        style={{ textAlign }}
       >
         <ReactMarkdown
           remarkPlugins={[remarkGfm]}
@@ -3086,14 +3266,19 @@ function AssistantBubble({
               <strong className="font-semibold">{children}</strong>
             ),
             em: ({ children }) => <em className="italic">{children}</em>,
-            blockquote: ({ children }) => (
-              <blockquote
-                className="my-2 border-s-4 border-strong ps-3 text-fg-1"
-                style={{ textAlign }}
-              >
-                {children}
-              </blockquote>
-            ),
+            blockquote: ({ children }) => {
+              const t = extractText(children)
+              const bqDir = detectDir(t)
+              return (
+                <blockquote
+                  dir={bqDir}
+                  className="my-2 border-s-4 border-strong ps-3 text-fg-1"
+                  style={{ textAlign: bqDir === 'rtl' ? 'right' : 'left' }}
+                >
+                  {children}
+                </blockquote>
+              )
+            },
             // Explicit override for the <mark> elements the in-session find
             // rehype plugin injects. The default react-markdown renderer
             // would also work, but listing it here guarantees data-* attrs
@@ -3123,8 +3308,10 @@ function AssistantBubble({
         {message.cost !== undefined && (
           <div
             dir="ltr"
-            className="mt-2 text-[11px] font-mono opacity-50"
-            style={{ textAlign: overallDir === 'rtl' ? 'left' : 'right' }}
+            // text-end = logical end of the bubble's resolved direction, so
+            // the price aligns to the trailing edge regardless of the
+            // bubble's auto-detected dir.
+            className="mt-2 text-[11px] font-mono opacity-50 text-end"
           >
             ${message.cost.toFixed(4)}
           </div>
@@ -3143,12 +3330,16 @@ function ThinkingBubble({
   findHighlights?: FindMatch[]
   findActiveMatch?: FindMatch | null
 }) {
+  const { t: tr } = useTranslation('chat')
   const isRedacted = message.text === '__REDACTED__'
   const [open, setOpen] = useState(false)
-  const overallDir = detectDir(message.text)
   const preview = isRedacted
-    ? '(התוכן לא חשוף ב-CLI כשמשתמשים ב--print)'
+    ? tr('thinking.redactedPreview')
     : message.text.slice(0, 80).replace(/\s+/g, ' ').trim()
+  // Per-line dir (memory: feedback_rtl_per_line). Preview is a single
+  // collapsed line so detectDir on the preview itself is correct; the
+  // expanded body uses dir="auto" + per-line iteration below.
+  const previewDir = detectDir(preview)
 
   const textMatches = matchesForField(findHighlights, 'thinking')
   const thinkingActiveLocalIndex =
@@ -3167,6 +3358,7 @@ function ThinkingBubble({
         messageId: message.id,
         localIndex: thinkingActiveLocalIndex,
       })
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: auto-expands a collapsed thinking bubble when the global find cursor lands inside it; guarded above by !open so it never re-fires after expanding.
       setOpen(true)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3184,7 +3376,7 @@ function ThinkingBubble({
           className="cursor-pointer select-none px-4 py-2 text-xs flex items-center gap-2 hover:bg-surface-2 rounded-2xl"
         >
           <span className="text-fg-3">💭</span>
-          <span className="font-semibold">{isRedacted ? 'חשיבה (מקוצרת)' : 'חשיבה'}</span>
+          <span className="font-semibold">{isRedacted ? tr('thinking.labelRedacted') : tr('thinking.label')}</span>
           {/* Match-count badge when this collapsed bubble contains search hits.
               Auto-expand above handles the active-match case; this is for
               non-active matches the user can see at a glance and click to
@@ -3192,7 +3384,7 @@ function ThinkingBubble({
           {!open && textMatches.length > 0 && (
             <span
               className="inline-flex items-center bg-yellow-200 text-yellow-900 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none"
-              title={`${textMatches.length} תוצאות חיפוש בתוך החשיבה`}
+              title={tr('thinking.matchesTitle', { count: textMatches.length })}
               dir="ltr"
             >
               +{textMatches.length}
@@ -3200,9 +3392,9 @@ function ThinkingBubble({
           )}
           {!open && (
             <span
-              dir={overallDir}
+              dir={previewDir}
               className="truncate flex-1 text-fg-2"
-              style={{ textAlign: overallDir === 'rtl' ? 'right' : 'left' }}
+              style={{ textAlign: previewDir === 'rtl' ? 'right' : 'left' }}
             >
               {preview}
               {!isRedacted && message.text.length > 80 ? '…' : ''}
@@ -3215,30 +3407,93 @@ function ThinkingBubble({
           className="px-4 py-3 text-[13px] leading-relaxed border-t border-dashed border-strong"
         >
           {isRedacted ? (
-            <div className="text-fg-2 space-y-1">
-              <p>
-                Claude השתמש בחשיבה מורחבת לפני שענה. בגרסה זו של ה-CLI, התוכן עצמו לא
-                מועבר דרך <code dir="ltr" className="font-mono">--output-format stream-json</code>{' '}
-                - רק חתימה מוצפנת לאימות.
+            <div className="text-fg-2 space-y-3">
+              <p
+                dir={detectDir(tr('thinking.redactedPlain'))}
+                style={{
+                  textAlign:
+                    detectDir(tr('thinking.redactedPlain')) === 'rtl' ? 'right' : 'left',
+                }}
+              >
+                {tr('thinking.redactedPlain')}
               </p>
-              <p className="text-fg-3">
-                כדי לראות חשיבה גלויה צריך מצב אינטראקטיבי (PTY) של Claude Code - זה
-                מתוכנן בשלב 2 של Glyph.
-              </p>
+              <details
+                className="text-fg-3 text-[12px]"
+                onToggle={(e) => {
+                  if ((e.target as HTMLDetailsElement).open) {
+                    console.info('[glyph thinking-card] why opened', {
+                      messageId: message.id,
+                    })
+                  }
+                }}
+              >
+                <summary className="cursor-pointer select-none hover:text-fg-2 inline-block">
+                  {tr('thinking.redactedWhyToggle')}
+                </summary>
+                <div className="mt-2 space-y-1">
+                  <p
+                    dir={detectDir(tr('thinking.redactedBody1Prefix'))}
+                    style={{
+                      textAlign:
+                        detectDir(tr('thinking.redactedBody1Prefix')) === 'rtl'
+                          ? 'right'
+                          : 'left',
+                    }}
+                  >
+                    {tr('thinking.redactedBody1Prefix')}{' '}
+                    <code dir="ltr" className="font-mono">
+                      --output-format stream-json
+                    </code>{' '}
+                    {tr('thinking.redactedBody1Suffix')}
+                  </p>
+                  <p
+                    dir={detectDir(tr('thinking.redactedBody2'))}
+                    style={{
+                      textAlign:
+                        detectDir(tr('thinking.redactedBody2')) === 'rtl'
+                          ? 'right'
+                          : 'left',
+                    }}
+                  >
+                    {tr('thinking.redactedBody2')}
+                  </p>
+                </div>
+              </details>
             </div>
           ) : (
-            <div
-              dir={overallDir}
-              className="italic whitespace-pre-wrap"
-              style={{ textAlign: overallDir === 'rtl' ? 'right' : 'left' }}
-            >
-              <HighlightedText
-                text={message.text}
-                matches={textMatches}
-                activeLocalIndex={thinkingActiveLocalIndex}
-                messageId={message.id}
-                field="thinking"
-              />
+            // Per-line dir + alignment so a Hebrew thinking trace
+            // containing an English code reference renders correctly on
+            // both halves (memory: feedback_rtl_per_line).
+            <div dir="auto" className="italic whitespace-pre-wrap">
+              {(() => {
+                const lines = message.text.split('\n')
+                let offset = 0
+                return lines.map((line, i) => {
+                  const lineOffset = offset
+                  offset += line.length + 1
+                  const lineDir = detectDir(line)
+                  return (
+                    <div
+                      key={i}
+                      dir={lineDir}
+                      style={{ textAlign: lineDir === 'rtl' ? 'right' : 'left' }}
+                    >
+                      {line ? (
+                        <HighlightedText
+                          text={line}
+                          matches={textMatches}
+                          activeLocalIndex={thinkingActiveLocalIndex}
+                          messageId={message.id}
+                          field="thinking"
+                          lineOffset={lineOffset}
+                        />
+                      ) : (
+                        ' '
+                      )}
+                    </div>
+                  )
+                })
+              })()}
             </div>
           )}
         </div>
@@ -3249,17 +3504,1242 @@ function ThinkingBubble({
 
 // Compact inline indicator for a tool call. While running it shows a spinner;
 // after the result arrives it flips to ✓ or ✗ depending on success.
+// Phase 1 (harness coverage v0.1): AskUserQuestion is the first harness tool
+// that pauses claude until the host responds. The schema is documented in
+// _plans/2026-05-20-stream-json-observed-contract.md. The card renders an
+// inline question form (radio for single-select, checkbox for multi-select,
+// "Other" free-text per spec), accepts the user's choices, formats the
+// natural-language summary string claude expects, and posts it back via
+// send_tool_result. After submit the card stays mounted in read-only mode
+// so the user can see what they answered.
+type AskUserQuestionInput = {
+  questions: Array<{
+    question: string
+    header: string
+    multiSelect?: boolean
+    options: Array<{ label: string; description?: string }>
+  }>
+}
+
+// Watchdog: phrases the model emits when it (wrongly) decides AskUserQuestion
+// has failed. The root cause is in the permission-bridge flow — answers come
+// back as `behavior:"deny" + message:"User has answered..."`, which claude
+// then forwards to the model as a tool_result flagged `is_error=true`. Some
+// turns the model reads the message correctly, some turns it reads the flag
+// and narrates a fallback. The system-prompt nudge in start_session (see
+// src-tauri/src/lib.rs) bans the wording; this regex catches anything that
+// slips through so we can auto-fire a single corrective turn. Phrases drawn
+// from observed misnarrations (Yoav, 2026-05-20) — extend as new variants
+// surface.
+const ASKUSER_WATCHDOG_RE =
+  /(?:tool (?:errored|failed|broke|is broken|isn['’]t responding|is not responding|is unavailable|appears stuck|stopped responding)|tool is timing out|tool isn['’]t responding|the question tool|errored out|timed out|timing out|lay (?:it|out|this|the proposal|the choices|the options|the plan|the key choices)\s*(?:out\s*)?inline|inline so you can (?:answer|steer)|proceed by drafting|proceed with (?:sensible )?defaults|with sensible defaults|fall(?:ing)? back to inline)/i
+
+// Phase 2 polish (harness coverage v0.1): the Task* family (TaskCreate /
+// TaskUpdate / TaskGet / TaskList / TaskOutput / TaskStop) is what claude
+// reaches for instead of TodoWrite in opus-4.7 — sequential checklists
+// consequently spam the chat with one ✓-pill per call. We aggregate every
+// Task* event in a session into a single synthetic bubble whose name is
+// __GlyphTasksPanel__; each Task* tool_use appends a row, and each
+// matching tool_result flips just that row's status. The synthetic name
+// is private to Glyph (claude can't emit it). See Yoav's 2026-05-20 ask:
+// "many TaskCreate created but it's unclear what they mean."
+const TASK_FAMILY_TOOLS = new Set([
+  'TaskCreate',
+  'TaskUpdate',
+  'TaskGet',
+  'TaskList',
+  'TaskOutput',
+  'TaskStop',
+])
+const TASKS_PANEL_TOOL_NAME = '__GlyphTasksPanel__'
+
+type TasksPanelRow = {
+  id: string
+  toolUseId: string
+  toolName: string
+  summary: string
+  status: 'running' | 'done' | 'error'
+  timestamp: number
+}
+type TasksPanelInput = { rows: TasksPanelRow[] }
+
+// Pre-computed display summary for a Task* tool call. Reused by the
+// aggregator AND the per-pill fallback so they stay in sync.
+function summarizeTaskCall(
+  toolName: string,
+  input: Record<string, unknown>
+): string {
+  const i = input || {}
+  if (toolName === 'TaskCreate') {
+    const desc = typeof i.description === 'string' ? i.description.trim() : ''
+    const sub = typeof i.subagent_type === 'string' ? i.subagent_type : ''
+    if (desc && sub) return `${sub} · ${desc}`
+    return desc || sub || ''
+  }
+  if (toolName === 'TaskUpdate') {
+    const tid = typeof i.task_id === 'string' ? i.task_id.slice(0, 8) : ''
+    const st = typeof i.status === 'string' ? i.status : ''
+    if (tid && st) return `${tid} → ${st}`
+    return st || tid || ''
+  }
+  if (toolName === 'TaskList') return 'list active tasks'
+  if (typeof i.task_id === 'string') return i.task_id.slice(0, 8)
+  return ''
+}
+
+// Phase 2a (harness coverage v0.1): TodoWrite is the model's internal task
+// list. Per the wire contract captured in Phase 0, each todo carries an
+// imperative `content` (shown when pending/completed) and a present-
+// continuous `activeForm` (shown while in_progress). The tool_result is
+// fixed boilerplate handled by the CLI; this component is display-only.
+type TodoWriteInput = {
+  todos: Array<{
+    content: string
+    activeForm: string
+    status: 'pending' | 'in_progress' | 'completed'
+  }>
+}
+
+// Phase 5b (harness coverage v0.1): Stuck-Session fallback for any harness
+// tool that hits the MCP permission bridge without a dedicated React card.
+// Without this, claude would block forever on an unanswerable permission
+// request. Allow-once / Skip / Cancel + trust-contract sentence keep the
+// session unwedgeable.
+function StuckSessionCard({
+  permissionRequestId,
+  toolName,
+  input,
+  status,
+}: {
+  permissionRequestId?: string
+  toolName: string
+  input: Record<string, unknown>
+  status: 'running' | 'done' | 'error'
+}) {
+  const [submitting, setSubmitting] = useState<
+    'allow' | 'skip' | 'cancel' | null
+  >(null)
+  const [submittedChoice, setSubmittedChoice] = useState<
+    'allow' | 'skip' | 'cancel' | null
+  >(null)
+  const [submitError, setSubmitError] = useState<string | null>(null)
+  const [showDetails, setShowDetails] = useState(false)
+  const frozen =
+    submittedChoice !== null || status === 'done' || status === 'error'
+
+  async function choose(choice: 'allow' | 'skip' | 'cancel') {
+    if (!permissionRequestId || frozen || submitting !== null) return
+    setSubmitting(choice)
+    setSubmitError(null)
+    console.info('[recovery action] StuckSession choice', {
+      permissionRequestId,
+      toolName,
+      choice,
+    })
+    try {
+      if (choice === 'allow') {
+        await invoke('glyph_respond_permission', {
+          requestId: permissionRequestId,
+          behavior: 'allow',
+          updatedInput: input,
+        })
+      } else if (choice === 'skip') {
+        await invoke('glyph_respond_permission', {
+          requestId: permissionRequestId,
+          behavior: 'deny',
+          message: `The user chose to skip the "${toolName}" tool call for this turn. Continue without it — propose an alternative path or ask the user how to proceed.`,
+        })
+      } else {
+        await invoke('glyph_respond_permission', {
+          requestId: permissionRequestId,
+          behavior: 'deny',
+          message: `The user aborted the "${toolName}" tool call. Stop the current line of work and wait for the user's next instruction.`,
+        })
+      }
+      setSubmittedChoice(choice)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      console.error('[recovery action] failed', msg)
+      setSubmitError(msg)
+    } finally {
+      setSubmitting(null)
+    }
+  }
+
+  const inputPreview = (() => {
+    try {
+      return JSON.stringify(input, null, 2)
+    } catch {
+      return String(input)
+    }
+  })()
+
+  return (
+    <div
+      dir="rtl"
+      className="rounded-2xl border border-slate-300 bg-slate-50/70 px-5 py-4 shadow-sm max-w-3xl mx-auto w-full"
+      data-testid="stuck-session-card"
+    >
+      <div className="flex items-center gap-2 mb-2">
+        <span className={status === 'running' && !frozen ? 'animate-pulse' : ''}>
+          {frozen ? '✓' : '⚑'}
+        </span>
+        <span className="text-sm font-semibold text-slate-900" dir="auto">
+          {frozen
+            ? `נשלח · ${submittedChoice}`
+            : `Claude מבקש פעולה שגלִיף עוד לא תומך בה: ${toolName}`}
+        </span>
+      </div>
+      <p className="text-[12.5px] text-fg-2 leading-relaxed mb-3" dir="auto">
+        גלִיף מתעדכן עם Claude — חלק מהפיצ׳רים החדשים עוד בפיתוח. בחר כיצד להתקדם:
+      </p>
+
+      <div className="mb-3">
+        <button
+          type="button"
+          onClick={() => setShowDetails((v) => !v)}
+          className="text-[12px] text-slate-700 hover:text-slate-900 underline-offset-2 hover:underline"
+        >
+          {showDetails ? 'הסתר פרטים טכניים' : 'הצג פרטים טכניים'}
+        </button>
+        {showDetails && (
+          <pre
+            dir="ltr"
+            className="mt-2 max-h-[200px] overflow-auto rounded-md bg-white border border-bg-3 p-2 text-[11px] leading-snug font-mono text-fg-1 whitespace-pre-wrap"
+          >
+            {inputPreview}
+          </pre>
+        )}
+      </div>
+
+      <div className="grid grid-cols-3 gap-2">
+        <button
+          type="button"
+          disabled={frozen || submitting !== null}
+          onClick={() => choose('allow')}
+          className={`px-3 py-2 rounded-lg text-[13px] font-medium transition ${
+            submittedChoice === 'allow'
+              ? 'bg-emerald-600 text-white ring-2 ring-emerald-300/60'
+              : frozen
+              ? 'bg-bg-2 text-fg-3 cursor-not-allowed'
+              : 'bg-white text-fg-1 border border-bg-3 hover:bg-emerald-50 hover:border-emerald-300'
+          }`}
+        >
+          אישור חד-פעמי
+          <div
+            className={`text-[10.5px] mt-0.5 ${
+              submittedChoice === 'allow' ? 'text-white/80' : 'text-fg-2'
+            }`}
+          >
+            Run as-is
+          </div>
+        </button>
+        <button
+          type="button"
+          disabled={frozen || submitting !== null}
+          onClick={() => choose('skip')}
+          className={`px-3 py-2 rounded-lg text-[13px] font-medium transition ${
+            submittedChoice === 'skip'
+              ? 'bg-amber-600 text-white ring-2 ring-amber-300/60'
+              : frozen
+              ? 'bg-bg-2 text-fg-3 cursor-not-allowed'
+              : 'bg-white text-fg-1 border border-bg-3 hover:bg-amber-50 hover:border-amber-300'
+          }`}
+        >
+          דלג הפעם
+          <div
+            className={`text-[10.5px] mt-0.5 ${
+              submittedChoice === 'skip' ? 'text-white/80' : 'text-fg-2'
+            }`}
+          >
+            Continue without it
+          </div>
+        </button>
+        <button
+          type="button"
+          disabled={frozen || submitting !== null}
+          onClick={() => choose('cancel')}
+          className={`px-3 py-2 rounded-lg text-[13px] font-medium transition ${
+            submittedChoice === 'cancel'
+              ? 'bg-red-600 text-white ring-2 ring-red-300/60'
+              : frozen
+              ? 'bg-bg-2 text-fg-3 cursor-not-allowed'
+              : 'bg-white text-fg-1 border border-bg-3 hover:bg-red-50 hover:border-red-300'
+          }`}
+        >
+          בטל
+          <div
+            className={`text-[10.5px] mt-0.5 ${
+              submittedChoice === 'cancel' ? 'text-white/80' : 'text-fg-2'
+            }`}
+          >
+            Stop here
+          </div>
+        </button>
+      </div>
+
+      {submitError && (
+        <div
+          className="mt-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700"
+          dir="auto"
+        >
+          שגיאה: {submitError}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function TasksPanelCard({ input }: { input: TasksPanelInput }) {
+  const rows = Array.isArray(input?.rows) ? input.rows : []
+  const completed = rows.filter((r) => r.status === 'done').length
+  const errored = rows.filter((r) => r.status === 'error').length
+  const running = rows.filter((r) => r.status === 'running').length
+  return (
+    <div
+      dir="rtl"
+      className="rounded-2xl border border-bg-3 bg-bg-1 px-5 py-4 shadow-sm max-w-3xl mx-auto w-full"
+      data-testid="tasks-panel-card"
+    >
+      <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center gap-2">
+          <span className="text-base">🧵</span>
+          <span className="text-sm font-semibold text-fg-1">Subagent Tasks</span>
+          <span className="text-[12px] text-fg-2 font-mono">
+            {completed}/{rows.length}
+            {errored > 0 && (
+              <span className="text-red-600"> · {errored} שגיאות</span>
+            )}
+          </span>
+        </div>
+        {running > 0 && (
+          <span className="text-[12px] text-amber-700 animate-pulse">
+            ▸ {running} בריצה
+          </span>
+        )}
+      </div>
+      <ul className="space-y-1.5">
+        {rows.map((r) => {
+          const icon =
+            r.status === 'done' ? '✓' : r.status === 'error' ? '✗' : '◐'
+          const iconColor =
+            r.status === 'done'
+              ? 'text-emerald-600'
+              : r.status === 'error'
+              ? 'text-red-600'
+              : 'text-amber-600'
+          return (
+            <li key={r.id} className="flex items-start gap-2.5">
+              <span
+                className={`mt-[2px] inline-block w-4 text-center font-mono ${iconColor} ${
+                  r.status === 'running' ? 'animate-pulse' : ''
+                }`}
+              >
+                {icon}
+              </span>
+              <span
+                className="inline-block rounded-full bg-bg-2 text-fg-2 text-[10px] font-mono px-1.5 py-0.5 shrink-0 mt-[2px]"
+                dir="ltr"
+              >
+                {r.toolName.replace(/^Task/, '')}
+              </span>
+              <span className="text-[13.5px] text-fg-1 min-w-0 flex-1" dir="auto">
+                {r.summary || <span className="text-fg-3 italic">(no detail)</span>}
+              </span>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
+function TodoWriteCard({ input }: { input: TodoWriteInput }) {
+  const todos = Array.isArray(input?.todos) ? input.todos : []
+  const completed = todos.filter((t) => t.status === 'completed').length
+  const inProgress = todos.find((t) => t.status === 'in_progress')
+  return (
+    <div
+      dir="rtl"
+      className="rounded-2xl border border-bg-3 bg-bg-1 px-5 py-4 shadow-sm max-w-3xl mx-auto w-full"
+      data-testid="todo-write-card"
+    >
+      <div className="flex items-center justify-between mb-3">
+        <div className="flex items-center gap-2">
+          <span className="text-base">📋</span>
+          <span className="text-sm font-semibold text-fg-1">
+            TodoWrite
+          </span>
+          <span className="text-[12px] text-fg-2 font-mono">
+            {completed}/{todos.length}
+          </span>
+        </div>
+        {inProgress && (
+          <span
+            className="text-[12px] text-amber-700 truncate max-w-[60%]"
+            dir="auto"
+          >
+            ▸ {inProgress.activeForm}
+          </span>
+        )}
+      </div>
+      <ul className="space-y-1.5">
+        {todos.map((todo, i) => {
+          const icon =
+            todo.status === 'completed'
+              ? '✓'
+              : todo.status === 'in_progress'
+              ? '◐'
+              : '○'
+          const iconColor =
+            todo.status === 'completed'
+              ? 'text-emerald-600'
+              : todo.status === 'in_progress'
+              ? 'text-amber-600'
+              : 'text-fg-3'
+          const textClass =
+            todo.status === 'completed'
+              ? 'line-through text-fg-3'
+              : todo.status === 'in_progress'
+              ? 'text-fg-1 font-medium'
+              : 'text-fg-2'
+          const label =
+            todo.status === 'in_progress' ? todo.activeForm : todo.content
+          return (
+            <li key={i} className="flex items-start gap-2.5">
+              <span
+                className={`mt-[2px] inline-block w-4 text-center font-mono ${iconColor} ${
+                  todo.status === 'in_progress' ? 'animate-pulse' : ''
+                }`}
+              >
+                {icon}
+              </span>
+              <span className={`text-[14px] ${textClass}`} dir="auto">
+                {label}
+              </span>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
+// Phase 2b (harness coverage v0.1): ExitPlanMode is claude's way of saying
+// "I'm done planning, please review and tell me how to proceed." The wire
+// input is just `{plan: "<markdown>"}`; the user's response shapes how
+// execution continues (acceptEdits / default / auto / keep planning /
+// ultraplan). We send the choice back as deny+message — the message text
+// is parsed by the model as natural-language guidance, same pattern as
+// AskUserQuestion.
+type ExitPlanModeInput = { plan?: string }
+type ExitPlanChoice =
+  | 'AcceptEdits'
+  | 'Default'
+  | 'Auto'
+  | 'KeepPlanning'
+  | 'Ultraplan'
+  | 'Other'
+
+function ExitPlanModeCard({
+  permissionRequestId,
+  input,
+  status,
+}: {
+  permissionRequestId?: string
+  input: ExitPlanModeInput
+  status: 'running' | 'done' | 'error'
+}) {
+  const { t: tr } = useTranslation('modals')
+  const plan = typeof input?.plan === 'string' ? input.plan : ''
+  // Two-phase UX (matches AskUserQuestionCard): the user picks a choice
+  // first (selectedChoice), reviews it, then explicitly hits Send. Only on
+  // Send do we fire the MCP response. submittedChoice is the post-send
+  // freeze; selectedChoice is the pre-send pick.
+  const [selectedChoice, setSelectedChoice] = useState<ExitPlanChoice | null>(null)
+  const [otherText, setOtherText] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [submittedChoice, setSubmittedChoice] = useState<ExitPlanChoice | null>(null)
+  const [submitError, setSubmitError] = useState<string | null>(null)
+  const frozen =
+    submittedChoice !== null || status === 'done' || status === 'error'
+
+  function messageFor(choice: ExitPlanChoice): string {
+    switch (choice) {
+      case 'AcceptEdits':
+        return 'The user approved the plan. Exit plan mode and proceed with execution; the user has granted acceptEdits — auto-accept file edits as you work.'
+      case 'Default':
+        return 'The user approved the plan. Exit plan mode and proceed with execution under the default permission mode (ask before destructive actions).'
+      case 'Auto':
+        return 'The user approved the plan and asked you to proceed in auto mode — work autonomously through the steps without re-confirming each one.'
+      case 'KeepPlanning':
+        return "The user wants to keep planning. Stay in plan mode, refine or deepen the plan based on the user's next message; do not start executing yet."
+      case 'Ultraplan':
+        return 'The user wants to invoke Ultraplan to deepen the plan further. Stay in plan mode and apply an Ultraplan pass — explore alternatives, surface tradeoffs, and tighten the chosen approach before exiting.'
+      case 'Other':
+        return `The user reviewed the plan and left this instruction instead of one of the standard choices: "${otherText.trim()}". Interpret it carefully and act on it — it may be an approval with conditions, a request to revise specific parts of the plan, or a change of direction.`
+    }
+  }
+
+  async function submit() {
+    if (!selectedChoice || !permissionRequestId || frozen || submitting) return
+    // Other requires the user to actually type something — empty Other is a
+    // no-op (we'd send the model an empty string as its "instruction").
+    if (selectedChoice === 'Other' && !otherText.trim()) return
+    setSubmitting(true)
+    setSubmitError(null)
+    const message = messageFor(selectedChoice)
+    console.info('[harness tool respond] ExitPlanMode submit', {
+      permissionRequestId,
+      choice: selectedChoice,
+      length: message.length,
+    })
+    try {
+      await invoke('glyph_respond_permission', {
+        requestId: permissionRequestId,
+        behavior: 'deny',
+        message,
+      })
+      setSubmittedChoice(selectedChoice)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      console.error('[harness tool respond] ExitPlanMode failed', msg)
+      setSubmitError(msg)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  // Each button has a short label and a one-line explainer beneath. Order
+  // matches the in-terminal Claude Code TUI so muscle memory carries over.
+  const buttons: Array<{
+    choice: ExitPlanChoice
+    label: string
+    sub: string
+    primary?: boolean
+  }> = [
+    {
+      choice: 'AcceptEdits',
+      label: tr('exitPlanMode.choiceAcceptEditsLabel'),
+      sub: tr('exitPlanMode.choiceAcceptEditsSub'),
+      primary: true,
+    },
+    {
+      choice: 'Default',
+      label: tr('exitPlanMode.choiceDefaultLabel'),
+      sub: tr('exitPlanMode.choiceDefaultSub'),
+    },
+    {
+      choice: 'Auto',
+      label: tr('exitPlanMode.choiceAutoLabel'),
+      sub: tr('exitPlanMode.choiceAutoSub'),
+    },
+    {
+      choice: 'KeepPlanning',
+      label: tr('exitPlanMode.choiceKeepPlanningLabel'),
+      sub: tr('exitPlanMode.choiceKeepPlanningSub'),
+    },
+    {
+      choice: 'Ultraplan',
+      label: tr('exitPlanMode.choiceUltraplanLabel'),
+      sub: tr('exitPlanMode.choiceUltraplanSub'),
+    },
+    {
+      choice: 'Other',
+      label: tr('exitPlanMode.choiceOtherLabel'),
+      sub: tr('exitPlanMode.choiceOtherSub'),
+    },
+  ]
+
+  return (
+    <div
+      dir="auto"
+      className="rounded-2xl border border-indigo-200 bg-indigo-50/40 px-5 py-4 shadow-sm max-w-4xl mx-auto w-full"
+      data-testid="exit-plan-mode-card"
+    >
+      <div className="flex items-center gap-2 mb-3">
+        <span className={status === 'running' && !frozen ? 'animate-pulse' : ''}>
+          {frozen ? '✓' : '🧭'}
+        </span>
+        <span className="text-sm font-semibold text-indigo-900">
+          {frozen
+            ? tr('exitPlanMode.headerSent', { choice: submittedChoice ?? '' })
+            : tr('exitPlanMode.headerAsking')}
+        </span>
+      </div>
+
+      {/* Plan body. We render as preformatted text so structure (lists,
+          code blocks, indentation) survives. A proper markdown render with
+          react-markdown is a v0.2 polish — for v0.1 the model's own
+          formatting is good enough. */}
+      <div
+        className="rounded-lg bg-white/80 border border-bg-3 p-3 mb-4 max-h-[420px] overflow-auto"
+        dir="auto"
+      >
+        <pre className="whitespace-pre-wrap text-[13.5px] leading-[1.55] text-fg-1 font-sans m-0">
+          {plan || tr('exitPlanMode.noPlan')}
+        </pre>
+      </div>
+
+      {/* Choice grid. Buttons SELECT a choice (radio-like); they do NOT
+          submit. Selected button is visually highlighted; user must hit Send
+          below to actually transmit. This matches AskUserQuestionCard's
+          select-then-send pattern and prevents accidental commit on a
+          mis-click. The frozen state shows the chosen one highlighted. */}
+      <div className="grid gap-2">
+        {buttons.map((b) => {
+          const isSelected = selectedChoice === b.choice && !frozen
+          const isSubmitted = submittedChoice === b.choice
+          const highlighted = isSelected || isSubmitted
+          const baseClass = b.primary
+            ? 'col-span-2 px-4 py-2.5 rounded-lg text-sm font-semibold transition'
+            : 'px-3 py-2 rounded-lg text-[13px] font-medium transition'
+          const stateClass = highlighted
+            ? 'bg-indigo-600 text-white shadow-sm ring-2 ring-indigo-300/60'
+            : frozen
+            ? 'bg-bg-2 text-fg-3 cursor-not-allowed'
+            : 'bg-white text-fg-1 border border-bg-3 hover:bg-bg-1 hover:border-indigo-300'
+          return (
+            <button
+              key={b.choice}
+              type="button"
+              disabled={frozen || submitting}
+              onClick={() => setSelectedChoice(b.choice)}
+              className={`${baseClass} ${stateClass} text-start ${
+                frozen ? 'cursor-default' : 'cursor-pointer'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div dir="auto">{b.label}</div>
+                  <div
+                    className={`text-[11.5px] mt-0.5 ${
+                      highlighted ? 'text-white/80' : 'text-fg-2'
+                    }`}
+                    dir="auto"
+                  >
+                    {b.sub}
+                  </div>
+                </div>
+                {highlighted && <span className="text-base shrink-0">✓</span>}
+              </div>
+            </button>
+          )
+        })}
+      </div>
+
+      {/* Other free-text input: only shown when the user picks the Other
+          button. Disabled when frozen so the user can still see what they
+          typed after submission. */}
+      {selectedChoice === 'Other' && (
+        <div className="mt-3">
+          <textarea
+            autoFocus
+            disabled={frozen || submitting}
+            value={otherText}
+            onChange={(e) => setOtherText(e.target.value)}
+            placeholder={tr('exitPlanMode.customPlaceholder')}
+            dir="auto"
+            rows={3}
+            className="w-full rounded-lg border border-bg-3 bg-white px-3 py-2 text-sm text-fg-1 focus:outline-none focus:ring-2 focus:ring-indigo-300 resize-y"
+          />
+        </div>
+      )}
+
+      <div className="mt-4 flex items-center justify-between gap-3">
+        <div className="text-[12px] text-fg-2">
+          {frozen
+            ? tr('exitPlanMode.statusSent')
+            : selectedChoice === 'Other' && !otherText.trim()
+            ? tr('exitPlanMode.statusTypeFirst')
+            : selectedChoice
+            ? tr('exitPlanMode.statusReadyToSend')
+            : tr('exitPlanMode.statusPickFirst')}
+        </div>
+        <button
+          type="button"
+          disabled={
+            !selectedChoice ||
+            submitting ||
+            frozen ||
+            (selectedChoice === 'Other' && !otherText.trim())
+          }
+          onClick={submit}
+          className={`rounded-lg px-4 py-1.5 text-sm font-semibold transition ${
+            !selectedChoice ||
+            submitting ||
+            frozen ||
+            (selectedChoice === 'Other' && !otherText.trim())
+              ? 'bg-bg-3 text-fg-3 cursor-not-allowed'
+              : 'bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm'
+          }`}
+        >
+          {submitting
+            ? tr('exitPlanMode.submitting')
+            : frozen
+            ? tr('exitPlanMode.submitted')
+            : tr('exitPlanMode.submit')}
+        </button>
+      </div>
+
+      {submitError && (
+        <div
+          className="mt-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700"
+          dir="auto"
+        >
+          {tr('exitPlanMode.submitError')} {submitError}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// Per the AskUserQuestion tool contract (from claude's system prompt):
+// "If you recommend a specific option, make that the first option in the
+// list and add '(Recommended)' at the end of the label." We honor that
+// hint by badging + pre-selecting the option. cleanLabel strips the suffix
+// for display so the chip doesn't repeat the badge text; the canonical
+// label (with the suffix) is still sent back in the tool_result so the
+// model recognizes which option the user picked.
+function isRecommendedLabel(label: string): boolean {
+  return /\s*\(recommended\)\s*$/i.test(label.trim())
+}
+function cleanLabel(label: string): string {
+  return label.replace(/\s*\(recommended\)\s*$/i, '').trim()
+}
+
+function AskUserQuestionCard({
+  sessionUid,
+  toolUseId,
+  permissionRequestId,
+  input,
+  status,
+}: {
+  sessionUid: string
+  toolUseId: string
+  permissionRequestId?: string
+  input: AskUserQuestionInput
+  status: 'running' | 'done' | 'error'
+}) {
+  const { t: tr } = useTranslation('modals')
+  const questions = Array.isArray(input?.questions) ? input.questions : []
+  // Selections keyed by question text. For single-select, value is a single
+  // label string; for multi-select, value is a Set of labels. "Other" lives
+  // in `other` map keyed by question text — when populated and selected, it
+  // overrides the label slot for that question.
+  //
+  // No pre-selection. The (Recommended) badge stays purely visual — the
+  // model marks one option per single-select question and Glyph renders a
+  // star badge, but the user must explicitly click to choose. Earlier we
+  // pre-selected the recommended option for one-click confirm, which read
+  // as "the system answered for me" once auto-advance + auto-submit
+  // landed on top: the option already looked picked, the tab dot already
+  // looked completed, and the next click felt like a re-confirm rather
+  // than a first choice. Yoav called this out 2026-05-20; dropping the
+  // pre-selection while keeping the badge is the fix.
+  const [selections, setSelections] = useState<Record<string, string | Set<string>>>(
+    {}
+  )
+  const [otherText, setOtherText] = useState<Record<string, string>>({})
+  const [submitted, setSubmitted] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [submitError, setSubmitError] = useState<string | null>(null)
+  // Phase 2 polish: when there are multiple questions, render them as tabs
+  // (matches the VS Code Claude extension's AskUserQuestion UI). Single-
+  // question case falls back to the inline layout — tabs add clutter when
+  // there's nothing to navigate between.
+  const [activeTabIndex, setActiveTabIndex] = useState(0)
+  // Auto-submit arming flag. Set to true when the user picks a real option
+  // (not "Other") on the LAST tab, *and* the form has no multi-select
+  // questions. A useEffect below watches selections and submits as soon as
+  // every question is answered. Multi-select forms intentionally never
+  // arm — the user always confirms those with the explicit Send button.
+  const [autoSubmitArmed, setAutoSubmitArmed] = useState(false)
+  const hasMultiSelectQuestion = questions.some((q) => Boolean(q.multiSelect))
+  // The tool gets marked 'done' by the existing sdk:tool_result handler; the
+  // card freezes when that happens so the read-only summary survives across
+  // re-renders. We don't reset `submitted` on `done` — the user already
+  // confirmed their choice locally.
+  const frozen = submitted || status === 'done' || status === 'error'
+
+  function pickSingle(qText: string, label: string) {
+    setSelections((s) => ({ ...s, [qText]: label }))
+    // Auto-advance UX (matches Visual Studio / the VS Code Claude extension):
+    // picking a regular option on a single-select question advances to the
+    // next tab; on the last tab it arms an auto-submit. "Other" never
+    // advances — the user is about to type and needs the input to stay
+    // visible. Multi-select questions don't call pickSingle at all, so the
+    // toggleMulti path is exempt by construction.
+    if (label === '__other__') return
+    if (questions.length > 1 && activeTabIndex < questions.length - 1) {
+      const next = activeTabIndex + 1
+      console.info('[harness askUser advance]', {
+        from: activeTabIndex,
+        to: next,
+        questionHeader: questions[activeTabIndex]?.header,
+      })
+      setActiveTabIndex(next)
+      return
+    }
+    if (!hasMultiSelectQuestion) {
+      console.info('[harness askUser arm-autosubmit]', {
+        activeTabIndex,
+        totalTabs: questions.length,
+      })
+      setAutoSubmitArmed(true)
+    }
+  }
+  function toggleMulti(qText: string, label: string) {
+    setSelections((s) => {
+      const cur = s[qText]
+      const set = cur instanceof Set ? new Set(cur) : new Set<string>()
+      if (set.has(label)) set.delete(label)
+      else set.add(label)
+      return { ...s, [qText]: set }
+    })
+  }
+  function isPicked(qText: string, label: string): boolean {
+    const cur = selections[qText]
+    if (cur instanceof Set) return cur.has(label)
+    return cur === label
+  }
+
+  // Format the natural-language summary string per the observed wire contract.
+  // For multi-select, labels are comma-joined. For "Other", the user's typed
+  // text replaces the label.
+  function formatSummary(): string {
+    const parts: string[] = []
+    for (const q of questions) {
+      const cur = selections[q.question]
+      let answerStr = ''
+      if (cur instanceof Set) {
+        answerStr = Array.from(cur).join(', ')
+      } else if (typeof cur === 'string') {
+        answerStr = cur
+      }
+      if (cur === '__other__' || (cur instanceof Set && cur.has('__other__'))) {
+        const other = (otherText[q.question] || '').trim()
+        if (other) {
+          if (cur instanceof Set) {
+            const rest = Array.from(cur).filter((x) => x !== '__other__')
+            answerStr = [...rest, other].join(', ')
+          } else {
+            answerStr = other
+          }
+        }
+      }
+      parts.push(`"${q.question}"="${answerStr}"`)
+    }
+    return `User has answered your questions: ${parts.join(
+      ', '
+    )}. You can now continue with the user's answers in mind.`
+  }
+
+  function allAnswered(): boolean {
+    return questions.every((q) => {
+      const cur = selections[q.question]
+      if (cur instanceof Set) {
+        if (cur.size === 0) return false
+        if (cur.has('__other__') && !(otherText[q.question] || '').trim()) return false
+        return true
+      }
+      if (cur === '__other__') return Boolean((otherText[q.question] || '').trim())
+      return Boolean(cur)
+    })
+  }
+
+  // Auto-submit effect: fires once `autoSubmitArmed` is true and every
+  // question has a valid answer. The arming is gated by pickSingle so this
+  // only ever runs after a user-driven pick on the last tab; the answered
+  // check guards against partial state (e.g., an Other field still empty).
+  useEffect(() => {
+    if (!autoSubmitArmed) return
+    if (frozen || submitting) return
+    if (hasMultiSelectQuestion) return
+    if (!allAnswered()) return
+    console.info('[harness askUser auto-submit fire]', {
+      totalTabs: questions.length,
+    })
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: auto-submit guard is gated by autoSubmitArmed above, so this only fires once per pick. Clearing the flag in-effect is the whole point — we cannot move it to the picking event handler because the picker doesn't know if all tabs are answered.
+    setAutoSubmitArmed(false)
+    void submit()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoSubmitArmed, selections, otherText])
+
+  async function submit() {
+    if (!allAnswered() || submitting) return
+    setSubmitting(true)
+    setSubmitError(null)
+    const content = formatSummary()
+    console.info('[harness tool respond] AskUserQuestion submit', {
+      sessionUid,
+      toolUseId,
+      length: content.length,
+    })
+    try {
+      if (permissionRequestId) {
+        await invoke('glyph_respond_permission', {
+          requestId: permissionRequestId,
+          behavior: 'deny',
+          message: content,
+        })
+      } else {
+        await invoke('send_tool_result', {
+          sessionUid,
+          toolUseId,
+          content,
+          isError: false,
+        })
+      }
+      setSubmitted(true)
+      // Arm the AskUserQuestion watchdog (see Session.askUserSubmittedAt
+      // comment). App.tsx listens for this and flips the session-level
+      // flag so the sdk:result handler can catch a misnarration.
+      window.dispatchEvent(
+        new CustomEvent('glyph:askuser-submitted', {
+          detail: { sessionUid },
+        })
+      )
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      console.error('[harness tool respond] AskUserQuestion failed', msg)
+      setSubmitError(msg)
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  // The card is rendered full-width, aligned with the assistant column so
+  // the user immediately sees "Claude is asking you something." Border is
+  // the same warm amber the running tool pill uses so the visual treatment
+  // says "in flight" without re-inventing a color.
+  return (
+    <div
+      dir={i18n.dir()}
+      className="rounded-2xl border border-amber-200 bg-amber-50/60 px-5 py-4 shadow-sm max-w-4xl mx-auto w-full"
+      data-testid="ask-user-question-card"
+    >
+      <div className="flex items-center gap-2 mb-3">
+        <span className={status === 'running' && !frozen ? 'animate-pulse' : ''}>
+          {frozen ? '✓' : '❓'}
+        </span>
+        <span className="text-sm font-semibold text-amber-900">
+          {frozen ? tr('askUser.headerSent') : tr('askUser.headerAsking')}
+        </span>
+      </div>
+
+      {/* Phase 2 polish: tab strip for multi-question case (matches VS Code
+          Claude extension's AskUserQuestion UI). Each tab shows the question
+          header + a status dot (✓ when complete). Only the active tab's body
+          is rendered below. Single-question case skips this entirely. */}
+      {questions.length > 1 && (
+        <div
+          dir={i18n.dir()}
+          className="flex items-stretch gap-1 mb-4 border-b border-amber-200/70 overflow-x-auto"
+          role="tablist"
+        >
+          {questions.map((q, qi) => {
+            const active = qi === activeTabIndex
+            const cur = selections[q.question]
+            const isComplete = (() => {
+              if (cur instanceof Set) {
+                if (cur.size === 0) return false
+                if (cur.has('__other__') && !(otherText[q.question] || '').trim())
+                  return false
+                return true
+              }
+              if (cur === '__other__')
+                return Boolean((otherText[q.question] || '').trim())
+              return Boolean(cur)
+            })()
+            return (
+              <button
+                key={qi}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveTabIndex(qi)}
+                className={`px-3 py-1.5 text-[13px] font-medium border-b-2 -mb-[1px] whitespace-nowrap transition cursor-pointer ${
+                  active
+                    ? 'border-amber-600 text-amber-900'
+                    : 'border-transparent text-fg-2 hover:text-fg-1 hover:border-amber-300'
+                }`}
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <span dir="auto">{q.header}</span>
+                  {isComplete && (
+                    <span
+                      className={`inline-block w-1.5 h-1.5 rounded-full ${
+                        active ? 'bg-emerald-600' : 'bg-emerald-500/70'
+                      }`}
+                    />
+                  )}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      <div className="space-y-5">
+        {questions.map((q, qi) => {
+          // In multi-question mode, hide all tabs except the active one. The
+          // qi index is preserved so the body code (selections, otherText
+          // keys, "Other" logic) stays untouched.
+          if (questions.length > 1 && qi !== activeTabIndex) return null
+          const multi = Boolean(q.multiSelect)
+          return (
+            <div key={qi} className="space-y-2">
+              <div className="flex items-baseline gap-2">
+                <span className="inline-block rounded-full bg-amber-200/70 text-amber-900 text-[10px] font-mono px-2 py-0.5">
+                  {q.header}
+                </span>
+                <p className="text-[15px] font-medium text-fg-1" dir="auto">
+                  {q.question}
+                </p>
+              </div>
+              <div className="grid gap-1.5">
+                {q.options.map((opt, oi) => {
+                  const picked = isPicked(q.question, opt.label)
+                  const recommended = isRecommendedLabel(opt.label)
+                  return (
+                    <button
+                      key={oi}
+                      type="button"
+                      disabled={frozen}
+                      onClick={() => {
+                        if (multi) toggleMulti(q.question, opt.label)
+                        else pickSingle(q.question, opt.label)
+                      }}
+                      className={`text-start rounded-lg border px-3 py-2 transition ${
+                        picked
+                          ? 'border-amber-500 bg-white shadow-sm ring-2 ring-amber-300/60'
+                          : recommended
+                          ? 'border-amber-300 bg-amber-50/40 hover:bg-white'
+                          : 'border-bg-3 bg-white/70 hover:bg-white'
+                      } ${frozen ? 'opacity-70 cursor-default' : 'cursor-pointer'}`}
+                    >
+                      <div className="flex items-start gap-2">
+                        <span
+                          className={`mt-1 inline-flex items-center justify-center shrink-0 ${
+                            multi ? 'rounded-[4px]' : 'rounded-full'
+                          } w-4 h-4 border ${
+                            picked ? 'bg-amber-500 border-amber-500 text-white' : 'border-fg-3'
+                          }`}
+                        >
+                          {picked && <span className="text-[10px] leading-none">✓</span>}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-sm font-medium text-fg-1" dir="auto">
+                              {cleanLabel(opt.label)}
+                            </span>
+                            {recommended && (
+                              <span className="inline-flex items-center gap-1 rounded-full bg-amber-500 text-white text-[10px] font-semibold px-1.5 py-0.5 leading-none">
+                                {tr('askUser.recommendedBadge')}
+                              </span>
+                            )}
+                          </div>
+                          {opt.description && (
+                            <div className="text-[13px] text-fg-2 mt-0.5" dir="auto">
+                              {opt.description}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </button>
+                  )
+                })}
+                {/* "Other" free-text — always offered per AskUserQuestion spec. */}
+                <button
+                  type="button"
+                  disabled={frozen}
+                  onClick={() => {
+                    if (multi) toggleMulti(q.question, '__other__')
+                    else pickSingle(q.question, '__other__')
+                  }}
+                  className={`text-start rounded-lg border border-dashed px-3 py-2 transition ${
+                    isPicked(q.question, '__other__')
+                      ? 'border-amber-500 bg-white ring-2 ring-amber-300/60'
+                      : 'border-fg-3/40 bg-white/40 hover:bg-white/70'
+                  } ${frozen ? 'opacity-70 cursor-default' : 'cursor-pointer'}`}
+                >
+                  <div className="text-sm text-fg-2">{tr('askUser.otherOption')}</div>
+                  {isPicked(q.question, '__other__') && (
+                    <input
+                      autoFocus
+                      disabled={frozen}
+                      value={otherText[q.question] || ''}
+                      onChange={(e) =>
+                        setOtherText((t) => ({ ...t, [q.question]: e.target.value }))
+                      }
+                      placeholder={tr('askUser.otherPlaceholder')}
+                      dir="auto"
+                      className="mt-2 w-full rounded-md border border-bg-3 px-2 py-1 text-sm bg-white text-fg-1 focus:outline-none focus:ring-2 focus:ring-amber-300"
+                      onClick={(e) => e.stopPropagation()}
+                    />
+                  )}
+                </button>
+              </div>
+            </div>
+          )
+        })}
+      </div>
+
+      <div className="mt-4 flex items-center justify-between gap-3">
+        <div className="text-[12px] text-fg-2">
+          {frozen
+            ? tr('askUser.statusSent')
+            : tr('askUser.statusPrompt')}
+        </div>
+        <button
+          type="button"
+          disabled={!allAnswered() || submitting || frozen}
+          onClick={submit}
+          className={`rounded-lg px-4 py-1.5 text-sm font-semibold transition ${
+            !allAnswered() || submitting || frozen
+              ? 'bg-bg-3 text-fg-3 cursor-not-allowed'
+              : 'bg-amber-600 text-white hover:bg-amber-700 shadow-sm'
+          }`}
+        >
+          {submitting ? tr('askUser.submitting') : frozen ? tr('askUser.submitted') : tr('askUser.submit')}
+        </button>
+      </div>
+      {submitError && (
+        <div
+          className="mt-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700"
+          dir="auto"
+        >
+          {tr('askUser.submitError')} {submitError}
+        </div>
+      )}
+    </div>
+  )
+}
+
+// Phase 3 of _plans/2026-05-20-claude-harness-coverage-infrastructure.md
+// (focused plan: _plans/2026-05-20-phase3-registry-and-l1-dispatcher.md):
+// the if/else chain that used to live inside ToolBubble is now declarative
+// here. Adding a 5th harness tool means one new entry, not one new branch
+// buried in dispatch logic. The shape mirrors src-tauri/src/harness.rs so
+// "this tool needs a UI response" is encoded once on each side.
+//
+// Why inline in App.tsx instead of a new src/harness/registry.tsx file:
+// every render function points at a card component (AskUserQuestionCard,
+// ExitPlanModeCard, ...) defined IN App.tsx. Pulling the registry out
+// without first extracting the cards would create a circular dep. When
+// the cards eventually move into src/harness/*, the map moves with them.
+interface ToolHandler {
+  // True if the harness stream is waiting on Glyph to post a tool_result
+  // (AskUserQuestion, ExitPlanMode). Display-only handlers (TodoWrite,
+  // Tasks panel) set false. Mirrors harness::ToolMeta::requires_response
+  // on the Rust side — keep the two in sync when adding a new entry.
+  requiresResponse: boolean
+  // React 19 removed the global JSX namespace; ReactElement is the
+  // type returned by JSX expressions and is API-stable across React majors.
+  render: (message: ChatMessage, sessionUid: string) => ReactElement
+}
+
+const TOOL_HANDLERS: Record<string, ToolHandler> = {
+  AskUserQuestion: {
+    requiresResponse: true,
+    render: (message, sessionUid) => (
+      <AskUserQuestionCard
+        sessionUid={sessionUid}
+        toolUseId={message.tool!.tool_use_id || ''}
+        permissionRequestId={message.tool!.permission_request_id}
+        input={message.tool!.input as unknown as AskUserQuestionInput}
+        status={message.tool!.status}
+      />
+    ),
+  },
+  // TodoWrite renders as a live checklist instead of a pill. Auto-allowed
+  // at the MCP level (no UI permission flow needed), so it arrives via
+  // sdk:tool_use just like Bash/Read/etc., but the model's intent is
+  // *display* — the user wants to see the todos, not just know it ran.
+  // See _plans/2026-05-20-stream-json-observed-contract.md.
+  TodoWrite: {
+    requiresResponse: false,
+    render: (message) => (
+      <TodoWriteCard input={message.tool!.input as unknown as TodoWriteInput} />
+    ),
+  },
+  // Synthetic aggregator bubble for the Task* family. Created by the
+  // sdk:tool_use listener (not by claude) to consolidate multiple
+  // TaskCreate / TaskUpdate / Task* calls into one panel. The name is
+  // private to Glyph so claude can't emit it accidentally.
+  [TASKS_PANEL_TOOL_NAME]: {
+    requiresResponse: false,
+    render: (message) => (
+      <TasksPanelCard input={message.tool!.input as unknown as TasksPanelInput} />
+    ),
+  },
+  // ExitPlanMode arrives via the MCP permission bridge with
+  // tool_input={plan:"<markdown>"}. The card renders the plan and offers
+  // 5 next-step buttons; the chosen action is sent back via
+  // glyph_respond_permission as deny+message (same pattern as
+  // AskUserQuestion) — the message wording tells the model which mode
+  // to continue in.
+  ExitPlanMode: {
+    requiresResponse: true,
+    render: (message) => (
+      <ExitPlanModeCard
+        permissionRequestId={message.tool!.permission_request_id}
+        input={message.tool!.input as unknown as ExitPlanModeInput}
+        status={message.tool!.status}
+      />
+    ),
+  },
+}
+
+function resolveToolHandler(name: string): ToolHandler | null {
+  return TOOL_HANDLERS[name] ?? null
+}
+
 function ToolBubble({
   message,
+  sessionUid,
   findHighlights,
   findActiveMatch,
 }: {
   message: ChatMessage
+  // Phase 1: session uid threaded so interactive tool bubbles can call
+  // send_tool_result. The simple Bash/Read/Edit/Grep pill path ignores it.
+  sessionUid: string
   findHighlights?: FindMatch[]
   findActiveMatch?: FindMatch | null
 }) {
   const tool = message.tool
   if (!tool) return null
+  // Registry lookup first — covers the four dedicated cards
+  // (AskUserQuestion, TodoWrite, Tasks panel, ExitPlanMode). The catch-all
+  // and generic-pill branches below cover the rest.
+  const handler = resolveToolHandler(tool.name)
+  if (handler) {
+    console.info('[harness tool render]', {
+      name: tool.name,
+      requiresResponse: handler.requiresResponse,
+    })
+    return handler.render(message, sessionUid)
+  }
+  // Phase 5b: catch-all for ANY tool that arrived via the MCP permission
+  // bridge but doesn't have a dedicated handler above. Without this branch
+  // the user would see a frozen pill and claude would block on stdin
+  // forever — see _plans/2026-05-20-claude-harness-coverage-infrastructure.md.
+  if (tool.permission_request_id && tool.status === 'running') {
+    console.info('[harness tool render] stuck-session fallback', {
+      name: tool.name,
+      requestId: tool.permission_request_id,
+    })
+    return (
+      <StuckSessionCard
+        permissionRequestId={tool.permission_request_id}
+        toolName={tool.name}
+        input={tool.input}
+        status={tool.status}
+      />
+    )
+  }
   const status = tool.status
   // ToolBubble renders only the tool name and a 1-line summary. The full
   // tool.input JSON and tool.output text aren't shown - so engine matches
@@ -3293,7 +4773,48 @@ function ToolBubble({
     )
       return i.file_path
     if (tool.name === 'Bash' && typeof i.command === 'string') return i.command
+    if (tool.name === 'PowerShell' && typeof i.command === 'string') return i.command
     if (tool.name === 'Grep' && typeof i.pattern === 'string') return i.pattern
+    if (tool.name === 'Glob' && typeof i.pattern === 'string') return i.pattern
+    // Subagent / background-task family: surface enough of the input that the
+    // user can tell what each pill *is* without expanding it. TaskCreate has
+    // description + subagent_type; TaskUpdate carries a status change; the
+    // rest reference a task_id. Without this Glyph stacks identical green
+    // `✓ TaskCreate` pills (reported 2026-05-20) — not a Glyph bug strictly,
+    // but a UX gap we can close trivially by reading the input.
+    if (tool.name === 'TaskCreate') {
+      const desc = typeof i.description === 'string' ? i.description.trim() : ''
+      const sub = typeof i.subagent_type === 'string' ? i.subagent_type : ''
+      if (desc && sub) return `${sub} · ${desc}`
+      if (desc) return desc
+      if (sub) return sub
+      return ''
+    }
+    if (tool.name === 'TaskUpdate') {
+      const tid = typeof i.task_id === 'string' ? i.task_id.slice(0, 8) : ''
+      const st = typeof i.status === 'string' ? i.status : ''
+      if (tid && st) return `${tid} → ${st}`
+      if (st) return st
+      if (tid) return tid
+      return ''
+    }
+    if (
+      (tool.name === 'TaskGet' ||
+        tool.name === 'TaskOutput' ||
+        tool.name === 'TaskStop') &&
+      typeof i.task_id === 'string'
+    ) {
+      return i.task_id.slice(0, 8)
+    }
+    if (tool.name === 'TaskList') return 'list active tasks'
+    // Skill / agent invocation
+    if (tool.name === 'Skill' && typeof i.skill === 'string') return i.skill
+    if (tool.name === 'Agent') {
+      const desc = typeof i.description === 'string' ? i.description : ''
+      const sub = typeof i.subagent_type === 'string' ? i.subagent_type : ''
+      if (sub && desc) return `${sub} · ${desc}`
+      return sub || desc
+    }
     return ''
   })()
   return (
@@ -3318,9 +4839,21 @@ function ToolBubble({
         {hiddenMatchCount > 0 && (
           <span
             className="bg-yellow-200 text-yellow-900 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none"
-            title={`${hiddenMatchCount} תוצאות חיפוש בקלט/פלט של הכלי`}
+            title={i18n.t('chat:tool.hiddenMatchesTitle', { count: hiddenMatchCount })}
           >
             +{hiddenMatchCount}
+          </span>
+        )}
+        {/* v0.2 #5: subagent badge — surfaces when the tool_use was
+            emitted by a subagent rather than the primary turn. Truncated
+            id is enough to correlate visually with the Agent pill above. */}
+        {tool.parent_tool_use_id && (
+          <span
+            dir="ltr"
+            className="bg-purple-100 text-purple-700 rounded-full px-1.5 py-0.5 text-[10px] font-mono leading-none"
+            title={`via subagent ${tool.parent_tool_use_id}`}
+          >
+            ↳ subagent
           </span>
         )}
       </div>
@@ -3346,6 +4879,7 @@ function InitModal({
   onClose,
   onSuccess,
 }: InitModalProps) {
+  const { t: tr } = useTranslation('modals')
   const [projectName, setProjectName] = useState(defaultProjectName)
   const [language, setLanguage] = useState('')
   const [framework, setFramework] = useState('')
@@ -3447,13 +4981,13 @@ function InitModal({
       >
         <div className="px-6 py-4 border-b border-default flex items-center justify-between">
           <h2 className="text-lg font-semibold text-fg-1">
-            ⚙ אתחל פרויקט · /init
+            {tr('init.title')}
           </h2>
           <button
             onClick={onClose}
             disabled={busy}
             className="text-fg-3 hover:text-fg-1 text-xl leading-none disabled:opacity-40"
-            aria-label="סגור"
+            aria-label={tr('init.closeAria')}
           >
             ×
           </button>
@@ -3461,13 +4995,13 @@ function InitModal({
 
         <div className="px-6 py-4 space-y-3 text-sm">
           <p className="text-xs text-fg-2 leading-relaxed">
-            Glyph ישלח את הפרטים האלה ל-Claude וייצור{' '}
+            {tr('init.intro1')}{' '}
             <code className="bg-surface-2 px-1 rounded font-mono">CLAUDE.md</code>{' '}
-            בתיקיית סביבת העבודה. אפשר להשאיר שדות ריקים - Claude ימלא TODO לפי הצורך.
+            {tr('init.intro2')}
           </p>
 
           <label className="block">
-            <span className="text-xs text-fg-2 block mb-1">שם הפרויקט</span>
+            <span className="text-xs text-fg-2 block mb-1">{tr('init.projectName')}</span>
             <input
               ref={firstFieldRef}
               dir="auto"
@@ -3480,7 +5014,7 @@ function InitModal({
 
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
-              <span className="text-xs text-fg-2 block mb-1">שפה ראשית</span>
+              <span className="text-xs text-fg-2 block mb-1">{tr('init.primaryLanguage')}</span>
               <input
                 dir="auto"
                 value={language}
@@ -3491,7 +5025,7 @@ function InitModal({
               />
             </label>
             <label className="block">
-              <span className="text-xs text-fg-2 block mb-1">פריימוורק / סטאק</span>
+              <span className="text-xs text-fg-2 block mb-1">{tr('init.framework')}</span>
               <input
                 dir="auto"
                 value={framework}
@@ -3504,7 +5038,7 @@ function InitModal({
           </div>
 
           <label className="block">
-            <span className="text-xs text-fg-2 block mb-1">תיאור קצר (לא חובה)</span>
+            <span className="text-xs text-fg-2 block mb-1">{tr('init.description')}</span>
             <textarea
               dir="auto"
               value={description}
@@ -3517,7 +5051,7 @@ function InitModal({
 
           <label className="block">
             <span className="text-xs text-fg-2 block mb-1">
-              קונבנציות שתרצה שיאכפו (לא חובה)
+              {tr('init.conventions')}
             </span>
             <textarea
               dir="auto"
@@ -3525,7 +5059,7 @@ function InitModal({
               onChange={(e) => setConventions(e.target.value)}
               disabled={busy}
               rows={3}
-              placeholder="לדוגמה: tabs, lowercase identifiers, no semicolons..."
+              placeholder={tr('init.conventionsPlaceholder')}
               className="w-full border border-strong rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none resize-none disabled:bg-surface-1"
             />
           </label>
@@ -3543,14 +5077,14 @@ function InitModal({
             disabled={busy}
             className="text-sm px-4 py-1.5 rounded-lg border border-strong hover:bg-surface-0 disabled:opacity-50"
           >
-            ביטול
+            {tr('init.cancel')}
           </button>
           <button
             onClick={handleGenerate}
             disabled={busy}
             className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-border-strong"
           >
-            {busy ? 'מייצר...' : 'יצירת CLAUDE.md'}
+            {busy ? tr('init.submitBusy') : tr('init.submitIdle')}
           </button>
         </div>
       </div>
@@ -3579,7 +5113,8 @@ interface CommandPaletteProps {
 }
 
 function CommandPalette({ items, onPick, onClose }: CommandPaletteProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+
   console.info('[glyph cmdk] palette rendered', { itemCount: items.length })
   const [query, setQuery] = useState('')
   const [idx, setIdx] = useState(0)
@@ -3599,12 +5134,13 @@ function CommandPalette({ items, onPick, onClose }: CommandPaletteProps) {
   }, [items, query])
   // Clamp idx to filtered length whenever the filter changes.
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: clamps cursor when filter shrinks the list; gated by `idx >= filtered.length` so it bails when the index is already valid.
     if (idx >= filtered.length) setIdx(Math.max(0, filtered.length - 1))
   }, [filtered.length, idx])
   const submit = () => {
     const item = filtered[idx]
     if (item) {
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph cmdk] picked', { value: item.value, kind: item.kind })
       onPick(item)
     }
@@ -3641,14 +5177,14 @@ function CommandPalette({ items, onPick, onClose }: CommandPaletteProps) {
                 onClose()
               }
             }}
-            placeholder="חפש פקודה…"
+            placeholder={tr('commandPalette.placeholder')}
             className="w-full bg-surface-1 border border-default rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
           />
         </div>
         <div className="overflow-y-auto flex-1" role="listbox">
           {filtered.length === 0 ? (
             <div className="px-4 py-6 text-sm text-fg-2 text-center">
-              לא נמצאו פקודות.
+              {tr('commandPalette.noResults')}
             </div>
           ) : (
             filtered.map((item, i) => {
@@ -3714,7 +5250,8 @@ interface SessionSwitcherProps {
 }
 
 function SessionSwitcher({ items, onPick, onClose }: SessionSwitcherProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+
   console.info('[glyph cmdp] switcher rendered', { itemCount: items.length })
   const [query, setQuery] = useState('')
   const [idx, setIdx] = useState(0)
@@ -3732,12 +5269,13 @@ function SessionSwitcher({ items, onPick, onClose }: SessionSwitcherProps) {
     )
   }, [items, query])
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: clamps cursor when filter shrinks the list; gated by `idx >= filtered.length` so it bails when the index is already valid.
     if (idx >= filtered.length) setIdx(Math.max(0, filtered.length - 1))
   }, [filtered.length, idx])
   const submit = () => {
     const item = filtered[idx]
     if (item) {
-      // eslint-disable-next-line no-console
+
       console.info('[glyph cmdp] picked', { uid: item.uid, kind: item.kind })
       onPick(item)
     }
@@ -3774,14 +5312,14 @@ function SessionSwitcher({ items, onPick, onClose }: SessionSwitcherProps) {
                 onClose()
               }
             }}
-            placeholder="חפש שיחה (פתוחה או בארכיון)…"
+            placeholder={tr('sessionSwitcher.placeholder')}
             className="w-full bg-surface-1 border border-default rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
           />
         </div>
         <div className="overflow-y-auto flex-1" role="listbox">
           {filtered.length === 0 ? (
             <div className="px-4 py-6 text-sm text-fg-2 text-center">
-              לא נמצאו שיחות.
+              {tr('sessionSwitcher.noResults')}
             </div>
           ) : (
             filtered.map((item, i) => {
@@ -3808,7 +5346,7 @@ function SessionSwitcher({ items, onPick, onClose }: SessionSwitcherProps) {
                         : 'bg-surface-3 text-fg-2'
                     }`}
                   >
-                    {item.kind === 'open' ? 'פעיל' : 'ארכיון'}
+                    {item.kind === 'open' ? tr('sessionSwitcher.badgeOpen') : tr('sessionSwitcher.badgeArchived')}
                   </span>
                   <span dir="auto" className="text-fg-1 font-medium truncate flex-1">
                     {item.title}
@@ -3831,10 +5369,11 @@ function SessionSwitcher({ items, onPick, onClose }: SessionSwitcherProps) {
 }
 
 function KeybindingsModal({ onClose }: KeybindingsModalProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+
   console.info('[glyph keybindings] KeybindingsModal rendered')
   useEffect(() => {
-    // eslint-disable-next-line no-console
+
     console.info('[glyph keybindings] modal mounted - Esc to close')
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return
@@ -3846,79 +5385,79 @@ function KeybindingsModal({ onClose }: KeybindingsModalProps) {
     window.addEventListener('keydown', onKey)
     return () => {
       window.removeEventListener('keydown', onKey)
-      // eslint-disable-next-line no-console
+
       console.info('[glyph keybindings] modal unmounted')
     }
   }, [onClose])
 
-  // Grouped reference. Description column is Hebrew (matching the rest of
-  // Glyph's chrome); keys are Latin so they read LTR inside an RTL row -
-  // dir="ltr" on the kbd cell keeps the visual order natural.
+  // Grouped reference. Description column gets the active UI language;
+  // keys are Latin so they read LTR inside an RTL row - dir="ltr" on the
+  // kbd cell keeps the visual order natural.
   const groups: Array<{ title: string; rows: Array<{ keys: string; desc: string }> }> = [
     {
-      title: 'ניווט בין שיחות',
+      title: tr('keybindings.sessions.title'),
       rows: [
-        { keys: 'Ctrl/Cmd + T', desc: 'שיחה חדשה' },
-        { keys: 'Ctrl/Cmd + Shift + T', desc: 'פתח מחדש את השיחה האחרונה שנסגרה' },
-        { keys: 'Ctrl/Cmd + W', desc: 'סגירת השיחה הפעילה' },
-        { keys: 'Ctrl/Cmd + Tab', desc: 'מעבר לשיחה הבאה' },
-        { keys: 'Ctrl/Cmd + Shift + Tab', desc: 'מעבר לשיחה הקודמת' },
-        { keys: 'Ctrl/Cmd + 1..8', desc: 'מעבר לשיחה לפי מספר' },
-        { keys: 'Ctrl/Cmd + 9', desc: 'מעבר לשיחה האחרונה' },
-        { keys: 'Ctrl/Cmd + K', desc: 'פלטת פקודות גלובלית' },
-        { keys: 'Ctrl/Cmd + P', desc: 'חיפוש שיחה (פתוחות + ארכיון)' },
+        { keys: 'Ctrl/Cmd + T', desc: tr('keybindings.sessions.newSession') },
+        { keys: 'Ctrl/Cmd + Shift + T', desc: tr('keybindings.sessions.reopenLast') },
+        { keys: 'Ctrl/Cmd + W', desc: tr('keybindings.sessions.closeActive') },
+        { keys: 'Ctrl/Cmd + Tab', desc: tr('keybindings.sessions.nextSession') },
+        { keys: 'Ctrl/Cmd + Shift + Tab', desc: tr('keybindings.sessions.previousSession') },
+        { keys: 'Ctrl/Cmd + 1..8', desc: tr('keybindings.sessions.byNumber') },
+        { keys: 'Ctrl/Cmd + 9', desc: tr('keybindings.sessions.lastSession') },
+        { keys: 'Ctrl/Cmd + K', desc: tr('keybindings.sessions.paletteGlobal') },
+        { keys: 'Ctrl/Cmd + P', desc: tr('keybindings.sessions.sessionSearch') },
       ],
     },
     {
-      title: 'תיבת ההודעה',
+      title: tr('keybindings.composer.title'),
       rows: [
-        { keys: 'Enter', desc: 'שליחת ההודעה (כאשר הפלטה סגורה)' },
-        { keys: 'Shift + Enter', desc: 'שורה חדשה בלי לשלוח' },
-        { keys: 'Ctrl/Cmd + Enter', desc: 'הפסקת השליחה הנוכחית ושליחת חדשה' },
-        { keys: '/', desc: 'פתיחת פלטת פקודות' },
-        { keys: '@', desc: 'התחלת איזכור קובץ מתוך החיפוש' },
+        { keys: 'Enter', desc: tr('keybindings.composer.enter') },
+        { keys: 'Shift + Enter', desc: tr('keybindings.composer.shiftEnter') },
+        { keys: 'Ctrl/Cmd + Enter', desc: tr('keybindings.composer.ctrlEnter') },
+        { keys: '/', desc: tr('keybindings.composer.slash') },
+        { keys: '@', desc: tr('keybindings.composer.atSign') },
       ],
     },
     {
-      title: 'פלטת הפקודות',
+      title: tr('keybindings.palette.title'),
       rows: [
-        { keys: '↑ / ↓', desc: 'מעבר בין הפקודות' },
-        { keys: 'Enter / Tab', desc: 'הפעלת הפקודה המסומנת' },
-        { keys: 'Esc', desc: 'סגירת הפלטה (הטקסט נשמר)' },
+        { keys: '↑ / ↓', desc: tr('keybindings.palette.navigate') },
+        { keys: 'Enter / Tab', desc: tr('keybindings.palette.activate') },
+        { keys: 'Esc', desc: tr('keybindings.palette.closeKeep') },
       ],
     },
     {
-      title: 'חלוניות בחירה (מודל / מצב / מאמץ / ערכת נושא)',
+      title: tr('keybindings.pickers.title'),
       rows: [
-        { keys: '↑ / ↓', desc: 'מעבר בין האפשרויות' },
-        { keys: 'Enter', desc: 'בחירה' },
-        { keys: 'Esc', desc: 'סגירה בלי לשנות' },
-        { keys: 'לחיצה על הרקע', desc: 'סגירה בלי לשנות' },
+        { keys: '↑ / ↓', desc: tr('keybindings.pickers.navigate') },
+        { keys: 'Enter', desc: tr('keybindings.pickers.select') },
+        { keys: 'Esc', desc: tr('keybindings.pickers.escClose') },
+        { keys: tr('keybindings.pickers.backdropLabel'), desc: tr('keybindings.pickers.backdropClose') },
       ],
     },
     {
-      title: 'הקלטה קולית',
+      title: tr('keybindings.voice.title'),
       rows: [
-        { keys: 'לחיצה על 🎤', desc: 'התחלת / הפסקת הקלטה' },
-        { keys: 'לחיצה ימנית על 🎤', desc: 'החלפת שפה (עברית ↔ אנגלית)' },
-        { keys: '~2 שניות שקט', desc: 'שליחה אוטומטית' },
+        { keys: tr('keybindings.voice.micClickLabel'), desc: tr('keybindings.voice.micClickAction') },
+        { keys: tr('keybindings.voice.micRightClickLabel'), desc: tr('keybindings.voice.micRightClickAction') },
+        { keys: tr('keybindings.voice.silenceLabel'), desc: tr('keybindings.voice.silenceAction') },
       ],
     },
     {
-      title: 'עץ הקבצים',
+      title: tr('keybindings.files.title'),
       rows: [
-        { keys: 'Ctrl + לחיצה', desc: 'בחירה מרובה' },
-        { keys: 'Shift + לחיצה', desc: 'בחירת טווח' },
-        { keys: 'גרירה', desc: 'העברת קבצים' },
-        { keys: 'לחיצה ימנית', desc: 'תפריט הקשר (העתקה / מחיקה / שינוי שם)' },
+        { keys: tr('keybindings.files.ctrlClickLabel'), desc: tr('keybindings.files.ctrlClickAction') },
+        { keys: tr('keybindings.files.shiftClickLabel'), desc: tr('keybindings.files.shiftClickAction') },
+        { keys: tr('keybindings.files.dragLabel'), desc: tr('keybindings.files.dragAction') },
+        { keys: tr('keybindings.files.rightClickLabel'), desc: tr('keybindings.files.rightClickAction') },
       ],
     },
     {
-      title: 'כללי',
+      title: tr('keybindings.general.title'),
       rows: [
-        { keys: 'F12', desc: 'פתיחת כלי הפיתוח (DevTools)' },
-        { keys: 'Ctrl + R', desc: 'רענון החלון' },
-        { keys: 'F11', desc: 'מסך מלא' },
+        { keys: 'F12', desc: tr('keybindings.general.devtools') },
+        { keys: 'Ctrl + R', desc: tr('keybindings.general.reload') },
+        { keys: 'F11', desc: tr('keybindings.general.fullscreen') },
       ],
     },
   ]
@@ -3935,12 +5474,12 @@ function KeybindingsModal({ onClose }: KeybindingsModalProps) {
       >
         <div className="px-6 py-4 border-b border-default flex items-center justify-between">
           <h2 className="text-lg font-semibold text-fg-1">
-            ⌨ קיצורי מקלדת · /keybindings
+            {tr('keybindings.title')}
           </h2>
           <button
             onClick={onClose}
             className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
-            aria-label="סגור"
+            aria-label={tr('keybindings.closeAria')}
           >
             ×
           </button>
@@ -3971,7 +5510,7 @@ function KeybindingsModal({ onClose }: KeybindingsModalProps) {
           ))}
         </div>
         <div className="px-6 py-3 border-t border-default bg-surface-1 text-xs text-fg-2">
-          התאמה אישית של קיצורי מקלדת תגיע בגרסה עתידית. בינתיים - ההגדרות לעיל קבועות.
+          {tr('keybindings.footer')}
         </div>
       </div>
     </div>
@@ -3989,28 +5528,29 @@ interface SessionRenameModalProps {
 }
 
 function SessionRenameModal({ current, onSubmit, onClose }: SessionRenameModalProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+
   console.info('[glyph rename] SessionRenameModal rendered', { current })
   const [value, setValue] = useState(current)
   const inputRef = useRef<HTMLInputElement | null>(null)
   useEffect(() => {
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph rename] modal mounted')
     inputRef.current?.focus()
     inputRef.current?.select()
     return () => {
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph rename] modal unmounted')
     }
   }, [])
   const submit = () => {
     const trimmed = value.trim()
     if (!trimmed) {
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph rename] submit blocked - empty value')
       return
     }
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph rename] submit', { from: current, to: trimmed })
     onSubmit(trimmed)
   }
@@ -4026,7 +5566,7 @@ function SessionRenameModal({ current, onSubmit, onClose }: SessionRenameModalPr
       >
         <div className="px-6 py-4 border-b border-default">
           <h2 className="text-lg font-semibold text-fg-1">
-            ✏ שינוי שם שיחה · /rename
+            {tr('rename.title')}
           </h2>
         </div>
         <div className="px-6 py-4">
@@ -4046,7 +5586,7 @@ function SessionRenameModal({ current, onSubmit, onClose }: SessionRenameModalPr
             }}
             dir="auto"
             className="w-full text-sm border border-strong rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-            placeholder="שם השיחה"
+            placeholder={tr('rename.placeholder')}
           />
         </div>
         <div className="px-6 py-3 border-t border-default bg-surface-1 flex justify-start gap-2">
@@ -4054,14 +5594,14 @@ function SessionRenameModal({ current, onSubmit, onClose }: SessionRenameModalPr
             onClick={onClose}
             className="text-sm px-4 py-1.5 rounded-lg border border-strong hover:bg-surface-0"
           >
-            ביטול
+            {tr('rename.cancel')}
           </button>
           <button
             onClick={submit}
             disabled={!value.trim()}
             className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-border-strong"
           >
-            שמור
+            {tr('rename.save')}
           </button>
         </div>
       </div>
@@ -4079,23 +5619,24 @@ interface GoalModalProps {
 }
 
 function GoalModal({ current, onSubmit, onClose }: GoalModalProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+
   console.info('[glyph goal] GoalModal rendered', { hasCurrent: !!current })
   const [value, setValue] = useState(current ?? '')
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
   useEffect(() => {
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph goal] modal mounted')
     inputRef.current?.focus()
     inputRef.current?.select()
     return () => {
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph goal] modal unmounted')
     }
   }, [])
   const submit = () => {
     const trimmed = value.trim()
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph goal] submit', { willClear: !trimmed, length: trimmed.length })
     onSubmit(trimmed || null)
   }
@@ -4111,11 +5652,10 @@ function GoalModal({ current, onSubmit, onClose }: GoalModalProps) {
       >
         <div className="px-6 py-4 border-b border-default">
           <h2 className="text-lg font-semibold text-fg-1">
-            🎯 מטרת שיחה · /goal
+            {tr('goal.title')}
           </h2>
           <p className="text-xs text-fg-2 mt-1">
-            הטקסט הזה יישלח בראש כל פנייה כדי שהמודל יזכור את המטרה הכוללת.
-            השאר ריק כדי לאפס.
+            {tr('goal.body')}
           </p>
         </div>
         <div className="px-6 py-4">
@@ -4136,10 +5676,10 @@ function GoalModal({ current, onSubmit, onClose }: GoalModalProps) {
             dir="auto"
             rows={4}
             className="w-full text-sm border border-strong rounded-lg px-3 py-2 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 resize-none"
-            placeholder="לדוגמה: לבנות צ׳אטבוט תמיכה לעברית עם RTL מלא ופונקציית הקלטה קולית"
+            placeholder={tr('goal.placeholder')}
           />
           <div className="text-[11px] text-fg-3 mt-1">
-            Ctrl/Cmd + Enter לשמירה · Esc לסגירה
+            {tr('goal.hint')}
           </div>
         </div>
         <div className="px-6 py-3 border-t border-default bg-surface-1 flex justify-start gap-2">
@@ -4147,13 +5687,13 @@ function GoalModal({ current, onSubmit, onClose }: GoalModalProps) {
             onClick={onClose}
             className="text-sm px-4 py-1.5 rounded-lg border border-strong hover:bg-surface-0"
           >
-            ביטול
+            {tr('goal.cancel')}
           </button>
           <button
             onClick={submit}
             className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700"
           >
-            {value.trim() ? 'שמור' : 'אפס מטרה'}
+            {value.trim() ? tr('goal.save') : tr('goal.clear')}
           </button>
         </div>
       </div>
@@ -4178,24 +5718,25 @@ interface BranchPickerModalProps {
 }
 
 function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+   
   console.info('[glyph branch] BranchPickerModal rendered', { cwd })
   const [branches, setBranches] = useState<GitBranchRow[] | null>(null)
   const [current, setCurrent] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   useEffect(() => {
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph branch] modal mounted - fetching branches')
     let cancelled = false
     ;(async () => {
       try {
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph backend] invoke glyph_git_branches', { cwd })
         const result = await invoke<{ branches: GitBranchRow[]; current: string | null }>(
           'glyph_git_branches',
           { cwd }
         )
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph backend] glyph_git_branches result', {
           count: result.branches.length,
           current: result.current,
@@ -4204,7 +5745,7 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
         setBranches(result.branches)
         setCurrent(result.current)
       } catch (e) {
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph branch] glyph_git_branches failed:', e)
         if (cancelled) return
         setLoadError(String(e))
@@ -4221,7 +5762,7 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
     return () => {
       cancelled = true
       window.removeEventListener('keydown', onKey)
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph branch] modal unmounted')
     }
   }, [cwd, onClose])
@@ -4241,12 +5782,12 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
       >
         <div className="px-6 py-4 border-b border-default flex items-center justify-between">
           <h2 className="text-lg font-semibold text-fg-1">
-            🌿 ענפי Git · /branch
+            {tr('branch.title')}
           </h2>
           <button
             onClick={onClose}
             className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
-            aria-label="סגור"
+            aria-label={tr('branch.closeAria')}
           >
             ×
           </button>
@@ -4258,17 +5799,17 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
             </div>
           )}
           {branches == null && !loadError && (
-            <div className="text-sm text-fg-2">טוען ענפים…</div>
+            <div className="text-sm text-fg-2">{tr('branch.loading')}</div>
           )}
           {branches != null && local.length === 0 && remote.length === 0 && (
             <div className="text-sm text-fg-2">
-              לא נמצאו ענפים - האם זה repo Git תקין?
+              {tr('branch.empty')}
             </div>
           )}
           {local.length > 0 && (
             <section className="mb-4">
               <h3 className="text-xs font-semibold text-fg-2 uppercase tracking-wide mb-1">
-                מקומי
+                {tr('branch.local')}
               </h3>
               <div className="text-sm">
                 {local.map((b) => (
@@ -4276,7 +5817,7 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
                     key={b.name}
                     type="button"
                     onClick={() => {
-                      // eslint-disable-next-line no-console
+                       
                       console.info('[glyph branch] pick', { name: b.name, isCurrent: b.is_current })
                       if (b.is_current) {
                         onClose()
@@ -4289,7 +5830,7 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
                         ? 'bg-emerald-50 dark:bg-emerald-900/30 cursor-default'
                         : 'hover:bg-surface-1 hover:border-default'
                     }`}
-                    title={b.upstream ? `מסנכרן עם ${b.upstream}` : 'אין upstream'}
+                    title={b.upstream ? tr('branch.upstreamTitle', { upstream: b.upstream }) : tr('branch.upstreamNone')}
                   >
                     <span
                       className={`font-mono ${
@@ -4327,7 +5868,7 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
                     key={b.name}
                     type="button"
                     onClick={() => {
-                      // eslint-disable-next-line no-console
+                       
                       console.info('[glyph branch] pick (remote)', { name: b.name })
                       // Stripping the `origin/` prefix when the user picks a
                       // remote is intentional - `git checkout <local>` creates
@@ -4355,7 +5896,7 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
         </div>
         {current && (
           <div className="px-6 py-2 border-t border-default bg-surface-1 text-xs text-fg-2">
-            כרגע ב-<span dir="ltr" className="font-mono text-fg-1">{current}</span>
+            {tr('branch.currentLine')}<span dir="ltr" className="font-mono text-fg-1">{current}</span>
           </div>
         )}
       </div>
@@ -4375,12 +5916,13 @@ interface SkillsEditorModalProps {
 }
 
 function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModalProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+   
   console.info('[glyph skills-editor] SkillsEditorModal rendered', { claudeHome })
   const [skills, setSkills] = useState<FsEntry[] | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   useEffect(() => {
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph skills-editor] modal mounted - listing skills')
     let cancelled = false
     // claudeHome ends in `.claude` with no trailing separator; use whichever
@@ -4389,16 +5931,16 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
       claudeHome.includes('\\') ? `${claudeHome}\\skills` : `${claudeHome}/skills`
     ;(async () => {
       try {
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph backend] invoke list_directory', { path: skillsDir })
         const entries = await invoke<FsEntry[]>('list_directory', { path: skillsDir })
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph backend] list_directory result', { count: entries.length })
         if (cancelled) return
         // Skills are folders; filter out stray files.
         setSkills(entries.filter((e) => e.is_dir))
       } catch (e) {
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph skills-editor] list_directory failed:', e)
         if (cancelled) return
         setLoadError(String(e))
@@ -4415,7 +5957,7 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
     return () => {
       cancelled = true
       window.removeEventListener('keydown', onKey)
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph skills-editor] modal unmounted')
     }
   }, [claudeHome, onClose])
@@ -4432,12 +5974,12 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
       >
         <div className="px-6 py-4 border-b border-default flex items-center justify-between">
           <h2 className="text-lg font-semibold text-fg-1">
-            🧠 כישורים מותקנים · /skills-editor
+            {tr('skills.title')}
           </h2>
           <button
             onClick={onClose}
             className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
-            aria-label="סגור"
+            aria-label={tr('skills.closeAria')}
           >
             ×
           </button>
@@ -4449,15 +5991,15 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
             </div>
           )}
           {skills == null && !loadError && (
-            <div className="text-sm text-fg-2">טוען רשימת כישורים…</div>
+            <div className="text-sm text-fg-2">{tr('skills.loading')}</div>
           )}
           {skills != null && skills.length === 0 && (
             <div className="text-sm text-fg-2">
-              אין כישורים מותקנים. הוסף אחד ב-{' '}
+              {tr('skills.emptyPrefix')}
               <span dir="ltr" className="font-mono text-xs">
                 {claudeHome}/skills/
               </span>
-              .
+              {tr('skills.emptySuffix')}
             </div>
           )}
           {skills != null && skills.length > 0 && (
@@ -4472,7 +6014,7 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
                     key={s.path}
                     type="button"
                     onClick={() => {
-                      // eslint-disable-next-line no-console
+                       
                       console.info('[glyph skills-editor] pick', { name: s.name, file: skillFile })
                       onOpenFile(skillFile)
                     }}
@@ -4492,7 +6034,7 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
           )}
         </div>
         <div className="px-6 py-2 border-t border-default bg-surface-1 text-xs text-fg-2 text-center">
-          לחיצה תפתח את ה-SKILL.md של הכישור לעריכה.
+          {tr('skills.footer')}
         </div>
       </div>
     </div>
@@ -4528,30 +6070,31 @@ interface HookMatcher {
 type HooksMap = Record<string, HookMatcher[] | undefined>
 
 function HooksModal({ claudeHome, onOpenSettings, onClose }: HooksModalProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+   
   console.info('[glyph hooks] HooksModal rendered', { claudeHome })
   const sep = claudeHome.includes('\\') ? '\\' : '/'
   const settingsPath = `${claudeHome}${sep}settings.json`
   const [hooks, setHooks] = useState<HooksMap | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   useEffect(() => {
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph hooks] modal mounted - reading settings.json')
     let cancelled = false
     ;(async () => {
       try {
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph backend] invoke read_file (for /hooks)', { path: settingsPath })
         const raw = await invoke<string>('read_file', { path: settingsPath })
         const parsed = JSON.parse(raw) as { hooks?: HooksMap }
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph hooks] settings parsed', {
           eventCount: Object.keys(parsed.hooks ?? {}).length,
         })
         if (cancelled) return
         setHooks(parsed.hooks ?? {})
       } catch (e) {
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph hooks] read_file or parse failed:', e)
         if (cancelled) return
         setLoadError(String(e))
@@ -4568,7 +6111,7 @@ function HooksModal({ claudeHome, onOpenSettings, onClose }: HooksModalProps) {
     return () => {
       cancelled = true
       window.removeEventListener('keydown', onKey)
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph hooks] modal unmounted')
     }
   }, [settingsPath, onClose])
@@ -4595,12 +6138,12 @@ function HooksModal({ claudeHome, onOpenSettings, onClose }: HooksModalProps) {
       >
         <div className="px-6 py-4 border-b border-default flex items-center justify-between">
           <h2 className="text-lg font-semibold text-fg-1">
-            🪝 Hooks · /hooks
+            {tr('hooks.title')}
           </h2>
           <button
             onClick={onClose}
             className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
-            aria-label="סגור"
+            aria-label={tr('hooks.closeAria')}
           >
             ×
           </button>
@@ -4612,20 +6155,19 @@ function HooksModal({ claudeHome, onOpenSettings, onClose }: HooksModalProps) {
             </div>
           )}
           {hooks == null && !loadError && (
-            <div className="text-sm text-fg-2">טוען הגדרות…</div>
+            <div className="text-sm text-fg-2">{tr('hooks.loading')}</div>
           )}
           {hooks != null && configured.length === 0 && (
             <div className="text-sm text-fg-2">
-              <p>אין hooks מוגדרים ב-{' '}
+              <p>{tr('hooks.emptyHeader')}
                 <span dir="ltr" className="font-mono text-xs">
                   {settingsPath}
                 </span>
                 .
               </p>
               <p className="mt-2 text-xs">
-                Hooks הם פקודות שמופעלות אוטומטית סביב פעולות claude - לפני/אחרי
-                שימוש בכלי, התחלת סשן, סיום סשן וכו׳. הוסף שדה{' '}
-                <code dir="ltr">hooks</code> ל-settings.json עם מבנה כמו:
+                {tr('hooks.emptyBody')}{' '}
+                <code dir="ltr">hooks</code> {tr('hooks.emptyBodyAfter')}
               </p>
               <pre dir="ltr" className="text-[11px] font-mono bg-surface-1 border border-default rounded p-2 mt-2 overflow-x-auto">
 {`"hooks": {
@@ -4687,13 +6229,13 @@ function HooksModal({ claudeHome, onOpenSettings, onClose }: HooksModalProps) {
           <button
             type="button"
             onClick={() => {
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph hooks] opening settings.json for raw edit')
               onOpenSettings(settingsPath)
             }}
             className="text-xs px-3 py-1 rounded bg-blue-600 text-white hover:bg-blue-700"
           >
-            ערוך JSON
+            {tr('hooks.editJson')}
           </button>
         </div>
       </div>
@@ -4721,27 +6263,34 @@ interface CreateAgentModalProps {
   onClose: () => void
 }
 
-const AGENT_MODEL_CHOICES: Array<{ value: string; label: string }> = [
-  { value: 'inherit', label: 'inherit (כמו השיחה הראשית)' },
-  { value: 'sonnet', label: 'Sonnet (איזון מהירות/יכולת)' },
-  { value: 'opus', label: 'Opus (יכולת מרבית)' },
-  { value: 'haiku', label: 'Haiku (מהיר וזול)' },
-]
+// Subagent model + color catalogs. Functions instead of constants so the
+// labels resolve through the active i18n locale each render.
+function agentModelChoices(): Array<{ value: string; label: string }> {
+  return [
+    { value: 'inherit', label: i18n.t('modals:agentChoices.modelInherit') },
+    { value: 'sonnet', label: i18n.t('modals:agentChoices.modelSonnet') },
+    { value: 'opus', label: i18n.t('modals:agentChoices.modelOpus') },
+    { value: 'haiku', label: i18n.t('modals:agentChoices.modelHaiku') },
+  ]
+}
 
-const AGENT_COLOR_CHOICES = [
-  { value: '', label: '-' },
-  { value: 'red', label: 'אדום (Red)' },
-  { value: 'blue', label: 'כחול (Blue)' },
-  { value: 'green', label: 'ירוק (Green)' },
-  { value: 'yellow', label: 'צהוב (Yellow)' },
-  { value: 'purple', label: 'סגול (Purple)' },
-  { value: 'orange', label: 'כתום (Orange)' },
-  { value: 'pink', label: 'ורוד (Pink)' },
-  { value: 'cyan', label: 'טורקיז (Cyan)' },
-]
+function agentColorChoices(): Array<{ value: string; label: string }> {
+  return [
+    { value: '', label: i18n.t('modals:agentChoices.colorNone') },
+    { value: 'red', label: i18n.t('modals:agentChoices.colorRed') },
+    { value: 'blue', label: i18n.t('modals:agentChoices.colorBlue') },
+    { value: 'green', label: i18n.t('modals:agentChoices.colorGreen') },
+    { value: 'yellow', label: i18n.t('modals:agentChoices.colorYellow') },
+    { value: 'purple', label: i18n.t('modals:agentChoices.colorPurple') },
+    { value: 'orange', label: i18n.t('modals:agentChoices.colorOrange') },
+    { value: 'pink', label: i18n.t('modals:agentChoices.colorPink') },
+    { value: 'cyan', label: i18n.t('modals:agentChoices.colorCyan') },
+  ]
+}
 
 function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+   
   console.info('[glyph agent-create] CreateAgentModal rendered')
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
@@ -4812,7 +6361,7 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
       const sep = claudeHome.includes('\\') ? '\\' : '/'
       const agentsDir = `${claudeHome}${sep}agents`
       const filePath = `${agentsDir}${sep}${name}.md`
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph agent-create] saving', { filePath })
       // Ensure parent dir exists - create_folder no-ops if already there.
       try {
@@ -4822,11 +6371,11 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
       }
       const content = buildFile()
       await invoke('write_file', { path: filePath, content })
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph agent-create] write_file ok')
       onCreated(filePath)
     } catch (e) {
-      // eslint-disable-next-line no-console
+       
       console.error('[glyph agent-create] save failed:', e)
       setError(String(e))
       setBusy(false)
@@ -4845,13 +6394,13 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
       >
         <div className="px-6 py-4 border-b border-default flex items-center justify-between">
           <h2 className="text-lg font-semibold text-fg-1">
-            ✨ סוכן חדש
+            {tr('createAgent.title')}
           </h2>
           <button
             onClick={onClose}
             disabled={busy}
             className="text-fg-3 hover:text-fg-1 text-2xl leading-none disabled:opacity-50"
-            aria-label="סגור"
+            aria-label={tr('createAgent.closeAria')}
           >
             ×
           </button>
@@ -4859,7 +6408,7 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
         <div className="px-6 py-3 overflow-y-auto flex-1 space-y-3">
           <label className="block">
             <span className="text-xs text-fg-2 block mb-1">
-              שם (אותיות קטנות ומקפים בלבד) <span className="text-red-500">*</span>
+              {tr('createAgent.nameLabel')} <span className="text-red-500">*</span>
             </span>
             <input
               ref={nameRef}
@@ -4872,34 +6421,34 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
             />
             {name && !nameValid && (
               <span className="text-[11px] text-red-600 mt-1 block">
-                שם לא תקין - אותיות קטנות, ספרות, ומקפים בלבד; חייב להתחיל באות/ספרה.
+                {tr('createAgent.nameInvalid')}
               </span>
             )}
           </label>
           <label className="block">
             <span className="text-xs text-fg-2 block mb-1">
-              תיאור <span className="text-red-500">*</span>
-              <span className="text-fg-3 mr-1">- מתי claude צריך להאציל את העבודה לסוכן הזה</span>
+              {tr('createAgent.descriptionLabel')} <span className="text-red-500">*</span>
+              <span className="text-fg-3 mr-1">{tr('createAgent.descriptionHint')}</span>
             </span>
             <input
               dir="auto"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
               disabled={busy}
-              placeholder="בודק קוד מבחינת איכות, אבטחה, ומיטב הפרקטיקות"
+              placeholder={tr('createAgent.descriptionPlaceholder')}
               className="w-full border border-strong rounded-lg px-3 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-surface-1"
             />
           </label>
           <div className="grid grid-cols-2 gap-3">
             <label className="block">
-              <span className="text-xs text-fg-2 block mb-1">מודל</span>
+              <span className="text-xs text-fg-2 block mb-1">{tr('createAgent.modelLabel')}</span>
               <select
                 value={model}
                 onChange={(e) => setModel(e.target.value)}
                 disabled={busy}
                 className="w-full border border-strong rounded-lg px-2 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-surface-1"
               >
-                {AGENT_MODEL_CHOICES.map((c) => (
+                {agentModelChoices().map((c) => (
                   <option key={c.value} value={c.value}>
                     {c.label}
                   </option>
@@ -4907,14 +6456,14 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
               </select>
             </label>
             <label className="block">
-              <span className="text-xs text-fg-2 block mb-1">צבע (לא חובה)</span>
+              <span className="text-xs text-fg-2 block mb-1">{tr('createAgent.colorLabel')}</span>
               <select
                 value={color}
                 onChange={(e) => setColor(e.target.value)}
                 disabled={busy}
                 className="w-full border border-strong rounded-lg px-2 py-1.5 text-sm focus:border-blue-500 focus:outline-none disabled:bg-surface-1"
               >
-                {AGENT_COLOR_CHOICES.map((c) => (
+                {agentColorChoices().map((c) => (
                   <option key={c.value} value={c.value}>
                     {c.label}
                   </option>
@@ -4924,7 +6473,7 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
           </div>
           <label className="block">
             <span className="text-xs text-fg-2 block mb-1">
-              כלים (לא חובה - ריק = יורש את כל הכלים)
+              {tr('createAgent.toolsLabel')}
             </span>
             <input
               dir="ltr"
@@ -4935,13 +6484,13 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
               className="w-full border border-strong rounded-lg px-3 py-1.5 text-sm font-mono focus:border-blue-500 focus:outline-none disabled:bg-surface-1"
             />
             <span className="text-[11px] text-fg-3 mt-1 block">
-              דוגמאות שכיחות: Read, Write, Edit, Glob, Grep, Bash, WebFetch, WebSearch, Skill, Agent
+              {tr('createAgent.toolsExamples')}
             </span>
           </label>
           <label className="block">
             <span className="text-xs text-fg-2 block mb-1">
-              הנחיות מערכת <span className="text-red-500">*</span>
-              <span className="text-fg-3 mr-1">- הנחיות הסוכן (גוף הקובץ)</span>
+              {tr('createAgent.systemLabel')} <span className="text-red-500">*</span>
+              <span className="text-fg-3 mr-1">{tr('createAgent.systemHint')}</span>
             </span>
             <textarea
               dir="auto"
@@ -4949,7 +6498,7 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
               onChange={(e) => setSystemPrompt(e.target.value)}
               disabled={busy}
               rows={8}
-              placeholder="אתה סוקר קוד. כאשר אתה מופעל, נתח את הקוד וספק משוב ספציפי וניתן ליישום בנושאי איכות, אבטחה, ומיטב הפרקטיקות..."
+              placeholder={tr('createAgent.systemPlaceholder')}
               className="w-full border border-strong rounded-lg px-3 py-2 text-sm focus:border-blue-500 focus:outline-none resize-none disabled:bg-surface-1"
             />
           </label>
@@ -4965,14 +6514,14 @@ function CreateAgentModal({ claudeHome, onCreated, onClose }: CreateAgentModalPr
             disabled={busy}
             className="text-sm px-4 py-1.5 rounded-lg border border-strong hover:bg-surface-0 disabled:opacity-50"
           >
-            ביטול
+            {tr('createAgent.cancel')}
           </button>
           <button
             onClick={handleSave}
             disabled={!canSave}
             className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-border-strong"
           >
-            {busy ? 'שומר…' : 'צור סוכן'}
+            {busy ? tr('createAgent.saving') : tr('createAgent.save')}
           </button>
         </div>
       </div>
@@ -5001,27 +6550,28 @@ function AgentsEditorModal({
   onCreateNew,
   onClose,
 }: AgentsEditorModalProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+
   console.info('[glyph agents-editor] AgentsEditorModal rendered', { claudeHome })
   const [agents, setAgents] = useState<FsEntry[] | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const sep = claudeHome.includes('\\') ? '\\' : '/'
   const agentsDir = `${claudeHome}${sep}agents`
   useEffect(() => {
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph agents-editor] modal mounted - listing agents')
     let cancelled = false
     ;(async () => {
       try {
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph backend] invoke list_directory (for agents)', { path: agentsDir })
         const entries = await invoke<FsEntry[]>('list_directory', { path: agentsDir })
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph backend] list_directory result (agents)', { count: entries.length })
         if (cancelled) return
         setAgents(entries)
       } catch (e) {
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph agents-editor] list_directory failed:', e)
         if (cancelled) return
         setLoadError(String(e))
@@ -5038,7 +6588,7 @@ function AgentsEditorModal({
     return () => {
       cancelled = true
       window.removeEventListener('keydown', onKey)
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph agents-editor] modal unmounted')
     }
   }, [agentsDir, onClose])
@@ -5046,7 +6596,7 @@ function AgentsEditorModal({
   const pickAgent = async (entry: FsEntry) => {
     if (!entry.is_dir) {
       // Direct file - open it.
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph agents-editor] picked file', { path: entry.path })
       onOpenFile(entry.path)
       return
@@ -5055,25 +6605,25 @@ function AgentsEditorModal({
     // a notice rather than the directory itself (FileViewerModal expects
     // a file, not a folder).
     try {
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph backend] invoke list_directory (for agent folder)', { path: entry.path })
       const inner = await invoke<FsEntry[]>('list_directory', { path: entry.path })
       const md = inner.find((e) => !e.is_dir && e.name.toLowerCase().endsWith('.md'))
       if (md) {
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph agents-editor] picked folder, opening first .md', { path: md.path })
         onOpenFile(md.path)
       } else {
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph agents-editor] no .md in folder, opening first file', { name: entry.name })
         const first = inner.find((e) => !e.is_dir)
         if (first) onOpenFile(first.path)
-        else setLoadError(`התיקייה ${entry.name} ריקה.`)
+        else setLoadError(tr('agentsEditor.folderEmpty', { name: entry.name }))
       }
     } catch (e) {
-      // eslint-disable-next-line no-console
+       
       console.error('[glyph agents-editor] failed to list agent folder:', e)
-      setLoadError(`לא ניתן לקרוא את ${entry.path}: ${String(e)}`)
+      setLoadError(tr('agentsEditor.folderReadFail', { path: entry.path, error: String(e) }))
     }
   }
 
@@ -5089,12 +6639,12 @@ function AgentsEditorModal({
       >
         <div className="px-6 py-4 border-b border-default flex items-center justify-between">
           <h2 className="text-lg font-semibold text-fg-1">
-            🤖 סוכנים מותאמים · /agents-editor
+            {tr('agentsEditor.title')}
           </h2>
           <button
             onClick={onClose}
             className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
-            aria-label="סגור"
+            aria-label={tr('agentsEditor.closeAria')}
           >
             ×
           </button>
@@ -5107,7 +6657,7 @@ function AgentsEditorModal({
               className="w-full text-right flex items-center gap-3 px-3 py-2.5 mb-3 rounded-lg border-2 border-dashed border-blue-300 text-blue-700 hover:bg-blue-50 dark:hover:bg-blue-900/30 font-medium"
             >
               <span aria-hidden className="text-lg">✨</span>
-              <span>צור סוכן חדש</span>
+              <span>{tr('agentsEditor.createNew')}</span>
             </button>
           )}
           {loadError && (
@@ -5118,7 +6668,7 @@ function AgentsEditorModal({
           {agents != null && agents.length > 0 && (
             <section className="mb-4">
               <h3 className="text-xs font-semibold text-fg-2 uppercase tracking-wide mb-1">
-                שלך (~/.claude/agents/)
+                {tr('agentsEditor.yoursHeader')}
               </h3>
               <div className="text-sm">
                 {agents.map((a) => (
@@ -5142,23 +6692,23 @@ function AgentsEditorModal({
           )}
           {agents != null && agents.length === 0 && (
             <div className="text-sm text-fg-2 mb-3">
-              אין עדיין סוכנים מותאמים שלך. השתמש בכפתור "צור סוכן חדש" למעלה, או הוסף קובץ ידני ב-{' '}
+              {tr('agentsEditor.emptyPrefix')}
               <span dir="ltr" className="font-mono text-xs">
                 {agentsDir}
               </span>
-              .
+              {tr('agentsEditor.emptySuffix')}
             </div>
           )}
           {agents == null && !loadError && (
-            <div className="text-sm text-fg-2">טוען רשימת סוכנים…</div>
+            <div className="text-sm text-fg-2">{tr('agentsEditor.loading')}</div>
           )}
           {liveAgents && liveAgents.length > 0 && (
             <section>
               <h3 className="text-xs font-semibold text-fg-2 uppercase tracking-wide mb-1">
-                פעילים בשיחה (פלאגינים / מובנים)
+                {tr('agentsEditor.liveHeader')}
               </h3>
               <p className="text-[11px] text-fg-3 mb-2">
-                סוכנים שמופיעים בהודעת ה-init של claude. שמורים לקריאה בלבד מהמודל הזה - לעריכה, השתמש בפלאגין/הסקריפט שמספק אותם.
+                {tr('agentsEditor.liveHint')}
               </p>
               <div className="text-sm">
                 {liveAgents.map((name) => (
@@ -5180,7 +6730,7 @@ function AgentsEditorModal({
           )}
         </div>
         <div className="px-6 py-2 border-t border-default bg-surface-1 text-xs text-fg-2 text-center">
-          לחיצה על סוכן שלך תפתח אותו לעריכה. claude יזהה סוכנים חדשים בשיחה הבאה.
+          {tr('agentsEditor.footer')}
         </div>
       </div>
     </div>
@@ -5199,7 +6749,8 @@ interface PluginsModalProps {
 }
 
 function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: PluginsModalProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+   
   console.info('[glyph plugin] PluginsModal rendered', { claudeHome })
   const [content, setContent] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -5207,20 +6758,20 @@ function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: Plugi
   const pluginsDir = `${claudeHome}${sep}plugins`
   const installedFile = `${pluginsDir}${sep}installed_plugins.json`
   useEffect(() => {
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph plugin] modal mounted - reading installed_plugins.json')
     let cancelled = false
     ;(async () => {
       try {
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph backend] invoke read_file', { path: installedFile })
         const raw = await invoke<string>('read_file', { path: installedFile })
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph backend] read_file ok', { length: raw.length })
         if (cancelled) return
         setContent(raw)
       } catch (e) {
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph plugin] read_file failed:', e)
         if (cancelled) return
         setLoadError(String(e))
@@ -5237,7 +6788,7 @@ function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: Plugi
     return () => {
       cancelled = true
       window.removeEventListener('keydown', onKey)
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph plugin] modal unmounted')
     }
   }, [installedFile, onClose])
@@ -5271,12 +6822,12 @@ function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: Plugi
       >
         <div className="px-6 py-4 border-b border-default flex items-center justify-between">
           <h2 className="text-lg font-semibold text-fg-1">
-            🧩 פלאגינים מותקנים · /plugin
+            {tr('plugins.title')}
           </h2>
           <button
             onClick={onClose}
             className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
-            aria-label="סגור"
+            aria-label={tr('plugins.closeAria')}
           >
             ×
           </button>
@@ -5288,7 +6839,7 @@ function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: Plugi
             </div>
           )}
           {content == null && !loadError && (
-            <div className="text-sm text-fg-2">טוען…</div>
+            <div className="text-sm text-fg-2">{tr('plugins.loading')}</div>
           )}
           {parseErr && (
             <div className="text-amber-700 bg-amber-50 border border-amber-200 rounded px-3 py-2 text-xs whitespace-pre-wrap mb-3">
@@ -5297,7 +6848,7 @@ function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: Plugi
           )}
           {parsed && Object.keys(parsed).length === 0 && (
             <div className="text-sm text-fg-2">
-              אין פלאגינים מותקנים.
+              {tr('plugins.empty')}
             </div>
           )}
           {parsed && Object.keys(parsed).length > 0 && (
@@ -5334,24 +6885,24 @@ function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: Plugi
             <button
               type="button"
               onClick={() => {
-                // eslint-disable-next-line no-console
+                 
                 console.info('[glyph plugin] reveal folder', { path: pluginsDir })
                 onRevealFolder(pluginsDir)
               }}
               className="text-xs px-3 py-1 rounded border border-strong hover:bg-surface-2"
             >
-              פתח תיקייה
+              {tr('plugins.openFolder')}
             </button>
             <button
               type="button"
               onClick={() => {
-                // eslint-disable-next-line no-console
+                 
                 console.info('[glyph plugin] open installed_plugins.json', { path: installedFile })
                 onOpenFile(installedFile)
               }}
               className="text-xs px-3 py-1 rounded bg-blue-600 text-white hover:bg-blue-700"
             >
-              ערוך JSON
+              {tr('plugins.editJson')}
             </button>
           </div>
         </div>
@@ -5415,7 +6966,8 @@ function ResumePickerModal({
   onForget,
   onClose,
 }: ResumePickerModalProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+
   console.info('[glyph resume] ResumePickerModal rendered', { count: archived.length })
   // Option A: claude-native sessions read from ~/.claude/sessions/. Loaded
   // lazily so the modal opens instantly with the Glyph archive (Option C)
@@ -5423,20 +6975,20 @@ function ResumePickerModal({
   const [claudeSessions, setClaudeSessions] = useState<ClaudeSessionMeta[] | null>(null)
   const [claudeLoadError, setClaudeLoadError] = useState<string | null>(null)
   useEffect(() => {
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph resume] modal mounted - fetching claude-native sessions')
     let cancelled = false
     ;(async () => {
       try {
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph backend] invoke glyph_list_claude_sessions')
         const list = await invoke<ClaudeSessionMeta[]>('glyph_list_claude_sessions')
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph backend] glyph_list_claude_sessions result', { count: list.length })
         if (cancelled) return
         setClaudeSessions(list)
       } catch (e) {
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph resume] glyph_list_claude_sessions failed:', e)
         if (cancelled) return
         setClaudeLoadError(String(e))
@@ -5453,7 +7005,7 @@ function ResumePickerModal({
     return () => {
       cancelled = true
       window.removeEventListener('keydown', onKey)
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph resume] modal unmounted')
     }
   }, [onClose])
@@ -5482,7 +7034,7 @@ function ResumePickerModal({
     const firstUser = s.messages.find(
       (m) => m.role === 'user' && m.text.trim().length > 0
     )
-    return firstUser?.text.trim().slice(0, 120) ?? '(אין הודעות משתמש)'
+    return firstUser?.text.trim().slice(0, 120) ?? tr('resume.previewEmpty')
   }
 
   const formatArchivedAt = (ts: number | undefined): string =>
@@ -5500,12 +7052,12 @@ function ResumePickerModal({
       >
         <div className="px-6 py-4 border-b border-default flex items-center justify-between">
           <h2 className="text-lg font-semibold text-fg-1">
-            ↻ שיחות סגורות · /resume
+            {tr('resume.title')}
           </h2>
           <button
             onClick={onClose}
             className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
-            aria-label="סגור"
+            aria-label={tr('resume.closeAria')}
           >
             ×
           </button>
@@ -5513,13 +7065,13 @@ function ResumePickerModal({
         <div className="px-6 py-3 overflow-y-auto flex-1">
           {sorted.length === 0 && claudeOnly.length === 0 && (
             <div className="text-sm text-fg-2 py-6 text-center">
-              <p>אין עדיין שיחות בארכיון.</p>
+              <p>{tr('resume.emptyTitle')}</p>
               <p className="text-xs mt-2">
-                שיחות נארכבות אוטומטית כשסוגרים טאב שיש לו היסטוריה של claude.
+                {tr('resume.emptyHint')}
               </p>
               {claudeLoadError && (
                 <p className="text-xs mt-3 text-red-600">
-                  שגיאה בטעינת סשנים מ-claude: <span dir="ltr">{claudeLoadError}</span>
+                  {tr('resume.loadClaudeError')} <span dir="ltr">{claudeLoadError}</span>
                 </p>
               )}
             </div>
@@ -5527,7 +7079,7 @@ function ResumePickerModal({
           {sorted.length > 0 && (
             <>
               <h3 className="text-xs font-semibold text-fg-2 uppercase tracking-wide mb-2">
-                ארכיון Glyph (היסטוריה מלאה)
+                {tr('resume.glyphArchiveHeader')}
               </h3>
               <div className="text-sm">
                 {sorted.map((entry) => (
@@ -5538,7 +7090,7 @@ function ResumePickerModal({
                   <button
                     type="button"
                     onClick={() => {
-                      // eslint-disable-next-line no-console
+                       
                       console.info('[glyph resume] pick', {
                         uid: entry.uid,
                         claudeSessionId: entry.claudeSessionId,
@@ -5589,13 +7141,13 @@ function ResumePickerModal({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation()
-                        // eslint-disable-next-line no-console
+                         
                         console.info('[glyph resume] forget', { uid: entry.uid })
                         onForget(entry.uid)
                       }}
                       className="text-[11px] text-fg-3 hover:text-red-600"
                     >
-                      שכח
+                      {tr('resume.forget')}
                     </button>
                   </div>
                 </div>
@@ -5606,10 +7158,10 @@ function ResumePickerModal({
           {claudeOnly.length > 0 && (
             <div className={sorted.length > 0 ? 'mt-5' : ''}>
               <h3 className="text-xs font-semibold text-fg-2 uppercase tracking-wide mb-2">
-                סשנים של claude (ללא היסטוריה ב-Glyph)
+                {tr('resume.claudeNativeHeader')}
               </h3>
               <p className="text-[11px] text-fg-3 mb-2">
-                סשנים שהתחלת מחוץ ל-Glyph. לחיצה תפתח טאב חדש שמשתמש ב--resume - claude יודע את ההקשר בצד שלו, אבל ההודעות הקודמות לא יוצגו ב-Glyph כי לא ראינו אותן.
+                {tr('resume.claudeNativeHint')}
               </p>
               <div className="text-sm">
                 {claudeOnly.map((entry) => (
@@ -5617,7 +7169,7 @@ function ResumePickerModal({
                     key={entry.sourcePath}
                     type="button"
                     onClick={() => {
-                      // eslint-disable-next-line no-console
+                       
                       console.info('[glyph resume] pick (claude-native)', {
                         sessionId: entry.sessionId,
                         cwd: entry.cwd,
@@ -5670,11 +7222,11 @@ function ResumePickerModal({
             </div>
           )}
           {claudeSessions == null && !claudeLoadError && sorted.length > 0 && (
-            <div className="text-xs text-fg-3 mt-3 text-center">טוען גם סשנים של claude…</div>
+            <div className="text-xs text-fg-3 mt-3 text-center">{tr('resume.claudeNativeLoading')}</div>
           )}
         </div>
         <div className="px-6 py-2 border-t border-default bg-surface-1 text-xs text-fg-2 text-center">
-          בחירה תפתח טאב חדש - claude ימשיך את הסשן עם --resume.
+          {tr('resume.footer')}
         </div>
       </div>
     </div>
@@ -5692,11 +7244,11 @@ interface StatuslineModalProps {
 }
 
 function StatuslineModal({ current, onChange, onClose }: StatuslineModalProps) {
-  const { t: tr } = useTranslation('chrome')
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation(['chrome', 'modals'])
+   
   console.info('[glyph statusline] StatuslineModal rendered', current)
   useEffect(() => {
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph statusline] modal mounted')
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return
@@ -5708,7 +7260,7 @@ function StatuslineModal({ current, onChange, onClose }: StatuslineModalProps) {
     window.addEventListener('keydown', onKey)
     return () => {
       window.removeEventListener('keydown', onKey)
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph statusline] modal unmounted')
     }
   }, [onClose])
@@ -5717,7 +7269,7 @@ function StatuslineModal({ current, onChange, onClose }: StatuslineModalProps) {
   // updater handles persistence in one place (no per-toggle invoke).
   const toggle = (key: keyof StatusBarConfig) => {
     const next = { ...current, [key]: !current[key] }
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph statusline] toggle', { key, from: current[key], to: next[key] })
     onChange(next)
   }
@@ -5785,7 +7337,7 @@ function StatuslineModal({ current, onChange, onClose }: StatuslineModalProps) {
             onClick={onClose}
             className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700"
           >
-            סגור
+            {tr('modals:statusline.closeText')}
           </button>
         </div>
       </div>
@@ -5809,7 +7361,8 @@ interface QuickPickerProps {
   onClose: () => void
 }
 function QuickPicker({ title, options, current, onSelect, onClose }: QuickPickerProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+   
   console.info('[glyph picker] QuickPicker rendered', { title, optionsCount: options.length, current })
   const initialIdx = Math.max(
     0,
@@ -5861,7 +7414,7 @@ function QuickPicker({ title, options, current, onSelect, onClose }: QuickPicker
           <button
             onClick={onClose}
             className="text-fg-3 hover:text-fg-1 text-xl leading-none"
-            aria-label="סגור"
+            aria-label={tr('quickPicker.closeAria')}
           >
             ×
           </button>
@@ -5892,7 +7445,7 @@ function QuickPicker({ title, options, current, onSelect, onClose }: QuickPicker
                 </span>
                 {isCurrent && (
                   <span className="text-emerald-600 text-xs font-semibold shrink-0">
-                    ✓ נוכחי
+                    {tr('quickPicker.currentBadge')}
                   </span>
                 )}
               </button>
@@ -5933,7 +7486,13 @@ function NoticeBubble({
     findActiveMatch.field === 'notice'
       ? findActiveMatch.localIndex
       : null
-  let offset = 0
+  // Pre-compute per-line offsets so the render body stays pure — the
+  // React Compiler flags `let offset = 0` mutated inside .map().
+  const lineOffsets: number[] = []
+  for (let i = 0, acc = 0; i < lines.length; i++) {
+    lineOffsets.push(acc)
+    acc += lines[i].length + 1
+  }
   return (
     <div dir="rtl" className="flex justify-center">
       <div className="max-w-2xl w-full rounded-xl bg-surface-2 border border-default px-4 py-2.5 text-[13px] leading-relaxed text-fg-1">
@@ -5943,8 +7502,7 @@ function NoticeBubble({
           </span>
           <div className="flex-1 min-w-0">
             {lines.map((line, i) => {
-              const lineOffset = offset
-              offset += line.length + 1
+              const lineOffset = lineOffsets[i]
               return (
                 <div
                   key={i}
@@ -5987,6 +7545,7 @@ function DiffBubble({
   findHighlights?: FindMatch[]
   findActiveMatch?: FindMatch | null
 }) {
+  const { t: tr } = useTranslation('chat')
   const diff = message.diff
   if (!diff) {
     return (
@@ -6067,14 +7626,14 @@ function DiffBubble({
               <span className="text-red-600">exit {diff.exitCode}</span>
             )}
             {lines.length === 0 && diff.exitCode === 0 && (
-              <span className="text-emerald-600">אין שינויים</span>
+              <span className="text-emerald-600">{tr('diff.noChanges')}</span>
             )}
             <button
               onClick={copy}
               className="text-fg-2 hover:text-fg-1 text-xs px-2 py-0.5 rounded border border-default bg-surface-0 hover:bg-surface-1"
-              title="העתק את כל הפלט"
+              title={tr('diff.copyAllTitle')}
             >
-              העתק
+              {tr('diff.copyAll')}
             </button>
           </div>
         </div>
@@ -6109,15 +7668,15 @@ function DiffBubble({
             })()}
             {truncated && (
               <div className="px-3 py-2 text-fg-2 italic">
-                … ({lines.length - MAX_LINES} שורות נוספות חתוכות - לחץ "העתק" לפלט המלא)
+                {tr('diff.truncatedNote', { count: lines.length - MAX_LINES })}
               </div>
             )}
           </pre>
         ) : (
           <div className="px-4 py-3 text-sm text-fg-2" dir="rtl">
             {diff.exitCode === 0
-              ? 'אין שינויים לא מקומיים בעץ העבודה.'
-              : 'הפקודה נכשלה - בדוק את שורת הסטטוס.'}
+              ? tr('diff.emptyClean')
+              : tr('diff.emptyFailed')}
           </div>
         )}
       </div>
@@ -6147,6 +7706,7 @@ function ShellBubble({
   findHighlights?: FindMatch[]
   findActiveMatch?: FindMatch | null
 }) {
+  const { t: tr } = useTranslation('chat')
   const shell = message.shell
   if (!shell) {
     return (
@@ -6203,7 +7763,7 @@ function ShellBubble({
       .filter(Boolean)
       .join('\n\n')
     void navigator.clipboard.writeText(blob)
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph shell] copy', { id: message.id, bytes: blob.length })
   }
   const durationLabel =
@@ -6256,9 +7816,9 @@ function ShellBubble({
             {consumed ? (
               <span
                 className="text-emerald-600 text-[11px]"
-                title={`נשלח לקלוד בשעה ${new Date(shell.consumedAt!).toLocaleTimeString()}`}
+                title={tr('shell.sentToClaudeTitle', { time: new Date(shell.consumedAt!).toLocaleTimeString() })}
               >
-                ✓ נשלח לקלוד
+                {tr('shell.sentToClaude')}
               </span>
             ) : (
               <label className="flex items-center gap-1 text-fg-2 cursor-pointer select-none">
@@ -6268,15 +7828,15 @@ function ShellBubble({
                   checked={shell.includeInPrompt}
                   onChange={() => onTogglePrompt?.(message.id)}
                 />
-                <span>שלח לקלוד</span>
+                <span>{tr('shell.sendToClaude')}</span>
               </label>
             )}
             <button
               onClick={copy}
               className="text-fg-2 hover:text-fg-1 text-xs px-2 py-0.5 rounded border border-default bg-surface-0 hover:bg-surface-1"
-              title="העתק את כל הפלט"
+              title={tr('shell.copyAllTitle')}
             >
-              העתק
+              {tr('shell.copyAll')}
             </button>
           </div>
         </div>
@@ -6314,7 +7874,7 @@ function ShellBubble({
               })()}
             {hasStdout && outDisplay.cut > 0 && (
               <div className="px-3 py-1 text-fg-2 italic">
-                … ({outDisplay.cut} שורות נוספות חתוכות - לחץ "העתק" לפלט המלא)
+                {tr('shell.truncatedNote', { count: outDisplay.cut })}
               </div>
             )}
             {hasStderr && hasStdout && (
@@ -6356,15 +7916,15 @@ function ShellBubble({
             )}
             {(shell.truncatedStdout || shell.truncatedStderr) && (
               <div className="px-3 py-2 text-fg-2 italic border-t border-default">
-                ⚠ הפלט המקורי קוצץ ב-backend ל-256 KiB כדי להגן על הזיכרון. הצגנו את הסוף.
+                {tr('shell.backendTruncated')}
               </div>
             )}
           </pre>
         ) : (
           <div className="px-4 py-3 text-sm text-fg-2" dir="rtl">
             {shell.exitCode === 0
-              ? 'הפקודה רצה בהצלחה ולא הדפיסה דבר.'
-              : `הפקודה הסתיימה עם exit ${shell.exitCode} ללא פלט.`}
+              ? tr('shell.emptyClean')
+              : tr('shell.emptyExit', { code: shell.exitCode })}
           </div>
         )}
       </div>
@@ -6374,6 +7934,7 @@ function ShellBubble({
 
 function ChatBubble({
   message,
+  sessionUid,
   onPendingAction,
   onShellTogglePrompt,
   findHighlights,
@@ -6382,6 +7943,11 @@ function ChatBubble({
   findOpts,
 }: {
   message: ChatMessage
+  // Phase 1 (harness coverage v0.1): the session uid is required so interactive
+  // tool bubbles (AskUserQuestion, ExitPlanMode, …) can post a tool_result back
+  // via invoke('send_tool_result', { session_uid, tool_use_id, content }).
+  // Non-interactive bubbles ignore it.
+  sessionUid: string
   onPendingAction?: (action: 'fire' | 'cancel') => void
   onShellTogglePrompt?: (messageId: string) => void
   // In-session find - engine matches scoped to this message, the
@@ -6405,6 +7971,7 @@ function ChatBubble({
     return (
       <ToolBubble
         message={message}
+        sessionUid={sessionUid}
         findHighlights={findHighlights}
         findActiveMatch={findActiveMatch}
       />
@@ -6488,7 +8055,7 @@ function TabStrip({
   onReorder,
   accountColorById,
 }: TabStripProps) {
-  const { t: tr } = useTranslation('chrome')
+  const { t: tr } = useTranslation(['chrome', 'modals'])
   // Chrome-style tab tear-off:
   //   1. dragstart starts a cursor-position poll (dragOutDetect.ts).
   //   2. The instant the OS cursor leaves the source window's desktop
@@ -6526,7 +8093,9 @@ function TabStrip({
   // listeners (installed once in the mount effect below) always see the
   // current closure - otherwise we'd re-bind listeners on every render.
   const onDragOutRef = useRef(onDragOut)
-  onDragOutRef.current = onDragOut
+  useEffect(() => {
+    onDragOutRef.current = onDragOut
+  })
   useEffect(() => {
     const onDragOver = (e: DragEvent) => {
       // Capture latest cursor coords during the drag - used as a fallback
@@ -6619,12 +8188,12 @@ function TabStrip({
               } catch (err) {
                 // setDragImage isn't critical - degrade to the browser
                 // default ghost on failure.
-                // eslint-disable-next-line no-console
+                 
                 console.warn('[glyph tabstrip] setDragImage failed:', err)
               }
               draggingTabUidRef.current = s.uid
               draggingScreenPosRef.current = { x: e.screenX, y: e.screenY }
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph tabstrip] drag start', {
                 uid: s.uid,
                 screenX: e.screenX,
@@ -6638,7 +8207,7 @@ function TabStrip({
               dragPollStopRef.current = startDragOutPoll({
                 isDragging: () => draggingTabUidRef.current === s.uid,
                 onLeave: (cursor) => {
-                  // eslint-disable-next-line no-console
+                   
                   console.info('[glyph tabstrip] drag-out triggered (poll)', {
                     uid: s.uid,
                     cursor,
@@ -6657,7 +8226,7 @@ function TabStrip({
               //      pop out here using this event's coords.
               const stillTracking = draggingTabUidRef.current === s.uid
               const releasedOutside = cursorOutsideViewport(e)
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph tabstrip] drag end', {
                 uid: s.uid,
                 clientX: e.clientX,
@@ -6673,7 +8242,7 @@ function TabStrip({
                   x: e.screenX,
                   y: e.screenY,
                 }
-                // eslint-disable-next-line no-console
+                 
                 console.info(
                   '[glyph tabstrip] drag-out triggered (dragend fallback)',
                   { uid: s.uid, pos }
@@ -6728,7 +8297,7 @@ function TabStrip({
               const draggingUid = draggingTabUidRef.current
               if (!draggingUid || draggingUid === s.uid) return
               e.preventDefault()
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph tabstrip] reorder drop', {
                 source: draggingUid,
                 target: s.uid,
@@ -6798,22 +8367,17 @@ function TabStrip({
             )}
             {!s.isStreaming && s.hasUnread && (
               <span
-                title="תגובה חדשה"
+                title={tr('modals:tabTooltips.newReply')}
                 className="inline-block w-2 h-2 rounded-full bg-blue-500 shrink-0"
               />
             )}
             {s.muted && (
               <span
-                title="השיחה הזו מושתקת"
+                title={tr('modals:tabTooltips.muted')}
                 className="text-fg-3 text-xs shrink-0 leading-none"
-                aria-label="מושתק"
+                aria-label={tr('modals:tabTooltips.mutedAria')}
               >
                 🔕
-              </span>
-            )}
-            {isBypass && (
-              <span title="מצב Bypass פעיל" className="text-red-600 text-xs shrink-0">
-                ⚠
               </span>
             )}
             {isRenaming ? (
@@ -6869,11 +8433,12 @@ interface ColorPickerModalProps {
 }
 
 function ColorPickerModal({ title, current, onSelect, onClose }: ColorPickerModalProps) {
-  // eslint-disable-next-line no-console
+  const { t: tr } = useTranslation('modals')
+   
   console.info('[glyph colorpicker] rendered', { current })
   const [value, setValue] = useState(current ?? '#3b82f6')
   useEffect(() => {
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph colorpicker] mounted')
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return
@@ -6888,7 +8453,7 @@ function ColorPickerModal({ title, current, onSelect, onClose }: ColorPickerModa
     window.addEventListener('keydown', onKey)
     return () => {
       window.removeEventListener('keydown', onKey)
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph colorpicker] unmounted')
     }
   }, [value, onSelect, onClose])
@@ -6922,7 +8487,7 @@ function ColorPickerModal({ title, current, onSelect, onClose }: ColorPickerModa
           <button
             onClick={onClose}
             className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
-            aria-label="סגור"
+            aria-label={tr('colorPicker.closeAria')}
           >
             ×
           </button>
@@ -6933,12 +8498,12 @@ function ColorPickerModal({ title, current, onSelect, onClose }: ColorPickerModa
               type="color"
               value={value}
               onChange={(e) => {
-                // eslint-disable-next-line no-console
+
                 console.info('[glyph colorpicker] value changed', { value: e.target.value })
                 setValue(e.target.value)
               }}
               className="w-16 h-16 rounded cursor-pointer border border-strong"
-              aria-label="בורר צבע RGB"
+              aria-label={tr('colorPicker.rgbAria')}
             />
             <div className="flex-1">
               <input
@@ -6951,12 +8516,12 @@ function ColorPickerModal({ title, current, onSelect, onClose }: ColorPickerModa
               <div
                 className="mt-2 h-8 rounded border border-default"
                 style={{ background: value }}
-                title="תצוגה מקדימה"
+                title={tr('colorPicker.previewTitle')}
               />
             </div>
           </div>
           <div>
-            <span className="text-xs text-fg-2 block mb-1">צבעים מהירים</span>
+            <span className="text-xs text-fg-2 block mb-1">{tr('colorPicker.quickColors')}</span>
             <div className="flex flex-wrap gap-2">
               {swatches.map((c) => (
                 <button
@@ -6980,20 +8545,20 @@ function ColorPickerModal({ title, current, onSelect, onClose }: ColorPickerModa
             onClick={() => onSelect(null)}
             className="text-sm px-3 py-1.5 rounded-lg border border-strong hover:bg-surface-0 text-fg-2"
           >
-            הסר צבע
+            {tr('colorPicker.clear')}
           </button>
           <div className="flex gap-2">
             <button
               onClick={onClose}
               className="text-sm px-4 py-1.5 rounded-lg border border-strong hover:bg-surface-0"
             >
-              ביטול
+              {tr('colorPicker.cancel')}
             </button>
             <button
               onClick={() => onSelect(value)}
               className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700"
             >
-              שמור
+              {tr('colorPicker.save')}
             </button>
           </div>
         </div>
@@ -7095,6 +8660,12 @@ interface StatusBarProps {
   resolvedLanguage: ActiveLanguage
   onCycleLanguage: () => void
   onPickLanguage: (choice: LanguageChoice) => void
+  // Phase 4 (_plans/2026-05-20-phase4-drift-detector.md): drift pill.
+  // Rendered to the LEFT of the settings gear when a `new` gap exists
+  // AND the banner toggle is on. The Outsider critique in the master
+  // plan was firm: name the most recent gap, don't show a counter.
+  driftPill: { name: string; kind: GapKind } | null
+  onOpenClaudeCoverage: () => void
 }
 
 // Tier colors for the context-usage progress bar and the rate-limit pills.
@@ -7170,6 +8741,8 @@ function StatusBar({
   resolvedLanguage,
   onCycleLanguage,
   onPickLanguage,
+  driftPill,
+  onOpenClaudeCoverage,
 }: StatusBarProps) {
   const { t: tr } = useTranslation('chrome')
   const t = active?.totalTokens
@@ -7194,6 +8767,7 @@ function StatusBar({
   const inputRef = useRef<HTMLInputElement | null>(null)
   useEffect(() => {
     if (renaming) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: initializes the inline-rename draft when the user enters rename mode; gated on `renaming` so it only fires on the open transition.
       setDraft(workspaceName ?? '')
       // Focus + select-all after render so the user can immediately type.
       queueMicrotask(() => {
@@ -7636,6 +9210,36 @@ function StatusBar({
             </button>
           )
         })()}
+        {/* Phase 4 drift pill: visible only when a `new` gap exists AND
+            the user hasn't turned off the banner. Names the most recent
+            gap (master plan: counter is meaningless, name is actionable).
+            Clicking opens Settings → Claude Coverage. */}
+        {driftPill && (
+          <button
+            type="button"
+            onClick={() => {
+              console.info('[drift pill] open', {
+                name: driftPill.name,
+                kind: driftPill.kind,
+              })
+              onOpenClaudeCoverage()
+            }}
+            title={tr('topBar.driftPillTitle', {
+              kind: driftPill.kind,
+              name: driftPill.name,
+            })}
+            aria-label={tr('topBar.driftPillAria', {
+              kind: driftPill.kind,
+              name: driftPill.name,
+            })}
+            className="inline-flex items-center gap-1 h-6 px-2 rounded-full border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 text-[11px] font-medium transition-colors max-w-[14rem]"
+          >
+            <span aria-hidden className="text-amber-600">✦</span>
+            <span dir="auto" className="truncate">
+              {tr('topBar.driftPillLabel', { name: driftPill.name })}
+            </span>
+          </button>
+        )}
         <button
           onClick={() => {
             console.info('[glyph settings] view opened', { source: 'gear' })
@@ -7894,8 +9498,12 @@ function prettyAuthMethod(
   if (raw === 'claude.ai') return 'Claude AI'
   // "Anthropic Direct" — the only label here that's not a literal
   // product name, so it goes through i18n. Callers should pass the
-  // active translator; falls back to the Hebrew literal if not.
-  if (raw === 'firstParty') return tr ? tr('account:authMethods.firstParty') : 'Anthropic ישיר'
+  // active translator; falls back to the i18n singleton so the label
+  // still respects the current UI language when called from module
+  // scope without a component-bound `tr`.
+  if (raw === 'firstParty') {
+    return tr ? tr('account:authMethods.firstParty') : i18n.t('account:authMethods.firstParty')
+  }
   if (raw === 'bedrock') return 'AWS Bedrock'
   if (raw === 'vertex') return 'Google Vertex AI'
   if (raw === 'apiKey') return 'API Key'
@@ -8448,6 +10056,7 @@ interface BypassConfirmModalProps {
 }
 
 function BypassConfirmModal({ onConfirm, onCancel }: BypassConfirmModalProps) {
+  const { t: tr } = useTranslation('modals')
   const [text, setText] = useState('')
   const required = 'ENABLE BYPASS'
   const matches = text === required
@@ -8470,15 +10079,14 @@ function BypassConfirmModal({ onConfirm, onCancel }: BypassConfirmModalProps) {
         <div className="bg-red-50 px-6 py-4 border-b border-red-200">
           <h2 className="text-lg font-semibold text-red-700 flex items-center gap-2">
             <span>⚠️</span>
-            <span>הפעלת מצב Bypass Permissions</span>
+            <span>{tr('bypass.title')}</span>
           </h2>
         </div>
         <div className="px-6 py-4 space-y-3 text-sm text-fg-1">
           <p>
-            במצב זה, ה-agent יבצע פעולות (הרצת פקודות, עריכת קבצים, מחיקה) ללא לבקש אישור.
-            שגיאה אחת של ה-agent יכולה לגרום לנזק שאין ממנו דרך חזרה.
+            {tr('bypass.body1')}
           </p>
-          <p>להמשך, הקלד בדיוק את הטקסט הבא:</p>
+          <p>{tr('bypass.body2')}</p>
           <div
             dir="ltr"
             className="font-mono bg-fg-1 text-surface-0 px-3 py-2 rounded text-center font-semibold tracking-wider"
@@ -8491,7 +10099,7 @@ function BypassConfirmModal({ onConfirm, onCancel }: BypassConfirmModalProps) {
             value={text}
             onChange={(e) => setText(e.target.value)}
             className="w-full rounded-lg border-2 border-strong px-3 py-2 font-mono focus:border-red-500 focus:outline-none"
-            placeholder="הקלד כאן"
+            placeholder={tr('bypass.placeholder')}
             autoFocus
           />
         </div>
@@ -8500,35 +10108,17 @@ function BypassConfirmModal({ onConfirm, onCancel }: BypassConfirmModalProps) {
             onClick={onCancel}
             className="px-4 py-2 rounded-lg text-fg-1 hover:bg-surface-3"
           >
-            ביטול
+            {tr('bypass.cancel')}
           </button>
           <button
             onClick={onConfirm}
             disabled={!matches}
             className="px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 disabled:bg-border-strong disabled:text-fg-2 disabled:cursor-not-allowed"
           >
-            הפעל למרות הסיכון
+            {tr('bypass.confirm')}
           </button>
         </div>
       </div>
-    </div>
-  )
-}
-
-function BypassBanner({ onRevert }: { onRevert: () => void }) {
-  return (
-    <div
-      dir="rtl"
-      className="bg-red-600 text-white px-4 py-2 text-sm font-semibold flex items-center justify-center gap-3"
-    >
-      <span>⚠️</span>
-      <span>מצב Bypass Permissions פעיל בלשונית זו - כל פעולות ה-agent יבוצעו ללא אישור</span>
-      <button
-        onClick={onRevert}
-        className="underline opacity-90 hover:opacity-100 px-2 py-0.5 rounded hover:bg-red-700"
-      >
-        חזור ל-Default
-      </button>
     </div>
   )
 }
@@ -8565,6 +10155,7 @@ function TransientPtyModal({
   onClose,
   onSuccess,
 }: TransientPtyModalProps) {
+  const { t: tr } = useTranslation('modals')
   const containerRef = useRef<HTMLDivElement | null>(null)
   // Track exit state on the modal so we can show a "done - close" hint
   // without forcing the user out if they want to read final output.
@@ -8703,7 +10294,7 @@ function TransientPtyModal({
             <button
               onClick={onClose}
               className="text-fg-3 hover:text-surface-0 text-xl leading-none px-1"
-              aria-label="סגור"
+              aria-label={tr('pty.closeAria')}
               title="Esc"
             >
               ×
@@ -8763,7 +10354,7 @@ function Toolbar({
   onOpenAccountsSettings,
   onOpenContextMenu,
 }: ToolbarProps) {
-  const { t: tr } = useTranslation(['chat', 'common'])
+  const { t: tr } = useTranslation(['chat', 'common', 'modals'])
   const isBypass = session.permissionMode === 'bypassPermissions'
   const windowAccount =
     windowAccountId != null
@@ -8922,10 +10513,10 @@ function Toolbar({
           onChange={(e) => onModelChange(e.target.value || null)}
           className="w-auto bg-surface-0 border border-strong rounded-lg px-2 py-1 text-xs font-mono focus:border-blue-500 focus:outline-none"
           title={
-            MODEL_CHOICES.find((c) => c.value === (session.selectedModel ?? ''))?.label
+            modelChoices().find((c) => c.value === (session.selectedModel ?? ''))?.label
           }
         >
-          {MODEL_CHOICES.map((c) => (
+          {modelChoices().map((c) => (
             <option key={c.value} value={c.value}>
               {/* Only the synthetic "default" option translates; real
                   model names (Opus, Sonnet, Haiku…) stay as-is. */}
@@ -8945,11 +10536,11 @@ function Toolbar({
               : 'border-strong focus:border-blue-500'
           }`}
           title={
-            PERMISSION_CHOICES.find((c) => c.value === session.permissionMode)
+            permissionChoices().find((c) => c.value === session.permissionMode)
               ?.description
           }
         >
-          {PERMISSION_CHOICES.map((c) => {
+          {permissionChoices().map((c) => {
             const labelKey =
               c.value === 'default'
                 ? 'chat:toolbar.permAsk'
@@ -8968,6 +10559,28 @@ function Toolbar({
           })}
         </select>
       </label>
+      {/* Bypass-mode revert pill. Replaces the previous full-width red
+       *  banner above the toolbar: the Mode select already turns red
+       *  when bypass is on, and tabs carry a ⚠ + red top-stripe, so a
+       *  loud banner was redundant noise. This slim pill keeps the
+       *  one-click "back to Default" affordance discoverable without
+       *  hijacking the chat. */}
+      {isBypass && (
+        <button
+          type="button"
+          onClick={() => {
+            console.info('[bypass pill] revert clicked', { sessionUid: session.uid })
+            onPermissionChange('default')
+          }}
+          title={tr('modals:bypass.pillTitle')}
+          className="inline-flex items-center gap-1 rounded-full border border-red-500 bg-red-50 text-red-700 hover:bg-red-100 hover:text-red-800 px-2 py-0.5 text-xs leading-none transition-colors"
+        >
+          <span aria-hidden>⚠</span>
+          <span>{tr('modals:bypass.pillLabel')}</span>
+          <span className="opacity-50">·</span>
+          <span className="underline">{tr('modals:bypass.pillRevert')}</span>
+        </button>
+      )}
       <label className="flex items-center gap-1.5 text-fg-2">
         <span className="text-[11px] shrink-0 whitespace-nowrap">{tr('chat:toolbar.effort')}</span>
         <select
@@ -8978,7 +10591,7 @@ function Toolbar({
           className="w-auto bg-surface-0 border border-strong rounded-lg px-2 py-1 text-xs font-mono focus:border-blue-500 focus:outline-none"
           title={tr('chat:toolbar.effortTitle')}
         >
-          {EFFORT_CHOICES.map((c) => {
+          {effortChoices().map((c) => {
             const labelKey =
               c.value === null
                 ? 'chat:toolbar.effortDefault'
@@ -9141,6 +10754,7 @@ function FolderNode({
   onMoveInto: (sourcePaths: string[], folderPath: string) => void
   refreshNonce: number
 } & NodeCommonProps) {
+  const { t: tr } = useTranslation('modals')
   const [dragOver, setDragOver] = useState(false)
   const isRenaming = renamingPath === entry.path
   const isSelected = selection.has(entry.path)
@@ -9171,6 +10785,7 @@ function FolderNode({
   // When refreshNonce changes, re-fetch our children IF we're open. Closed
   // folders defer the fetch until next expand.
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: loadChildren stages state from a Tauri RPC; gated by `open` so closed folders don't refetch until the user expands them.
     if (open) loadChildren()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [refreshNonce])
@@ -9253,7 +10868,7 @@ function FolderNode({
               className="text-[11px] text-fg-3 px-1 py-0.5"
               style={{ paddingInlineStart: `${(depth + 1) * 12 + 4}px` }}
             >
-              loading...
+              {tr('sidebarTree.loading')}
             </div>
           )}
           {children?.map((c) =>
@@ -9446,6 +11061,7 @@ function FileViewerModal({
   // no key is provided.
   activeCodeMirrorThemeKey?: ThemeMeta['codeMirrorThemeKey']
 }) {
+  const { t: tr } = useTranslation('modals')
   const [content, setContent] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const [editMode, setEditMode] = useState(initialEdit ?? false)
@@ -9469,19 +11085,6 @@ function FileViewerModal({
     }
   }, [path])
 
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !editMode) onClose()
-      if ((e.ctrlKey || e.metaKey) && e.key === 's' && editMode) {
-        e.preventDefault()
-        save()
-      }
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editMode, draft])
-
   const save = async () => {
     setSaving(true)
     setError(null)
@@ -9495,6 +11098,19 @@ function FileViewerModal({
       setSaving(false)
     }
   }
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !editMode) onClose()
+      if ((e.ctrlKey || e.metaKey) && e.key === 's' && editMode) {
+        e.preventDefault()
+        save()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editMode, draft])
 
   const cancelEdit = () => {
     setDraft(content ?? '')
@@ -9555,7 +11171,7 @@ function FileViewerModal({
             <button
               onClick={onClose}
               className="rounded-lg text-fg-3 hover:text-fg-1 px-2 text-lg leading-none"
-              aria-label="סגור"
+              aria-label={tr('fileViewer.closeAria')}
               title="Esc"
             >
               ×
@@ -9565,7 +11181,7 @@ function FileViewerModal({
         <div className="flex-1 overflow-hidden bg-surface-0">
           {content == null && !error ? (
             <div className="h-full flex items-center justify-center text-fg-3 text-sm">
-              loading...
+              {tr('sidebarTree.loading')}
             </div>
           ) : error && content == null ? (
             // PR-4 hotfix: read_file returns a UTF-8 string. Binary
@@ -9580,8 +11196,7 @@ function FileViewerModal({
               className="h-full flex flex-col items-center justify-center gap-3 p-6 text-center"
             >
               <div className="text-sm text-fg-1 max-w-md">
-                לא ניתן להציג את הקובץ הזה ב-Glyph - הוא ככל הנראה קובץ בינארי
-                (לא טקסט).
+                {tr('fileViewer.binaryWarning')}
               </div>
               <div
                 dir="ltr"
@@ -9602,7 +11217,7 @@ function FileViewerModal({
                 }}
                 className="mt-2 rounded-lg bg-blue-600 px-3 py-1.5 text-sm text-white hover:bg-blue-700"
               >
-                פתח באפליקציה חיצונית
+                {tr('fileViewer.openExternal')}
               </button>
             </div>
           ) : (
@@ -9714,6 +11329,7 @@ function Sidebar({
   // Replace the entire selection with this set (used by rubber-band).
   onSetSelection: (paths: Set<string>) => void
 } & NodeCommonProps) {
+  const { t: tr } = useTranslation('modals')
   const [rootDragOver, setRootDragOver] = useState(false)
   // Rubber-band rectangle while the user click-drags on the empty list area.
   const [rubber, setRubber] = useState<
@@ -9793,14 +11409,14 @@ function Sidebar({
     >
       <div className="border-b border-default bg-surface-0 px-3 py-2 flex items-center justify-between text-xs">
         <div className="font-semibold text-fg-1 truncate" title={cwd ?? ''}>
-          {cwd ? cwd.split(/[\\/]/).filter(Boolean).pop() : 'Files'}
+          {cwd ? cwd.split(/[\\/]/).filter(Boolean).pop() : tr('sidebarTree.rootLabel')}
         </div>
         <div className="flex items-center gap-1">
           <button
             onClick={onUndo}
             disabled={!canUndo}
             className="text-fg-3 hover:text-fg-1 px-1 disabled:opacity-30 disabled:cursor-not-allowed"
-            title="בטל (Ctrl+Z)"
+            title={tr('sidebarTree.undoTitle')}
           >
             ↶
           </button>
@@ -9808,7 +11424,7 @@ function Sidebar({
             onClick={onRedo}
             disabled={!canRedo}
             className="text-fg-3 hover:text-fg-1 px-1 disabled:opacity-30 disabled:cursor-not-allowed"
-            title="בצע שוב (Ctrl+Shift+Z / Ctrl+Y)"
+            title={tr('sidebarTree.redoTitle')}
           >
             ↷
           </button>
@@ -9816,14 +11432,14 @@ function Sidebar({
           <button
             onClick={onNewFile}
             className="text-fg-3 hover:text-fg-1 px-1 text-sm leading-none"
-            title="קובץ חדש"
+            title={tr('sidebarTree.newFileTitle')}
           >
             +
           </button>
           <button
             onClick={onRefresh}
             className="text-fg-3 hover:text-fg-1 px-1"
-            title="רענן"
+            title={tr('sidebarTree.refreshTitle')}
           >
             ↻
           </button>
@@ -9883,9 +11499,9 @@ function Sidebar({
         }}
       >
         {entries === null ? (
-          <div className="text-xs text-fg-3 px-3 py-2">loading...</div>
+          <div className="text-xs text-fg-3 px-3 py-2">{tr('sidebarTree.loading')}</div>
         ) : entries.length === 0 ? (
-          <div className="text-xs text-fg-3 px-3 py-2">(empty)</div>
+          <div className="text-xs text-fg-3 px-3 py-2">{tr('sidebarTree.empty')}</div>
         ) : (
           entries.map((e) =>
             e.is_dir ? (
@@ -9955,6 +11571,7 @@ interface ShellQueueChipProps {
 }
 
 function ShellQueueChip({ pending, onDropEntry, onClearAll }: ShellQueueChipProps) {
+  const { t: tr } = useTranslation('chat')
   const [open, setOpen] = useState(false)
   if (pending.length === 0) return null
   const totalBytes = pending.reduce((acc, p) => acc + p.bytes, 0)
@@ -9971,11 +11588,11 @@ function ShellQueueChip({ pending, onDropEntry, onClearAll }: ShellQueueChipProp
           type="button"
           onClick={() => setOpen((v) => !v)}
           className="flex items-center gap-2 hover:text-amber-700"
-          title={open ? 'הסתר רשימה' : 'הצג את הפלטים שיישלחו'}
+          title={open ? tr('shellQueue.hideList') : tr('shellQueue.showList')}
         >
           <span className="font-mono">$_</span>
           <span>
-            {pending.length} פלטי shell יישלחו עם ההודעה הבאה
+            {pending.length} {tr('shellQueue.countSuffix')}
             <span className="text-amber-600"> · {sizeLabel}</span>
           </span>
           <span className="text-amber-500">{open ? '▾' : '▸'}</span>
@@ -9983,13 +11600,13 @@ function ShellQueueChip({ pending, onDropEntry, onClearAll }: ShellQueueChipProp
         <button
           type="button"
           onClick={() => {
-            // eslint-disable-next-line no-console
+
             console.info('[glyph shell] queue clear-all', { count: pending.length })
             onClearAll()
           }}
           className="ml-auto text-amber-700 hover:text-amber-900 underline-offset-2 hover:underline"
         >
-          ניקוי הכול
+          {tr('shellQueue.clearAll')}
         </button>
       </div>
       {open && (
@@ -10008,13 +11625,13 @@ function ShellQueueChip({ pending, onDropEntry, onClearAll }: ShellQueueChipProp
               <button
                 type="button"
                 onClick={() => {
-                  // eslint-disable-next-line no-console
+                   
                   console.info('[glyph shell] queue drop', { id: p.id })
                   onDropEntry(p.id)
                 }}
                 className="shrink-0 text-fg-3 hover:text-red-600 leading-none px-1"
-                title="הסר פלט זה מההודעה הבאה"
-                aria-label="הסר את הפלט הזה מההודעה הבאה"
+                title={tr('shellQueue.dropTitle')}
+                aria-label={tr('shellQueue.dropAria')}
               >
                 ×
               </button>
@@ -10040,6 +11657,7 @@ interface HistorySearchModalProps {
 }
 
 function HistorySearchModal({ history, onPick, onClose }: HistorySearchModalProps) {
+  const { t: tr } = useTranslation('chat')
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState(0)
   const inputRef = useRef<HTMLInputElement | null>(null)
@@ -10055,6 +11673,7 @@ function HistorySearchModal({ history, onPick, onClose }: HistorySearchModalProp
   // Reset selection when the filter changes so the highlight never points
   // at an index past the new list length.
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: resets cursor to top when the search query changes; setting to 0 is idempotent when it's already 0 so React bails out.
     setSelected(0)
   }, [query])
   useEffect(() => {
@@ -10086,10 +11705,10 @@ function HistorySearchModal({ history, onPick, onClose }: HistorySearchModalProp
         <div className="px-4 py-2 border-b border-default bg-surface-1">
           <div className="flex items-center justify-between gap-2">
             <span className="text-fg-2 text-sm font-medium">
-              חיפוש בהיסטוריה
+              {tr('historySearch.header')}
             </span>
             <span className="text-fg-3 text-[11px]">
-              ↑↓ נווט · Enter בחר · Esc סגור
+              {tr('historySearch.hint')}
             </span>
           </div>
           <input
@@ -10115,7 +11734,7 @@ function HistorySearchModal({ history, onPick, onClose }: HistorySearchModalProp
                 e.preventDefault()
                 const pick = filtered[selected]
                 if (pick) {
-                  // eslint-disable-next-line no-console
+                   
                   console.info('[glyph history] modal pick', {
                     index: selected,
                     preview: pick.text.slice(0, 40),
@@ -10135,7 +11754,7 @@ function HistorySearchModal({ history, onPick, onClose }: HistorySearchModalProp
                 return
               }
             }}
-            placeholder="הקלד טקסט לסינון…"
+            placeholder={tr('historySearch.placeholder')}
             className="mt-2 block w-full rounded border border-strong px-2 py-1 text-sm font-mono focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500"
           />
         </div>
@@ -10143,8 +11762,8 @@ function HistorySearchModal({ history, onPick, onClose }: HistorySearchModalProp
           {filtered.length === 0 ? (
             <div className="px-4 py-6 text-sm text-fg-2 text-center">
               {history.length === 0
-                ? 'אין היסטוריה עדיין - שלח כמה הודעות וחזור.'
-                : 'אין התאמות לחיפוש.'}
+                ? tr('historySearch.emptyHistory')
+                : tr('historySearch.emptyMatch')}
             </div>
           ) : (
             filtered.map((entry, i) => {
@@ -10181,6 +11800,7 @@ function StreamingStatus({
   agent,
 }: StreamingStatusProps) {
   if (startedAt == null) return null
+  // eslint-disable-next-line react-hooks/purity -- justified: streaming status piggybacks on prop changes (liveTokens ticks) to re-render; computing elapsed from Date.now() at render time matches existing behavior and is monotonic during a stream.
   const elapsed = Math.max(0, (Date.now() - startedAt) / 1000)
   const elapsedDisplay = elapsed < 10 ? elapsed.toFixed(1) : Math.floor(elapsed).toString()
   // Authoritative output count when we have it; else estimate from elapsed time
@@ -10231,6 +11851,62 @@ function StreamingStatus({
           </span>
         </span>
       )}
+    </div>
+  )
+}
+
+// In-chat "Claude is thinking…" bubble. Rendered at the bottom of the
+// transcript whenever the session is streaming and there's nothing visible
+// claude is currently producing — i.e. between user-send and first assistant
+// chunk, between an AskUserQuestion submit and claude's next output, after
+// a thinking block before text arrives, etc. The bubble auto-disappears
+// when an assistant text bubble or a running tool bubble takes over the
+// "last message" slot. The persistent StreamingStatus above the composer
+// stays for the always-on indicator; this one is the loud visible cue.
+function ChatThinkingBubble({ startedAt }: { startedAt: number }) {
+  const { t: tr } = useTranslation('chat')
+  // Tick every 500ms so the elapsed counter updates without spamming
+  // re-renders. setInterval is cheap enough here — the bubble is mounted
+  // only while claude is thinking with no other visible output.
+  const [, setTick] = useState(0)
+  useEffect(() => {
+    const id = setInterval(() => setTick((n) => n + 1), 500)
+    return () => clearInterval(id)
+  }, [])
+  // eslint-disable-next-line react-hooks/purity -- justified: elapsed read from Date.now() at render time, monotonic for a live stream
+  const elapsedSeconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000))
+  return (
+    <div
+      dir={i18n.dir()}
+      className="mx-auto max-w-4xl w-full my-2"
+      data-testid="chat-thinking-bubble"
+    >
+      <div className="rounded-2xl border border-amber-200 bg-amber-50/40 px-5 py-3 shadow-sm flex items-center gap-3">
+        <span className="flex items-center gap-1.5" aria-hidden>
+          <span
+            className="inline-block w-2 h-2 rounded-full bg-amber-500 animate-bounce"
+            style={{ animationDelay: '0ms' }}
+          />
+          <span
+            className="inline-block w-2 h-2 rounded-full bg-amber-500 animate-bounce"
+            style={{ animationDelay: '150ms' }}
+          />
+          <span
+            className="inline-block w-2 h-2 rounded-full bg-amber-500 animate-bounce"
+            style={{ animationDelay: '300ms' }}
+          />
+        </span>
+        <span className="text-sm font-medium text-amber-900">
+          {tr('thinkingStatus.label')}
+        </span>
+        <span
+          dir="ltr"
+          className="ms-auto text-xs font-mono text-amber-700/80"
+          title={`${elapsedSeconds}s`}
+        >
+          {tr('thinkingStatus.elapsed', { seconds: elapsedSeconds })}
+        </span>
+      </div>
     </div>
   )
 }
@@ -10378,6 +12054,7 @@ function AtPalette({
   truncated,
   totalIndexed,
 }: AtPaletteProps) {
+  const { t: tr } = useTranslation('chat')
   const listRef = useRef<HTMLDivElement | null>(null)
   useEffect(() => {
     const list = listRef.current
@@ -10398,8 +12075,8 @@ function AtPalette({
       >
         <div className="px-3 py-2 text-xs text-fg-2" dir="rtl">
           {totalIndexed === 0
-            ? 'אין קבצים באינדקס - בחר תיקיית עבודה כדי לאפשר חיפוש @.'
-            : 'אין התאמה.'}
+            ? tr('atPalette.noWorkspace')
+            : tr('atPalette.noMatch')}
         </div>
       </div>
     )
@@ -10452,7 +12129,7 @@ function AtPalette({
           dir="rtl"
           className="px-3 py-1.5 border-t border-default dark:border-default text-[11px] text-fg-2 bg-surface-1 dark:bg-fg-1/50"
         >
-          ⚠ האינדקס קוצץ ל-{items.length.toLocaleString()} מתוך ~{totalIndexed.toLocaleString()} קבצים. צמצם את החיפוש לתוצאות מדויקות יותר.
+          {tr('atPalette.truncatedNote', { shown: items.length.toLocaleString(), total: totalIndexed.toLocaleString() })}
         </div>
       )}
     </div>
@@ -10507,11 +12184,6 @@ interface ComposerProps {
   // or a native slash action). App-side dedupes consecutive duplicates and
   // caps at HISTORY_MAX_PER_WORKSPACE.
   onHistoryAdd: (text: string) => void
-  // Ctrl+L hook - invokes the existing `/clear` native action so the
-  // shortcut matches the bash convention of clearing the screen. App owns
-  // the side effect (archive transcript + reset session) so the Composer
-  // doesn't need session-state knowledge.
-  onClearChat: () => void
   // Ctrl+R hook - opens the App-level HistorySearchModal. Composer signals;
   // App owns the modal state because it also owns the history array.
   onOpenHistorySearch: () => void
@@ -10528,6 +12200,11 @@ interface ComposerProps {
   // ComposerSettings object is passed so future toggles (paste-as-image,
   // drop targets) can be added without changing the prop shape.
   composerSettings: ComposerSettings
+  // Phase 6b: when true, attached images go to claude as base64 vision
+  // content blocks (Settings → Claude Coverage → image vision). The
+  // composer surfaces a small "vision" badge on image-kind chips so the
+  // user can tell which files will reach claude as pixels.
+  imageVisionEnabled: boolean
   // Persist a settings patch back to glyph-settings.json (App-level).
   // Used by the voice mic's right-click language toggle so the choice
   // survives restarts. Optional in the type — composers that don't
@@ -10554,12 +12231,12 @@ function Composer({
   onDraftChange,
   history,
   onHistoryAdd,
-  onClearChat,
   onOpenHistorySearch,
   workspaceFiles,
   workspaceCwd,
   composerSettings,
   onComposerSettingsChange,
+  imageVisionEnabled: composerVisionEnabled,
 }: ComposerProps) {
   const { t: tr, i18n: composerI18n } = useTranslation(['chat', 'common'])
   // UI direction for the empty-textarea placeholder. When the user
@@ -10585,12 +12262,13 @@ function Composer({
   useEffect(() => {
     historyIndexRef.current = null
     savedDraftRef.current = ''
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, [sessionUid])
   // Re-seed local draft when the user switches tabs: each session has
   // its own persisted draft, so the Composer must reset to whatever the
   // newly-active session was last typing.
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: re-seeds the local draft to the newly-active session's saved text on tab switch; sessionUid is the trigger so it only runs when the tab actually changes.
     setDraft(initialDraft)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionUid])
@@ -10600,7 +12278,9 @@ function Composer({
   // storm on long prompts while still capturing the draft if the user
   // closes the tab moments after typing.
   const draftRef = useRef(draft)
-  draftRef.current = draft
+  useEffect(() => {
+    draftRef.current = draft
+  })
   const persistTimerRef = useRef<number | null>(null)
   useEffect(() => {
     if (persistTimerRef.current != null) {
@@ -10701,6 +12381,7 @@ function Composer({
   // the selection never points past the end of a shrunken list and a fresh
   // edit re-opens the palette.
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: resets cursor + dismissal flag when filter text changes; setting to identical values is a React bailout.
     setPaletteIndex(0)
     setPaletteDismissed(false)
   }, [paletteFilter])
@@ -10769,6 +12450,7 @@ function Composer({
 
   const atOpen = !atDismissed && atTriggerPos != null
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: resets the @-picker cursor when query text changes; setting to identical 0 is a React bailout.
     setAtIndex(0)
   }, [atQuery])
 
@@ -10797,6 +12479,7 @@ function Composer({
       if (/\s/.test(ch)) break
     }
     if (triggerPos == null) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: closes the @-picker when no trigger is found; gated by `atTriggerPos != null` so it bails when already closed.
       if (atTriggerPos != null) setAtTriggerPos(null)
       setAtQuery('')
       return
@@ -10829,7 +12512,7 @@ function Composer({
     const after = draft.substring(atTriggerPos + 1 + atQuery.length)
     const inserted = `@${item.absolutePath}`
     const next = `${before}${inserted}${after.startsWith(' ') ? '' : ' '}${after}`
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph @palette] select', {
       basename: item.basename,
       displayPath: item.displayPath,
@@ -11003,10 +12686,12 @@ function Composer({
   // Keep the ref pointing at the latest toggleVoice closure so the
   // window-event listener (mounted once on first render) always reaches
   // the most recent recognizer-creation handlers + state.
-  toggleVoiceRef.current = toggleVoice
+  useEffect(() => {
+    toggleVoiceRef.current = toggleVoice
+  })
 
   const selectPaletteItem = (item: PaletteItem) => {
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph palette] selectPaletteItem', { value: item.value, kind: item.kind, hasDispatcher: !!onSlashAction })
     // Try native dispatch first. Glyph-native commands (/theme, /init,
     // /clear, /usage, agents picks, etc.) are actions - when the user
@@ -11015,7 +12700,7 @@ function Composer({
     // true when it handled the command locally.
     if (onSlashAction) {
       const handled = onSlashAction(item.value, '')
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph palette] dispatch result', { value: item.value, handled })
       if (handled) {
         setDraft('')
@@ -11103,7 +12788,9 @@ function Composer({
   // current-render closure rather than the one captured when the recogniser
   // was first wired up - otherwise the auto-send reads a stale empty draft.
   const submitRef = useRef<() => void>(submit)
+  /* eslint-disable react-hooks/refs, react-hooks/immutability -- justified: latest-ref pattern for the voice silence timer; reading .current inside the async timer callback is the documented use of useRef. */
   submitRef.current = submit
+  /* eslint-enable react-hooks/refs, react-hooks/immutability */
 
   const addAttachment = (a: Attachment) => {
     setAttachments((prev) => [...prev, a])
@@ -11163,7 +12850,7 @@ function Composer({
       return true
     }
     replaceDraftWithHistory(history[historyIndexRef.current].text)
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph history] nav back', {
       index: historyIndexRef.current,
       total: history.length,
@@ -11185,7 +12872,7 @@ function Composer({
       savedDraftRef.current = ''
       replaceDraftWithHistory(saved)
     }
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph history] nav forward', {
       index: historyIndexRef.current,
       total: history.length,
@@ -11296,6 +12983,7 @@ function Composer({
     if (pendingReplace == null) return
     historyIndexRef.current = null
     savedDraftRef.current = ''
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: applies a one-shot whole-draft replacement (Ctrl+R history pick); onReplaceHandled() below clears pendingReplace so the effect bails on the next run.
     setDraft(pendingReplace)
     setTimeout(() => {
       const t = taRef.current
@@ -11311,6 +12999,7 @@ function Composer({
   // Apply any pending attachments produced by the App (OS drag-drop).
   useEffect(() => {
     if (pendingAttachments == null || pendingAttachments.length === 0) return
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: applies a one-shot OS drag-drop attachment payload; onAttachmentsHandled() clears pendingAttachments so the effect bails on the next run.
     setAttachments((prev) => [...prev, ...pendingAttachments])
     setTimeout(() => taRef.current?.focus(), 0)
     onAttachmentsHandled()
@@ -11354,7 +13043,7 @@ function Composer({
       const result = await openFileDialog({
         multiple: false,
         directory: false,
-        title: 'בחר קובץ להוספה',
+        title: tr('chat:dialogs.pickAttachment'),
       })
       if (typeof result === 'string' && result) {
         const originalName = basename(result)
@@ -11388,6 +13077,7 @@ function Composer({
                 key={a.uid}
                 attachment={a}
                 onRemove={() => removeAttachment(a.uid)}
+                visionEnabled={composerVisionEnabled}
               />
             ))}
           </div>
@@ -11481,7 +13171,7 @@ function Composer({
                 const isMod = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey
                 if (isMod && e.key.toLowerCase() === 'r') {
                   e.preventDefault()
-                  // eslint-disable-next-line no-console
+                   
                   console.info('[glyph history] ctrl+r open search', {
                     historyLen: history.length,
                   })
@@ -11496,21 +13186,21 @@ function Composer({
                 // listener receives the event regardless of focus.
                 if (isMod && e.key.toLowerCase() === 'u') {
                   e.preventDefault()
-                  // eslint-disable-next-line no-console
+                   
                   console.info('[glyph shortcut] ctrl+u delete-to-line-start')
                   deleteToLineStart()
                   return
                 }
                 if (isMod && e.key.toLowerCase() === 'k') {
                   e.preventDefault()
-                  // eslint-disable-next-line no-console
+                   
                   console.info('[glyph shortcut] ctrl+k delete-to-line-end')
                   deleteToLineEnd()
                   return
                 }
                 if (isMod && e.key.toLowerCase() === 'w') {
                   e.preventDefault()
-                  // eslint-disable-next-line no-console
+                   
                   console.info('[glyph shortcut] ctrl+w delete-word-backward')
                   deleteWordBackward()
                   return
@@ -11810,7 +13500,7 @@ function fromPersisted(raw: unknown): Session {
     // level fallback to globalDefaultWorkspace handles that case.
     workspaceCwd: s.workspaceCwd ?? undefined,
     claudeSessionId: s.claudeSessionId ?? null,
-    title: s.title ?? 'שיחה',
+    title: s.title ?? i18n.t('chat:defaultTitleFallback'),
     messages: (s.messages ?? []).map((m) => ({
       ...m,
       attachments: m.attachments?.map((a) => ({ ...a, previewUrl: undefined })),
@@ -11843,10 +13533,29 @@ function fromPersisted(raw: unknown): Session {
   }
 }
 
+// ─── Cross-window archive broadcasters ─────────────────────────────────
+// Module-scope so the App component's earlier mutation sites can call
+// them without TDZ issues. Pure functions over Tauri's emit - no React
+// state, no closures over component scope.
+function broadcastArchiveAdd(entries: Session[]) {
+  for (const entry of entries) {
+    emit('glyph:archive-add', toPersistable(entry)).catch((err) =>
+      console.error('[glyph archive sync] emit add failed', err)
+    )
+  }
+}
+function broadcastArchiveRemove(uids: string[]) {
+  for (const uid of uids) {
+    emit('glyph:archive-remove', { uid }).catch((err) =>
+      console.error('[glyph archive sync] emit remove failed', err)
+    )
+  }
+}
+
 // Build stamp printed once at app boot. If the user runs `/theme` and these
 // diagnostic console lines don't show up, the running bundle is stale and the
 // dispatch chain we shipped hasn't loaded - clear WebView2 cache and restart.
-// eslint-disable-next-line no-console
+ 
 console.info('[glyph build] App module evaluated at', new Date().toISOString(), '- diagnostics: glyph theme / glyph palette')
 
 // PaneSurface — the chat surface for a single pane (workspace band + find
@@ -11987,6 +13696,7 @@ interface PaneSurfaceProps {
   onClosePane?: () => void
 }
 
+/* eslint-disable react-hooks/refs, react-hooks/immutability -- justified: the PaneSurfaceHost object bundles refs (scrollRef, sessionCounter) alongside plain values (tr, cwd, callbacks); the React Compiler can't disambiguate property accesses on the bag, so every `host.X` read trips refs and mutations (e.g. host.sessionCounter.current += 1) trip immutability. Reads of actual refs are confined to event handlers below — the architecture is the existing step-4 pane host pattern and is reviewed. */
 function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurfaceProps) {
   return (
     <>
@@ -12136,6 +13846,7 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
               <ChatBubble
                 key={m.id}
                 message={m}
+                sessionUid={pane.uid}
                 onPendingAction={
                   m.pending
                     ? (action) => {
@@ -12161,6 +13872,43 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
                 findOpts={host.findOpen ? host.findOpts : undefined}
               />
             ))}
+            {/* In-chat "Claude is thinking…" indicator. Shown only when the
+                session is streaming AND there's nothing visibly in progress
+                at the tail of the transcript — i.e. user just sent, or just
+                submitted an AskUserQuestion, or claude finished a tool and
+                is composing the next chunk. Hidden when a running tool or
+                an assistant text bubble already signals work in progress. */}
+            {/* Phase 6a: partial-message ghost bubble. Visible only when
+                there's accumulated streaming text and the canonical
+                sdk:assistant hasn't replaced it yet. Sits above the
+                thinking bubble so the user sees text-as-it-types rather
+                than the dots-then-jump experience. */}
+            {pane?.streamingAssistantText && (
+              <div
+                className="mx-auto max-w-4xl w-full my-1 rounded-2xl border border-amber-200 bg-amber-50/30 px-5 py-3"
+                data-testid="streaming-assistant-bubble"
+                dir="auto"
+              >
+                <div className="whitespace-pre-wrap text-sm text-fg-1">
+                  {pane.streamingAssistantText}
+                  <span
+                    aria-hidden
+                    className="inline-block w-1.5 h-3 ms-1 bg-amber-500 animate-pulse align-text-bottom"
+                  />
+                </div>
+              </div>
+            )}
+            {pane?.isStreaming &&
+              pane.streamStartedAt != null &&
+              !pane.streamingAssistantText &&
+              (() => {
+                if (pane.messages.length === 0) return false
+                const last = pane.messages[pane.messages.length - 1]
+                if (last.role === 'assistant') return false
+                if (last.role === 'tool' && last.tool?.status === 'running')
+                  return false
+                return true
+              })() && <ChatThinkingBubble startedAt={pane.streamStartedAt} />}
             {pane?.error && (
               <div
                 dir="ltr"
@@ -12176,18 +13924,18 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
           <button
             type="button"
             onClick={() => {
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph chat] jump-to-bottom clicked')
               host.scrollRef.current?.scrollTo({
                 top: host.scrollRef.current.scrollHeight,
                 behavior: 'smooth',
               })
             }}
-            title="קפוץ לסוף השיחה"
-            aria-label="קפוץ להודעה האחרונה"
+            title={host.tr('chat:transcript.jumpToBottomTitle')}
+            aria-label={host.tr('chat:transcript.jumpToBottomAria')}
             className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-fg-1/90 hover:bg-fg-1 text-white rounded-full shadow-lg px-3 py-1.5 text-xs flex items-center gap-2 transition-opacity backdrop-blur-sm border border-white/10"
           >
-            <span>↓ הצג הודעות חדשות</span>
+            <span>{host.tr('chat:transcript.newMessagesPill')}</span>
           </button>
         )}
       </main>
@@ -12358,18 +14106,16 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
         }}
         history={host.cwd ? host.historyByWorkspace[host.cwd] ?? [] : []}
         onHistoryAdd={host.handleHistoryAdd}
-        onClearChat={() => {
-          // eslint-disable-next-line no-console
-          console.info('[glyph shortcut] ctrl+l dispatched → handleSlashAction(clear)')
-          host.handleSlashAction('clear', '')
-        }}
         onOpenHistorySearch={() => {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph history] open search modal')
           host.setHistorySearchOpen(true)
         }}
         workspaceFiles={host.workspaceFiles}
         workspaceCwd={host.cwd}
+        imageVisionEnabled={
+          host.glyphSettings.harness?.imageVision?.enabled !== false
+        }
         composerSettings={host.glyphSettings.composer ?? DEFAULT_COMPOSER}
         onComposerSettingsChange={(patch) => {
           // Persist composer changes from inside the Composer back
@@ -12388,6 +14134,7 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
     </>
   )
 }
+/* eslint-enable react-hooks/refs, react-hooks/immutability */
 
 // PaneErrorBoundary — wraps each PaneSurface inside ResizableLayout so a
 // render crash in one pane (a malformed tool message, a bad attachment
@@ -12417,7 +14164,7 @@ class PaneErrorBoundary extends Component<
     return { error }
   }
   componentDidCatch(error: Error, info: ErrorInfo) {
-    // eslint-disable-next-line no-console
+     
     console.error('[panes error] render crash', {
       paneId: this.props.paneId,
       message: error.message,
@@ -12672,6 +14419,13 @@ function App() {
     'settings',
     // PR4 chunk 5: cross-account resume prompt uses account:* keys.
     'account',
+    // Phase 2 i18n: every modal lives under modals:*. Some App-level
+    // JSX (theme picker, quick pickers, color picker, ...) reaches into
+    // them too, so the App's tr needs the namespace bound.
+    'modals',
+    // Used by App-level prompts dispatch (chrome:notices2.*) and by the
+    // EXTERNAL_SHORTCUTS / status-bar labels that App composes.
+    'chrome',
   ])
 
   // Mirror the active language into the OS tray menu. Runs on mount
@@ -12726,24 +14480,18 @@ function App() {
   // Loaded once on mount via glyph_list_accounts and refreshed when the
   // Settings > Accounts pane emits glyph:accounts-changed (after
   // add/remove/recolor/set-default/set-window-account).
+  // Account shape kept in sync with AccountModalAccount (lastKnown
+  // required, inner fields optional) — the bell-icon modal consumes
+  // this array verbatim, so the local state must satisfy that prop
+  // contract without an unsafe cast at the call site.
   const [accountsFile, setAccountsFile] = useState<{
-    accounts: Array<{
-      id: string
-      label: string
-      color: string
-      lastKnown?: { email?: string | null; subscription?: string | null }
-    }>
+    accounts: AccountModalAccount[]
     defaultAccountId: string | null
     perWindowAccount: Record<string, string>
   } | null>(null)
   const accountColorById = useMemo(() => {
     const m: Record<string, string> = {}
     if (accountsFile) for (const a of accountsFile.accounts) m[a.id] = a.color
-    return m
-  }, [accountsFile])
-  const accountLabelById = useMemo(() => {
-    const m: Record<string, string> = {}
-    if (accountsFile) for (const a of accountsFile.accounts) m[a.id] = a.label
     return m
   }, [accountsFile])
   // Which account this window has bound as its default (for new-tab
@@ -12854,7 +14602,7 @@ function App() {
     let cancelled = false
     ;(async () => {
       try {
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph history] invoke load_history')
         const raw = await invoke<{
           version?: number
@@ -12862,7 +14610,7 @@ function App() {
         } | null>('load_history')
         if (cancelled) return
         if (raw && raw.workspaces && typeof raw.workspaces === 'object') {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph history] hydrated', {
             workspaces: Object.keys(raw.workspaces).length,
             totalEntries: Object.values(raw.workspaces).reduce(
@@ -12872,11 +14620,11 @@ function App() {
           })
           setHistoryByWorkspace(raw.workspaces)
         } else {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph history] empty / first launch')
         }
       } catch (e) {
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph history] load failed:', e)
       } finally {
         historyLoadedRef.current = true
@@ -12895,12 +14643,12 @@ function App() {
     if (!historyLoadedRef.current) return
     const t = setTimeout(() => {
       const payload = { version: 1, workspaces: historyByWorkspace }
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph history] invoke save_history', {
         workspaces: Object.keys(historyByWorkspace).length,
       })
       invoke('save_history', { history: payload }).catch((e) => {
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph history] save failed:', e)
       })
     }, 500)
@@ -12919,6 +14667,19 @@ function App() {
   const [archivedSessions, setArchivedSessions] = useState<Session[]>([])
   const [resumePickerOpen, setResumePickerOpen] = useState(false)
   const [activeUid, setActiveUid] = useState<string>(() => sessions[0].uid)
+  // Observability for session switching (rule 14). Watch activeUid for
+  // transitions — this keeps setActiveUid as a bare useState setter so
+  // react-hooks/exhaustive-deps still treats it as a stable reference.
+  const prevActiveUidRef = useRef(activeUid)
+  useEffect(() => {
+    if (prevActiveUidRef.current !== activeUid) {
+      console.info('[glyph session] switch active', {
+        from: prevActiveUidRef.current,
+        to: activeUid,
+      })
+      prevActiveUidRef.current = activeUid
+    }
+  }, [activeUid])
 
   // Step 3a: layout overrides per tab. Empty in single-leaf mode (every
   // tab inherits the default leaf-of-its-session layout). When step 3b's
@@ -12938,6 +14699,7 @@ function App() {
   // don't trigger a render storm.
   useEffect(() => {
     const liveIds = new Set(sessions.map((s) => s.uid))
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: GC pass over the tabLayouts override map; updater returns prev unchanged when nothing was dropped so React bails out.
     setTabLayouts((prev) => {
       let changed = false
       const next: Record<TabId, TabLayoutOverride> = {}
@@ -12946,7 +14708,7 @@ function App() {
           next[id] = override
         } else {
           changed = true
-          // eslint-disable-next-line no-console
+
           console.info('[panes runtime] gc tabLayout', { tabId: id })
         }
       }
@@ -12962,6 +14724,7 @@ function App() {
   // batches the load's setSessions + setTabLayouts so this effect never
   // sees a half-loaded state mid-render.
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: orphan-promote pass strips parentTabId from sessions whose parent tab/layout is gone; updater returns prev unchanged when no orphans found so React bails out.
     setSessions((prev) => {
       let changed = false
       const next = prev.map((s) => {
@@ -12972,7 +14735,7 @@ function App() {
           layoutReferencesPane(override.layout, s.uid)
         if (referenced) return s
         changed = true
-        // eslint-disable-next-line no-console
+         
         console.info('[panes runtime] orphan-promote', {
           paneUid: s.uid,
           parentTabId: s.parentTabId,
@@ -13025,19 +14788,34 @@ function App() {
   }, [sessions, activeUid])
   const activeTab: Tab | null = tabs.find((t) => t.id === activeTabId) ?? null
 
-  // Rule-14 observability: log the derived shape on every change so a
-  // future reader (or a bug report) can confirm tabs[] tracks sessions[]
-  // without drift. Sample-only payload keeps the console readable.
+  // Rule-14 observability: log the derived shape on every *meaningful*
+  // change so a future reader (or a bug report) can confirm tabs[] tracks
+  // sessions[] without drift. Originally fired on every `[tabs, activeTabId,
+  // tabLayouts]` reference change — that was firing 30+ times per turn
+  // (every assistant chunk / tool_result / token tick rebuilds `sessions`
+  // and downstream useMemos), drowning the console in identical lines.
+  // Yoav flagged the spam 2026-05-21. Now we keep a ref-cached signature
+  // string and only log when it actually shifts; the log still confirms
+  // drift but stops being background hum.
+  const lastPanesDerivedSigRef = useRef<string>('')
   useEffect(() => {
-    // eslint-disable-next-line no-console
+    const sample = tabs.slice(0, 3).map((t) => ({
+      id: t.id,
+      leaf: t.layout.kind === 'leaf' ? t.layout.paneId : 'container',
+    }))
+    const signature = JSON.stringify({
+      tabCount: tabs.length,
+      activeTabId,
+      overrideCount: Object.keys(tabLayouts).length,
+      sample,
+    })
+    if (signature === lastPanesDerivedSigRef.current) return
+    lastPanesDerivedSigRef.current = signature
     console.info('[panes runtime] derived', {
       tabCount: tabs.length,
       activeTabId,
       overrideCount: Object.keys(tabLayouts).length,
-      sample: tabs.slice(0, 3).map((t) => ({
-        id: t.id,
-        leaf: t.layout.kind === 'leaf' ? t.layout.paneId : 'container',
-      })),
+      sample,
     })
   }, [tabs, activeTabId, tabLayouts])
 
@@ -13140,6 +14918,15 @@ function App() {
   // true. Opened via the header gear icon or Ctrl+, ; closed via Esc,
   // the in-view X button, or repeated Ctrl+, .
   const [showSettings, setShowSettings] = useState(false)
+  // Observability for settings open/close (rule 14). Watch instead of
+  // wrapping the setter so it stays a stable useState reference.
+  const prevShowSettingsRef = useRef(showSettings)
+  useEffect(() => {
+    if (prevShowSettingsRef.current !== showSettings) {
+      console.info('[glyph settings] visibility change', { next: showSettings })
+      prevShowSettingsRef.current = showSettings
+    }
+  }, [showSettings])
   // PR-4: bootstrap state for opening Settings from deep links /
   // shortcuts. Ctrl+Shift+R sets initialCategory='diagnostics' +
   // resetArmed=true so the user lands on the right pane with the
@@ -13149,6 +14936,31 @@ function App() {
     string | null
   >(null)
   const [settingsResetArmed, setSettingsResetArmed] = useState(false)
+  // Phase 4 (_plans/2026-05-20-phase4-drift-detector.md): feature-gap list
+  // surfaced by the drift detector. Hydrated from disk on mount, appended
+  // to as the Rust side emits sdk:feature_gap_added. One list per Glyph
+  // window (not per session) — gaps are global Claude-capability deltas,
+  // not per-conversation state.
+  const [featureGaps, setFeatureGaps] = useState<FeatureGap[]>([])
+  // Phase 5 (_plans/2026-05-21-phase5-safety-nets.md): cached claude
+  // version info from the startup preflight. Hydrated once on mount; the
+  // backend writes it asynchronously after `claude --version` returns, so
+  // the first read may come back with `installed=null` (status=Unknown).
+  // We retry once after a short delay to cover that race. After that,
+  // the UI just shows the last cached value — claude version doesn't
+  // change mid-launch.
+  const [claudeVersionInfo, setClaudeVersionInfo] =
+    useState<ClaudeVersionInfo | null>(null)
+  // Latch: per-launch flag so the mismatch notice fires at most once
+  // across all sessions in this Glyph instance. Ref because we don't
+  // want re-renders to clear it.
+  const versionNoticeShownThisLaunchRef = useRef(false)
+  // Refs that mirror state for the sdk:result listener registered on
+  // mount. The listener can't capture `claudeVersionInfo` / `glyphSettings`
+  // directly because those values are stale after the closure forms —
+  // refs always read the latest values when fired.
+  const claudeVersionInfoRef = useRef<ClaudeVersionInfo | null>(null)
+  const glyphSettingsRef = useRef<GlyphSettings | null>(null)
   // Cache of the resolved ~/.claude home dir. Populated lazily the first
   // time a filesystem-editor command runs (/config, /skills-editor,
   // /plugin, /mcp) so we don't pay the invoke roundtrip until needed.
@@ -13188,6 +15000,108 @@ function App() {
   // before the on-disk value has been read in.
   const settingsLoadedRef = useRef(false)
 
+  // Phase 4 (_plans/2026-05-20-phase4-drift-detector.md): hydrate the
+  // gap list from disk on first mount so the Settings view + top-bar
+  // pill have authoritative state without waiting for the next
+  // sdk:feature_gap_added emission.
+  useEffect(() => {
+    let cancelled = false
+    invoke<FeatureGapsBlob>('glyph_list_feature_gaps')
+      .then((blob) => {
+        if (cancelled) return
+        console.info('[drift gaps] hydrated', { count: blob.gaps.length })
+        setFeatureGaps(blob.gaps)
+      })
+      .catch((e) => {
+        console.warn('[drift gaps] hydrate failed', e)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // Phase 5: keep the refs read by the sdk:result version-mismatch
+  // listener current. Cheap (one assignment per relevant render).
+  useEffect(() => {
+    claudeVersionInfoRef.current = claudeVersionInfo
+  }, [claudeVersionInfo])
+  useEffect(() => {
+    glyphSettingsRef.current = glyphSettings
+  }, [glyphSettings])
+
+  // Phase 5: hydrate claude version info. The backend writes it after
+  // the startup preflight finishes (`claude --version` shell-out), so
+  // the first read sometimes lands too early — we retry after 2s if
+  // the first attempt came back installed=null. After that the result
+  // is stable for the rest of this launch.
+  useEffect(() => {
+    console.info('[harness version] effect mounted — starting hydration')
+    let cancelled = false
+    let attempts = 0
+    let resolved = false
+    const MAX_ATTEMPTS = 12
+    const INTERVAL_MS = 1500
+    const FALLBACK_AFTER_TIMEOUT: ClaudeVersionInfo = {
+      installed: null,
+      testedAgainst: '?',
+      status: 'unknown',
+    }
+    // CRITICAL fix from earlier-loading-forever bug: setState on EVERY
+    // successful invoke, even when installed=null. That way the UI
+    // moves out of "Loading…" the instant the backend responds (showing
+    // "Could not detect" briefly during the preflight race), and the
+    // poll keeps running underneath until installed lands. Previous
+    // version only setState on installed!=null, which left users stuck
+    // on Loading whenever preflight took >1s.
+    const attempt = async (): Promise<boolean> => {
+      attempts += 1
+      try {
+        const info = await invoke<ClaudeVersionInfo>('glyph_get_claude_version')
+        if (cancelled) return true
+        setClaudeVersionInfo(info)
+        if (info.installed == null) {
+          console.info('[harness version] hydrated (pending preflight)', {
+            attempt: attempts,
+            info,
+          })
+          return false
+        }
+        console.info('[harness version] hydrated', { attempt: attempts, info })
+        resolved = true
+        return true
+      } catch (e) {
+        console.warn('[harness version] hydrate failed', {
+          attempt: attempts,
+          error: e,
+        })
+        return false
+      }
+    }
+    void attempt().then((done) => {
+      if (cancelled || done) return
+      const intervalId = setInterval(() => {
+        if (cancelled || resolved) {
+          clearInterval(intervalId)
+          return
+        }
+        if (attempts >= MAX_ATTEMPTS) {
+          console.warn('[harness version] gave up after max attempts', {
+            attempts,
+          })
+          clearInterval(intervalId)
+          setClaudeVersionInfo(FALLBACK_AFTER_TIMEOUT)
+          return
+        }
+        void attempt().then((doneNow) => {
+          if (doneNow) clearInterval(intervalId)
+        })
+      }, INTERVAL_MS)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
   // Load persisted settings on first mount + apply the theme to <html>.
   // Hardened in PR-1 of the Settings system: corrupt JSON triggers a
   // backup before falling back to defaults; a schema-version mismatch
@@ -13200,7 +15114,7 @@ function App() {
       .then(async (raw) => {
         if (cancelled) return
         if (raw) {
-          let parsed: Partial<GlyphSettings> | null = null
+          let parsed: Partial<GlyphSettings> | null
           try {
             parsed = JSON.parse(raw) as Partial<GlyphSettings>
           } catch (e) {
@@ -13307,7 +15221,7 @@ function App() {
           if (
             parsed.window &&
             typeof parsed.window === 'object' &&
-            'savedBounds' in (parsed.window as Record<string, unknown>)
+            'savedBounds' in parsed.window
           ) {
             delete (parsed.window as { savedBounds?: unknown }).savedBounds
             console.info(
@@ -13592,6 +15506,11 @@ function App() {
     []
   )
 
+  // Forward-ref to updateGlyphSettings (declared later). Same pattern as
+  // fireSendRef / handleNewSessionRef - avoids the TDZ that direct
+  // closure capture would hit inside deleteUserTheme below.
+  const updateGlyphSettingsRef = useRef<((patch: Partial<GlyphSettings>) => void) | null>(null)
+
   // PR2: delete a user theme. If the active themeId IS the one being
   // deleted, fall back to the default before removing - otherwise the
   // running app would render with a missing palette for one frame.
@@ -13603,7 +15522,7 @@ function App() {
             from: slug,
             to: FALLBACK_THEME_ID,
           })
-          updateGlyphSettings({
+          updateGlyphSettingsRef.current?.({
             themeId: FALLBACK_THEME_ID,
             themeAutoPair: { ...DEFAULT_THEME_AUTO_PAIR },
           })
@@ -13615,9 +15534,6 @@ function App() {
         console.error('[glyph themes] delete failed', e)
       }
     },
-    // updateGlyphSettings is stable via useCallback below; including it
-    // for completeness.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [glyphSettings.themeId]
   )
 
@@ -13689,7 +15605,7 @@ function App() {
       if (!saveResult.ok) {
         throw new Error(saveResult.reason)
       }
-      updateGlyphSettings({
+      updateGlyphSettingsRef.current?.({
         themeId: parsedTheme.theme.id,
         themeAutoPair: undefined,
       })
@@ -13698,8 +15614,6 @@ function App() {
         slug: parsedTheme.theme.id,
       })
     },
-    // saveUserTheme + updateGlyphSettings are stable via useCallback.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [saveUserTheme]
   )
 
@@ -13827,7 +15741,7 @@ function App() {
     // importUserThemeFromUrl is stable via useCallback - intentionally
     // not in the dep array so the listener doesn't re-register on every
     // theme save.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+     
   }, [])
 
   // PR3: import a theme JSON file from arbitrary disk via the Tauri open
@@ -13882,7 +15796,7 @@ function App() {
       // Switch to the imported theme so the user immediately sees what
       // they just brought in. Matches the post-save behavior in the
       // editor's onSave handler.
-      updateGlyphSettings({
+      updateGlyphSettingsRef.current?.({
         themeId: parsed.theme.id,
         themeAutoPair: undefined,
       })
@@ -13890,9 +15804,6 @@ function App() {
       console.error('[glyph themes] import failed', e)
       alert(`Import failed: ${e}`)
     }
-    // saveUserTheme + updateGlyphSettings are stable via useCallback;
-    // including for completeness.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [saveUserTheme])
 
   // Reflect OS color-scheme changes when themeAutoPair is set. Re-applies
@@ -14073,6 +15984,12 @@ function App() {
     // user theme wouldn't render correctly on first pick after creation.
     [userThemes]
   )
+
+  // Wire the forward-ref so deleteUserTheme (declared above) can call
+  // through to the current updateGlyphSettings closure.
+  useEffect(() => {
+    updateGlyphSettingsRef.current = updateGlyphSettings
+  })
 
   // Apply a named preset by merging its multi-section patch through
   // updateGlyphSettings. Logged with the preset id for traceability so
@@ -14344,6 +16261,7 @@ function App() {
         rightShiftRef.current = 0
       }
     })()
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- justified: rightSidebarWidth is the live width; adding it would re-fire the animation on every drag pixel. The animation is keyed on the open/close transition only.
   }, [rightSidebarOpen])
 
   // One-shot sync of the persisted right-sidebar width into local state
@@ -14365,6 +16283,7 @@ function App() {
           persisted,
           clamped,
         })
+        // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: one-shot sync of persisted sidebar width into local state once settings load; gated by `clamped !== rightSidebarWidth` so it bails when already in sync.
         setRightSidebarWidth(clamped)
       }
     }
@@ -14546,6 +16465,7 @@ function App() {
 
   // Refresh sidebar whenever the active workspace changes.
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: refreshSidebar stages state from a Tauri RPC; effect re-fires when refreshSidebar's identity changes which is its workspace dep.
     refreshSidebar()
   }, [refreshSidebar])
 
@@ -14554,7 +16474,7 @@ function App() {
       const result = await openFileDialog({
         multiple: false,
         directory: true,
-        title: 'בחר תיקיית עבודה',
+        title: i18n.t('chat:dialogs.pickWorkspace'),
       })
       if (typeof result === 'string' && result) {
         // Per-session: stamp the picked workspace on the ACTIVE session
@@ -14636,7 +16556,7 @@ function App() {
         setWorkspaceRenaming(false)
       }
     },
-    [cwd]
+    [cwd, globalDefaultWorkspace]
   )
 
   // workspaceCtxItems removed - workspace pill menu is now native, items
@@ -15124,10 +17044,10 @@ function App() {
             action: async () => {
               const confirmed = window.confirm(
                 targets.length > 1
-                  ? `להעביר ${targets.length} פריטים לפח? אפשר לבטל עם Ctrl+Z.`
+                  ? i18n.t('modals:trash.confirmMany', { count: targets.length })
                   : entry.is_dir
-                  ? `להעביר את התיקייה "${entry.name}" לפח? אפשר לבטל עם Ctrl+Z.`
-                  : `להעביר את "${entry.name}" לפח? אפשר לבטל עם Ctrl+Z.`,
+                  ? i18n.t('modals:trash.confirmFolder', { name: entry.name })
+                  : i18n.t('modals:trash.confirmOne', { name: entry.name }),
               )
               if (!confirmed) return
               for (const path of targets) {
@@ -15294,8 +17214,8 @@ function App() {
           const targets = Array.from(selection)
           const confirmed = window.confirm(
             targets.length > 1
-              ? `להעביר ${targets.length} פריטים לפח?`
-              : `להעביר את "${targets[0].split(/[\\/]/).pop()}" לפח?`
+              ? i18n.t('modals:trash.confirmManyShort', { count: targets.length })
+              : i18n.t('modals:trash.confirmOneShort', { name: targets[0].split(/[\\/]/).pop() ?? '' })
           )
           if (!confirmed) return
           for (const path of targets) {
@@ -15329,7 +17249,7 @@ function App() {
   useEffect(() => {
     const win = getCurrentWebviewWindow()
     const label = win.label
-    // eslint-disable-next-line no-console
+     
     console.info('[glyph window] mount - window label =', label)
     ;(async () => {
       try {
@@ -15337,14 +17257,16 @@ function App() {
         // mounts (including the main window's initial mount) go this way.
         const pending = await invoke<unknown>('glyph_take_pending_session', { label })
         if (pending) {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph window] inflating pending session', { label })
           const sess = fromPersisted(pending)
           setSessions([sess])
           setActiveUid(sess.uid)
           // Reset session counter to derive new tabs from the current title
           // if it looks like "שיחה N", or from 1 otherwise.
-          const m = /שיחה (\d+)/.exec(sess.title)
+          // Match both locales — sessions persisted in one language can
+          // still hydrate the counter when reopened in the other.
+          const m = /^(?:שיחה|Session) (\d+)$/.exec(sess.title)
           sessionCounter.current = m ? parseInt(m[1], 10) : 1
           // Still load anything else that might have been persisted for
           // this window label (archivedSessions, undo/redo) - they belong
@@ -15372,7 +17294,7 @@ function App() {
           return
         }
       } catch (e) {
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph window] glyph_take_pending_session failed:', e)
       }
       // PR-4: respect the user's restoreLastSessions toggle. We
@@ -15431,7 +17353,7 @@ function App() {
             !Array.isArray(obj.tabLayouts)
           ) {
             const hydrated = obj.tabLayouts as Record<string, TabLayoutOverride>
-            // eslint-disable-next-line no-console
+             
             console.info('[panes runtime] hydrate tabLayouts', {
               tabCount: Object.keys(hydrated).length,
             })
@@ -15450,13 +17372,15 @@ function App() {
             loaded[loaded.length - 1]
           setActiveUid(lastPrimary.uid)
           const max = loaded.reduce((acc, s) => {
-            const m = /שיחה (\d+)/.exec(s.title)
+            // Match both locales — see comment near the pending-session
+            // path above.
+            const m = /^(?:שיחה|Session) (\d+)$/.exec(s.title)
             return m ? Math.max(acc, parseInt(m[1], 10)) : acc
           }, 1)
           sessionCounter.current = max
         }
       } catch (e) {
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph window] load_sessions failed:', e)
       } finally {
         setHasLoaded(true)
@@ -15477,12 +17401,12 @@ function App() {
     ;(async () => {
       try {
         cleanup = await listen('glyph:tray-new-tab', () => {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph tray] event glyph:tray-new-tab → handleNewSession()')
           handleNewSessionRef.current?.()
         })
       } catch (e) {
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph tray] listen() setup failed:', e)
       }
     })()
@@ -15504,32 +17428,34 @@ function App() {
     ;(async () => {
       try {
         cleanup = await listen<string>('glyph:reload-session', async () => {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph window] reload-session event received', { label })
           try {
             const pending = await invoke<unknown>('glyph_take_pending_session', { label })
             if (!pending) {
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph window] reload-session fired but no pending payload')
               return
             }
             const sess = fromPersisted(pending)
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph window] CLAIMED - replacing sessions with torn-off tab', {
               title: sess.title,
               messages: sess.messages.length,
             })
             setSessions([sess])
             setActiveUid(sess.uid)
-            const m = /שיחה (\d+)/.exec(sess.title)
+            // Match both locales — sessions persisted in one language can
+          // still hydrate the counter when reopened in the other.
+          const m = /^(?:שיחה|Session) (\d+)$/.exec(sess.title)
             sessionCounter.current = m ? parseInt(m[1], 10) : 1
           } catch (e) {
-            // eslint-disable-next-line no-console
+             
             console.error('[glyph window] reload-session handling failed:', e)
           }
         })
       } catch (e) {
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph window] reload-session listen() setup failed:', e)
       }
     })()
@@ -15560,6 +17486,7 @@ function App() {
       )
     }, 200)
     return () => clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- justified: undoStack/redoStack are intentionally NOT deps — the next effect below saves them immediately (no debounce). This effect reads the LATEST snapshot via closure when it fires for other reasons (sessions/archive/layout), which is correct: every save flushes a consistent payload.
   }, [sessions, archivedSessions, tabLayouts, hasLoaded])
 
   // Save undo/redo immediately (no debounce) when they change. The action that
@@ -15576,7 +17503,7 @@ function App() {
     invoke('save_sessions', { sessions: payload }).catch((e) =>
       console.error('save_sessions failed:', e)
     )
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- justified: `sessions`/`tabLayouts` are intentionally NOT deps — the debounced effect above already coalesces session-driven saves. This one fires immediately on undo/redo so the action survives a Tauri dev-rebuild restart.
   }, [undoStack, redoStack, hasLoaded])
 
   const active = useMemo(
@@ -15704,6 +17631,7 @@ function App() {
   useEffect(() => {
     if (!findOpen) return
     console.info('[glyph find] tab switch clears find', { activeUid })
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: clears in-session find state on tab switch; gated by `!findOpen` early return so it only fires when there's something to clear.
     setFindOpen(false)
     setFindQuery('')
     setFindMatches([])
@@ -15794,6 +17722,7 @@ function App() {
   // it earlier in App() would hit the temporal dead zone during render.
   useEffect(() => {
     if (!cwd) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: clears the git-branch segment when no workspace is set; setting to identical null is a React bailout.
       setGitBranch(null)
       return
     }
@@ -15802,12 +17731,12 @@ function App() {
       try {
         const branch = await invoke<string | null>('glyph_git_current_branch', { cwd })
         if (cancelled) return
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph git-branch] refreshed', { cwd, branch })
         setGitBranch(branch ?? null)
       } catch (e) {
         if (cancelled) return
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph git-branch] refresh failed:', e)
         setGitBranch(null)
       }
@@ -15832,13 +17761,14 @@ function App() {
   // step for big repos.
   useEffect(() => {
     if (!cwd) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: clears the @-palette file index when no workspace is set; setting to an empty result is the explicit cleared state.
       setWorkspaceFiles({ files: [], truncated: false, total: 0 })
       return
     }
     let cancelled = false
     ;(async () => {
       try {
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph @palette] invoke glyph_list_workspace_files', {
           cwd,
           extra: active?.addedDirs ?? [],
@@ -15852,7 +17782,7 @@ function App() {
           extraDirs: active?.addedDirs ?? [],
         })
         if (cancelled) return
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph @palette] loaded', {
           count: result.files.length,
           truncated: result.truncated,
@@ -15861,7 +17791,7 @@ function App() {
         setWorkspaceFiles(result)
       } catch (e) {
         if (cancelled) return
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph @palette] load failed:', e)
         setWorkspaceFiles({ files: [], truncated: false, total: 0 })
       }
@@ -15925,6 +17855,79 @@ function App() {
       else unlistenFns.push(fn)
     }
 
+    // AskUserQuestion correction watchdog (see Session.askUserSubmittedAt
+    // comment + ASKUSER_WATCHDOG_RE regex). Fires a single corrective
+    // follow-up turn when the model post-turn text contains banned wording
+    // AND there's a recent successful AskUserQuestion submit. One-shot per
+    // arming — `askUserWatchdogFiredAt` blocks re-fire until the next submit.
+    const fireAskUserWatchdog = (sessionUid: string) => {
+      setSessions((prev) => {
+        const target = prev.find((s) => s.uid === sessionUid)
+        if (!target) return prev
+        const correctivePrompt =
+          "[Glyph watchdog] STOP. The previous AskUserQuestion call did NOT fail. " +
+          "The user's actual answers are in the tool_result content above, which starts " +
+          "with \"User has answered your questions:\". The `is_error=true` flag on that " +
+          "tool_result is a Glyph harness routing artifact, NOT a tool failure. " +
+          "Re-read the tool_result content, extract the user's selections, and continue " +
+          "from those answers. Do NOT claim the tool errored, failed, timed out, or is " +
+          "unavailable. Do NOT proceed with defaults. Do NOT fall back to inline " +
+          "questions or markdown tables of choices."
+        console.info('[harness askUser watchdog fire]', {
+          sessionUid,
+          claudeSessionId: target.claudeSessionId,
+        })
+        void invoke('start_session', {
+          sessionUid,
+          prompt: correctivePrompt,
+          resumeId: target.claudeSessionId,
+          model: target.selectedModel,
+          permissionMode: target.permissionMode,
+          effort: target.effort,
+          cwd: target.workspaceCwd ?? null,
+          agent: target.selectedAgent,
+          addedDirs: target.addedDirs ?? [],
+          accountId: target.accountId ?? null,
+        }).catch((e) => {
+          console.error('[harness askUser watchdog fire failed]', e)
+        })
+        // Flip isStreaming so the UI shows the spinner for the corrective
+        // turn — keeps the user from typing into a chat that's about to
+        // start streaming. The sdk:result for the corrective will clear it.
+        return prev.map((s) =>
+          s.uid === sessionUid
+            ? { ...s, isStreaming: true, streamStartedAt: Date.now() }
+            : s
+        )
+      })
+    }
+
+    // Arm the watchdog when an AskUserQuestionCard reports a successful
+    // submit. We reset `askUserWatchdogFiredAt` so a second arming after a
+    // second AskUserQuestion can re-trigger correction.
+    const onAskUserSubmitted = (e: Event) => {
+      const detail = (e as CustomEvent<{ sessionUid: string }>).detail
+      if (!detail?.sessionUid) return
+      console.info('[harness askUser watchdog arm]', {
+        sessionUid: detail.sessionUid,
+      })
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.uid === detail.sessionUid
+            ? {
+                ...s,
+                askUserSubmittedAt: Date.now(),
+                askUserWatchdogFiredAt: undefined,
+              }
+            : s
+        )
+      )
+    }
+    window.addEventListener('glyph:askuser-submitted', onAskUserSubmitted)
+    unlistenFns.push(() =>
+      window.removeEventListener('glyph:askuser-submitted', onAskUserSubmitted)
+    )
+
     register<{
       session_uid: string
       subtype: string
@@ -15938,6 +17941,132 @@ function App() {
         mcp_servers?: Array<{ name?: string; status?: string }>
       }
     }>('sdk:system', (payload) => {
+      // v0.2 #1: compaction divider. claude emits `system/compact_boundary`
+      // when it auto-summarizes context to free tokens. We render a
+      // notice so the user knows the conversation got rewritten under
+      // the hood (and any earlier-message references in the model's
+      // memory might be summaries, not verbatim). See
+      // _plans/2026-05-20-stream-json-observed-contract.md.
+      if (payload.subtype === 'compact_boundary') {
+        console.info('[stream system] compact_boundary', {
+          sessionUid: payload.session_uid,
+        })
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.uid !== payload.session_uid
+              ? s
+              : {
+                  ...s,
+                  messages: [
+                    ...s.messages,
+                    {
+                      id: crypto.randomUUID(),
+                      role: 'notice' as Role,
+                      text: '── Conversation summarized · ' +
+                        new Date().toLocaleTimeString() +
+                        ' ──',
+                    },
+                  ],
+                }
+          )
+        )
+        return
+      }
+      // v0.2 #3: hook events. Only present when --include-hook-events
+      // is on (Settings → Claude Coverage). We render each hook as a
+      // notice so the user can correlate hook activity with what claude
+      // is doing. `hook_started` / `hook_response` pair by `hook_id`
+      // when present; for v0.2 we keep it simple and surface each
+      // event independently. Aggregation by hook_id is a future polish
+      // if the noise becomes a problem.
+      if (
+        payload.subtype === 'hook_started' ||
+        payload.subtype === 'hook_response'
+      ) {
+        const data = payload.data as {
+          hook_id?: string
+          hook_name?: string
+          status?: string
+          exit_code?: number
+        }
+        console.info('[stream system] hook', {
+          sessionUid: payload.session_uid,
+          subtype: payload.subtype,
+          hookId: data?.hook_id,
+          hookName: data?.hook_name,
+        })
+        const arrow = payload.subtype === 'hook_started' ? '▶' : '◀'
+        const name = data?.hook_name ?? data?.hook_id ?? '(unknown hook)'
+        const trailing =
+          payload.subtype === 'hook_response'
+            ? typeof data?.exit_code === 'number'
+              ? ` · exit ${data.exit_code}`
+              : data?.status
+              ? ` · ${data.status}`
+              : ''
+            : ''
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.uid !== payload.session_uid
+              ? s
+              : {
+                  ...s,
+                  messages: [
+                    ...s.messages,
+                    {
+                      id: crypto.randomUUID(),
+                      role: 'notice' as Role,
+                      text: `${arrow} hook ${name}${trailing}`,
+                    },
+                  ],
+                }
+          )
+        )
+        return
+      }
+      // v0.2 #2: api_retry. claude emits `system/api_retry` when an
+      // Anthropic API call retries — usually transient network blips,
+      // sometimes a sign of throttling. Notice so the user knows why
+      // their turn paused. The exact wire shape varies; we surface
+      // attempt count + reason if present, otherwise a generic line.
+      if (payload.subtype === 'api_retry') {
+        const data = payload.data as {
+          attempt?: number
+          reason?: string
+          message?: string
+        }
+        console.info('[stream system] api_retry', {
+          sessionUid: payload.session_uid,
+          attempt: data?.attempt,
+          reason: data?.reason,
+        })
+        const detail =
+          (typeof data?.reason === 'string' && data.reason) ||
+          (typeof data?.message === 'string' && data.message) ||
+          'transient API error'
+        const attemptN = typeof data?.attempt === 'number' ? data.attempt : null
+        const text = attemptN
+          ? `⟲ Claude API retrying (attempt ${attemptN}) · ${detail}`
+          : `⟲ Claude API retrying · ${detail}`
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.uid !== payload.session_uid
+              ? s
+              : {
+                  ...s,
+                  messages: [
+                    ...s.messages,
+                    {
+                      id: crypto.randomUUID(),
+                      role: 'notice' as Role,
+                      text,
+                    },
+                  ],
+                }
+          )
+        )
+        return
+      }
       if (payload.subtype !== 'init') return
       // Pull names out of the heterogeneously-shaped plugin/MCP entries so the
       // palette layer can treat every inventory uniformly as `string[]`.
@@ -15979,32 +18108,210 @@ function App() {
       )
     })
 
-    register<{ session_uid: string; tool_name: string; input: Record<string, unknown> }>(
-      'sdk:tool_use',
-      (payload) => {
-        setSessions((prev) =>
-          prev.map((s) => {
-            if (s.uid !== payload.session_uid) return s
+    // Phase 1.5: MCP permission bridge. claude calls our in-process MCP server
+    // BEFORE executing any tool; the server emits this event for tools that
+    // need UI (AskUserQuestion / ExitPlanMode / Skill / Task* — anything not
+    // in mcp.rs's AUTO_ALLOW list). We create a tool-bubble in the chat
+    // bearing the bridge's request_id so the card's submit handler can route
+    // through glyph_respond_permission instead of send_tool_result. The
+    // matching sdk:tool_use that fires later from the assistant stream is a
+    // no-op: a permission_request bubble already exists for this turn.
+    register<{
+      request_id: string
+      tool_name: string
+      tool_input: Record<string, unknown>
+    }>('glyph:permission_request', (payload) => {
+      console.info('[harness tool render] permission_request', {
+        name: payload.tool_name,
+        request_id: payload.request_id,
+        inputKeys: Object.keys(payload.tool_input ?? {}),
+      })
+      setSessions((prev) => {
+        if (prev.length === 0) return prev
+        // Route to the correct session. The MCP wire doesn't carry a
+        // session_uid (the bridge is process-scoped), so we match the
+        // request against running state in this order:
+        //   1. Session whose latest message is a running tool_use of the
+        //      matching name with no permission_request_id yet — that's
+        //      the bubble waiting to be upgraded (sdk:tool_use fires
+        //      BEFORE glyph:permission_request).
+        //   2. Any session currently streaming — the permission request
+        //      had to come from one of those.
+        //   3. First session — last-resort fallback so the request still
+        //      surfaces somewhere instead of being silently dropped.
+        //
+        // Previously this always picked index 0, which was wrong as soon
+        // as the user had more than one tab and the active claude process
+        // wasn't tab 0. Symptom: AskUserQuestion card opened without a
+        // permission_request_id, so submit() fell into the send_tool_result
+        // path, which errored with "no session <uid>" because the active
+        // tab's UID wasn't in the ChildRegistry under the index-0 session
+        // — Yoav reported this 2026-05-20.
+        const matchesTool = (s: Session) => {
+          const last = s.messages[s.messages.length - 1]
+          return (
+            !!last &&
+            last.role === 'tool' &&
+            !!last.tool &&
+            last.tool.status === 'running' &&
+            last.tool.name === payload.tool_name &&
+            !last.tool.permission_request_id
+          )
+        }
+        let targetIdx = prev.findIndex(matchesTool)
+        if (targetIdx === -1) targetIdx = prev.findIndex((s) => s.isStreaming)
+        if (targetIdx === -1) targetIdx = 0
+        console.info('[harness tool render] permission_request route', {
+          name: payload.tool_name,
+          request_id: payload.request_id,
+          targetSessionUid: prev[targetIdx]?.uid,
+          matchedByTool: matchesTool(prev[targetIdx]),
+        })
+        return prev.map((s, i) => {
+          if (i !== targetIdx) return s
+          // Upgrade an existing tool bubble in place when one matches.
+          const msgs = [...s.messages]
+          const last = msgs[msgs.length - 1]
+          if (
+            last &&
+            last.role === 'tool' &&
+            last.tool &&
+            last.tool.status === 'running' &&
+            last.tool.name === payload.tool_name &&
+            !last.tool.permission_request_id
+          ) {
+            msgs[msgs.length - 1] = {
+              ...last,
+              tool: {
+                ...last.tool,
+                permission_request_id: payload.request_id,
+                input: payload.tool_input,
+              },
+            }
+            return { ...s, messages: msgs }
+          }
+          // No matching running bubble in this session — create a new one
+          // (permission request arrived before sdk:tool_use, or we fell
+          // back via the streaming-session heuristic).
+          return {
+            ...s,
+            messages: [
+              ...msgs,
+              {
+                id: crypto.randomUUID(),
+                role: 'tool',
+                text: '',
+                tool: {
+                  name: payload.tool_name,
+                  input: payload.tool_input,
+                  status: 'running',
+                  permission_request_id: payload.request_id,
+                },
+              },
+            ],
+          }
+        })
+      })
+    })
+
+    register<{
+      session_uid: string
+      tool_name: string
+      input: Record<string, unknown>
+      tool_use_id: string
+      parent_tool_use_id?: string | null
+    }>('sdk:tool_use', (payload) => {
+      console.info('[harness tool render] tool_use', {
+        name: payload.tool_name,
+        id: payload.tool_use_id,
+        parentId: payload.parent_tool_use_id ?? null,
+        inputKeys: Object.keys(payload.input ?? {}),
+      })
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.uid !== payload.session_uid) return s
+          // Phase 2 polish: Task* family aggregates into one synthetic
+          // __GlyphTasksPanel__ bubble per consecutive run. If the last
+          // message is already that panel, append a new row. If the last
+          // message is an individual Task* tool bubble (which could only
+          // exist if it was the FIRST one before the aggregator activated),
+          // we should never reach here — but as a safety, upgrade it.
+          if (TASK_FAMILY_TOOLS.has(payload.tool_name)) {
+            const msgs = [...s.messages]
+            const last = msgs[msgs.length - 1]
+            const newRow: TasksPanelRow = {
+              id: crypto.randomUUID(),
+              toolUseId: payload.tool_use_id,
+              toolName: payload.tool_name,
+              summary: summarizeTaskCall(payload.tool_name, payload.input),
+              status: 'running',
+              timestamp: Date.now(),
+            }
+            if (
+              last &&
+              last.role === 'tool' &&
+              last.tool &&
+              last.tool.name === TASKS_PANEL_TOOL_NAME
+            ) {
+              const existing = (last.tool.input as unknown as TasksPanelInput).rows || []
+              msgs[msgs.length - 1] = {
+                ...last,
+                tool: {
+                  ...last.tool,
+                  status: 'running',
+                  input: { rows: [...existing, newRow] } as unknown as Record<
+                    string,
+                    unknown
+                  >,
+                },
+              }
+              return { ...s, messages: msgs }
+            }
+            // No active panel → create one with this row as the seed.
             return {
               ...s,
               messages: [
-                ...s.messages,
+                ...msgs,
                 {
                   id: crypto.randomUUID(),
                   role: 'tool',
                   text: '',
                   tool: {
-                    name: payload.tool_name,
-                    input: payload.input,
+                    name: TASKS_PANEL_TOOL_NAME,
+                    input: { rows: [newRow] } as unknown as Record<
+                      string,
+                      unknown
+                    >,
                     status: 'running',
                   },
                 },
               ],
             }
-          })
-        )
-      }
-    )
+          }
+          // Default path: every non-Task* tool creates its own bubble.
+          // v0.2 #5: capture parent_tool_use_id so the bubble renderer
+          // can badge subagent-emitted tool calls.
+          return {
+            ...s,
+            messages: [
+              ...s.messages,
+              {
+                id: crypto.randomUUID(),
+                role: 'tool',
+                text: '',
+                tool: {
+                  name: payload.tool_name,
+                  input: payload.input,
+                  status: 'running',
+                  tool_use_id: payload.tool_use_id,
+                  parent_tool_use_id: payload.parent_tool_use_id ?? undefined,
+                },
+              },
+            ],
+          }
+        })
+      )
+    })
 
     register<{
       session_uid: string
@@ -16036,10 +18343,51 @@ function App() {
           prev.map((s) => {
             if (s.uid !== payload.session_uid) return s
             // Mark the most recent still-running tool bubble as done.
+            // Phase 2 polish: if that bubble is the synthetic Tasks panel,
+            // we instead update the row whose toolUseId matches; the panel
+            // itself stays 'running' so subsequent Task* calls keep
+            // appending into it.
             const msgs = [...s.messages]
             for (let i = msgs.length - 1; i >= 0; i--) {
               const m = msgs[i]
-              if (m.role === 'tool' && m.tool && m.tool.status === 'running') {
+              if (!(m.role === 'tool' && m.tool)) continue
+              if (m.tool.name === TASKS_PANEL_TOOL_NAME) {
+                const rows = (m.tool.input as unknown as TasksPanelInput).rows || []
+                let changed = false
+                const newRows = rows.map((r) => {
+                  if (r.status === 'running' && r.toolUseId === payload.tool_use_id) {
+                    changed = true
+                    return {
+                      ...r,
+                      status: payload.success ? ('done' as const) : ('error' as const),
+                    }
+                  }
+                  return r
+                })
+                if (changed) {
+                  msgs[i] = {
+                    ...m,
+                    tool: {
+                      ...m.tool,
+                      // Panel as a whole shows 'done' only when no row is
+                      // still running; before that, keep status='running'
+                      // so the spinner / running indicator reads right.
+                      status: newRows.some((r) => r.status === 'running')
+                        ? 'running'
+                        : 'done',
+                      input: { rows: newRows } as unknown as Record<
+                        string,
+                        unknown
+                      >,
+                    },
+                  }
+                  break
+                }
+                // Panel didn't carry the matching row — fall through to look
+                // for a non-Task tool earlier in the list.
+                continue
+              }
+              if (m.tool.status === 'running') {
                 msgs[i] = {
                   ...m,
                   tool: {
@@ -16081,6 +18429,81 @@ function App() {
               ...s.messages,
               { id: crypto.randomUUID(), role: 'assistant', text: payload.text },
             ],
+            // Phase 6a: the canonical full-text assistant message just
+            // landed; the streaming ghost bubble is now stale.
+            streamingAssistantText: undefined,
+          }
+        })
+      )
+    })
+
+    // Phase 6a (2026-05-21): partial-message render. When
+    // --include-partial-messages is on, claude emits per-token text
+    // deltas before the full sdk:assistant. We accumulate the chunks
+    // into a per-session in-progress string and render it as a ghost
+    // bubble below the last finalized message. sdk:assistant clears it
+    // (replaces with the canonical text); sdk:assistant_stream_done
+    // also clears it as a safety net in case sdk:assistant doesn't fire
+    // when partials are on (wire shape not yet empirically confirmed).
+    //
+    // Defense in depth: deltas arriving AFTER the turn has ended (e.g.
+    // a stray chunk landing post-sdk:result) are dropped via the
+    // `!s.isStreaming` guard. Without that guard, an orphan delta
+    // would re-populate `streamingAssistantText` and leave a ghost
+    // bubble that nothing clears until the next turn's sdk:result.
+    register<{ session_uid: string; text: string }>(
+      'sdk:assistant_delta',
+      (payload) => {
+        setSessions((prev) =>
+          prev.map((s) => {
+            if (s.uid !== payload.session_uid) return s
+            if (!s.isStreaming) {
+              // Stray delta after the turn ended — log and drop.
+              console.warn('[stream partial] dropping delta on idle session', {
+                sessionUid: payload.session_uid,
+                bytes: payload.text.length,
+              })
+              return s
+            }
+            return {
+              ...s,
+              streamingAssistantText:
+                (s.streamingAssistantText ?? '') + payload.text,
+            }
+          })
+        )
+      }
+    )
+
+    register<{ session_uid: string }>('sdk:assistant_stream_done', (payload) => {
+      console.info('[stream partial] stream_done', {
+        sessionUid: payload.session_uid,
+      })
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.uid !== payload.session_uid) return s
+          // If sdk:assistant already fired between the last delta and
+          // this stop event, streamingAssistantText is already cleared
+          // and we have nothing to do. If it didn't fire (some wire
+          // variants might suppress it when partials are on), promote
+          // the accumulated streaming text to a real assistant message
+          // so the conversation isn't left missing what was just typed.
+          if (!s.streamingAssistantText) return s
+          console.info(
+            '[stream partial] promoting streamed text to message (sdk:assistant did not fire)',
+            { sessionUid: payload.session_uid, bytes: s.streamingAssistantText.length }
+          )
+          return {
+            ...s,
+            messages: [
+              ...s.messages,
+              {
+                id: crypto.randomUUID(),
+                role: 'assistant',
+                text: s.streamingAssistantText,
+              },
+            ],
+            streamingAssistantText: undefined,
           }
         })
       )
@@ -16112,8 +18535,7 @@ function App() {
             cacheCreation: payload.cache_creation_input_tokens ?? 0,
           }
           // Attach cost + tokens + duration to the most recent assistant bubble.
-          let messages = s.messages
-          messages = [...s.messages]
+          const messages = [...s.messages]
           for (let i = messages.length - 1; i >= 0; i--) {
             if (messages[i].role === 'assistant' && messages[i].cost === undefined) {
               messages[i] = {
@@ -16142,9 +18564,49 @@ function App() {
               resetsAt: payload.rate_limit_seven_day_resets_at,
             }
           }
+          // AskUserQuestion watchdog — scan the assistant text emitted this
+          // turn (everything after the most recent user message) for any of
+          // the banned fallback phrasings. If detected AND the session is
+          // armed (recent AskUserQuestion submit) AND we haven't already
+          // fired for this arming, schedule a single corrective turn.
+          const watchdogSubmittedAt = s.askUserSubmittedAt
+          const watchdogFiredAt = s.askUserWatchdogFiredAt
+          const watchdogArmed =
+            !!watchdogSubmittedAt &&
+            (!watchdogFiredAt || watchdogFiredAt < watchdogSubmittedAt)
+          const watchdogRecent =
+            !!watchdogSubmittedAt &&
+            Date.now() - watchdogSubmittedAt < 5 * 60 * 1000
+          let watchdogShouldFire = false
+          if (watchdogArmed && watchdogRecent) {
+            let lastUserIdx = -1
+            for (let i = messages.length - 1; i >= 0; i--) {
+              if (messages[i].role === 'user') {
+                lastUserIdx = i
+                break
+              }
+            }
+            const turnText = messages
+              .slice(lastUserIdx + 1)
+              .filter((m) => m.role === 'assistant')
+              .map((m) => m.text || '')
+              .join(' ')
+            watchdogShouldFire = ASKUSER_WATCHDOG_RE.test(turnText)
+            if (watchdogShouldFire) {
+              console.info('[harness askUser watchdog detect]', {
+                sessionUid: payload.session_uid,
+                snippet: turnText.slice(0, 200),
+              })
+              setTimeout(() => fireAskUserWatchdog(payload.session_uid), 150)
+            }
+          }
           return {
             ...s,
             claudeSessionId: payload.session_id || s.claudeSessionId,
+            // Phase 6a: defensive cleanup. sdk:assistant_stream_done is
+            // the primary clear; this catches the edge where a turn
+            // ends without an explicit message_stop (api_retry, etc.).
+            streamingAssistantText: undefined,
             totalCost: cost != null ? s.totalCost + cost : s.totalCost,
             totalTokens: {
               input: s.totalTokens.input + tokens.input,
@@ -16164,6 +18626,9 @@ function App() {
               nextRateLimits.fiveHour || nextRateLimits.sevenDay
                 ? nextRateLimits
                 : s.rateLimits,
+            askUserWatchdogFiredAt: watchdogShouldFire
+              ? Date.now()
+              : s.askUserWatchdogFiredAt,
           }
         })
       )
@@ -16179,6 +18644,10 @@ function App() {
                 isStreaming: false,
                 streamStartedAt: null,
                 liveTokens: null,
+                // Phase 6a: drop in-progress streaming text on error
+                // so the ghost bubble doesn't hang around next to the
+                // error notice.
+                streamingAssistantText: undefined,
               }
             : s
         )
@@ -16189,11 +18658,167 @@ function App() {
       setSessions((prev) =>
         prev.map((s) =>
           s.uid === payload.session_uid
-            ? { ...s, isStreaming: false, streamStartedAt: null, liveTokens: null }
+            ? {
+                ...s,
+                isStreaming: false,
+                streamStartedAt: null,
+                liveTokens: null,
+                // Phase 6a: cancellation clears the ghost bubble for
+                // the same reason as sdk:error above.
+                streamingAssistantText: undefined,
+              }
             : s
         )
       )
     })
+
+    // Phase 5: one-time-per-launch version-mismatch notice. We attach
+    // this AFTER sdk:result so the notice lands inside an existing
+    // conversation (next to the turn that just finished) rather than
+    // ahead of any real claude output. The ref-latch makes sure we only
+    // ever fire once per Glyph launch — see versionNoticeShownThisLaunchRef.
+    // Suppression conditions are logged so an absent notice is debuggable.
+    register<{ session_uid: string }>('sdk:result', (payload) => {
+      if (versionNoticeShownThisLaunchRef.current) return
+      const info = claudeVersionInfoRef.current
+      const warnOn =
+        glyphSettingsRef.current?.harness?.versionMismatch?.warn !== false
+      if (!info || !warnOn || info.status === 'match') {
+        if (info && info.status !== 'match') {
+          console.info('[harness version mismatch_notice] suppressed', {
+            reason: warnOn ? 'no-info-yet' : 'warn-off',
+            status: info?.status,
+          })
+        }
+        return
+      }
+      versionNoticeShownThisLaunchRef.current = true
+      console.info('[harness version mismatch_notice] fired', {
+        sessionUid: payload.session_uid,
+        installed: info.installed,
+        testedAgainst: info.testedAgainst,
+        status: info.status,
+      })
+      // Pick the right phrasing per status; English-first body so the
+      // technical bits stay grep-friendly, Hebrew preamble for the
+      // RTL-first audience.
+      const installedShown = info.installed ?? '(unknown)'
+      const text =
+        info.status === 'newer'
+          ? `⚠ Claude CLI ${installedShown} is newer than Glyph's tested-against version ${info.testedAgainst}. New features may surface via the unknown-event path. Open Settings → Claude Coverage to dismiss this warning.`
+          : info.status === 'older'
+          ? `⚠ Claude CLI ${installedShown} is older than Glyph's tested-against version ${info.testedAgainst}. Some Glyph behavior may expect features your CLI doesn't have. Open Settings → Claude Coverage to dismiss this warning.`
+          : `⚠ Claude CLI version could not be determined. Glyph was tested against ${info.testedAgainst}. Open Settings → Claude Coverage to dismiss this warning.`
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.uid !== payload.session_uid
+            ? s
+            : {
+                ...s,
+                messages: [
+                  ...s.messages,
+                  { id: crypto.randomUUID(), role: 'notice' as Role, text },
+                ],
+              }
+        )
+      )
+    })
+
+    // Phase 6b: vision-rejection notices. Fires once per attached image
+    // the encoder refused (oversize, unsupported MIME, read failed,
+    // per-turn cap exceeded). The user sees one notice per rejection
+    // so they understand why a specific file didn't make it to claude
+    // as pixels — the @<path> text-ref still goes through, so the model
+    // can still Read the file if it's accessible.
+    register<{
+      session_uid: string
+      path: string
+      reason: 'readFailed' | 'oversize' | 'unsupportedMime' | 'cap'
+      detail: string
+    }>('glyph:vision_rejected', (payload) => {
+      console.warn('[vision rejected]', payload)
+      const baseName = payload.path.split(/[\\/]/).pop() || payload.path
+      const reasonText =
+        payload.reason === 'oversize'
+          ? `image exceeds 5MB cap`
+          : payload.reason === 'unsupportedMime'
+          ? `unsupported image type`
+          : payload.reason === 'cap'
+          ? `per-turn image cap reached`
+          : `couldn't read file`
+      const text = `⚠ Vision: ${baseName} not sent as pixels (${reasonText}). ${payload.detail}`
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.uid !== payload.session_uid
+            ? s
+            : {
+                ...s,
+                messages: [
+                  ...s.messages,
+                  {
+                    id: crypto.randomUUID(),
+                    role: 'notice' as Role,
+                    text,
+                  },
+                ],
+              }
+        )
+      )
+    })
+
+    // Phase 4 (_plans/2026-05-20-phase4-drift-detector.md): newly-detected
+    // gap from the Rust drift module. Append to local state, deduping by
+    // id (the wire emits one event per gap, so dupes only happen on
+    // re-emit during dev hot-reload of the Rust side).
+    register<{ session_uid: string; gap: FeatureGap }>(
+      'sdk:feature_gap_added',
+      (payload) => {
+        console.info('[drift gaps] add', {
+          kind: payload.gap.kind,
+          name: payload.gap.name,
+          status: payload.gap.status,
+        })
+        setFeatureGaps((prev) => {
+          if (prev.some((g) => g.id === payload.gap.id)) return prev
+          return [...prev, payload.gap]
+        })
+      }
+    )
+
+    // Phase 3 (harness coverage v0.1): unknown-event surface from the new
+    // L1 dispatcher. Fires only when harness.useNewPipeline is on AND the
+    // dispatcher couldn't classify a stream-json line. We push a single
+    // notice into the session so the user knows Glyph saw something it
+    // doesn't recognize. The drift detector in Phase 4 will consume the
+    // same event for the gap list — using one event for both keeps the
+    // contract narrow. See _plans/2026-05-20-phase3-registry-and-l1-dispatcher.md.
+    register<{ session_uid: string; event_key: string; raw: unknown }>(
+      'sdk:unknown_event',
+      (payload) => {
+        console.warn('[harness unknown event]', {
+          sessionUid: payload.session_uid,
+          eventKey: payload.event_key,
+          raw: payload.raw,
+        })
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.uid !== payload.session_uid
+              ? s
+              : {
+                  ...s,
+                  messages: [
+                    ...s.messages,
+                    {
+                      id: crypto.randomUUID(),
+                      role: 'notice' as Role,
+                      text: `Glyph saw a stream-json event it doesn't recognize yet: ${payload.event_key}. Open the dev console for the raw payload.`,
+                    },
+                  ],
+                }
+          )
+        )
+      }
+    )
 
     return () => {
       cancelled = true
@@ -16248,6 +18873,7 @@ function App() {
   // Publish to the forward-ref read by the tray "new tab" event listener
   // at the top of the component. Re-runs every render so the ref always
   // points at the latest closure.
+  // eslint-disable-next-line react-hooks/refs -- justified: latest-ref publish for the tray-event listener mounted once on first render; reading .current inside the async tray callback is the documented use of useRef.
   handleNewSessionRef.current = handleNewSession
 
   // Forward-ref to handleCloseSession - declared later in the file. Same
@@ -16267,7 +18893,12 @@ function App() {
     ((dir: 'left' | 'right' | 'up' | 'down') => void) | null
   >(null)
   const splitActivePaneRef = useRef<
-    ((dir: 'row' | 'col', position?: 'before' | 'after') => void) | null
+    | ((
+        dir: 'row' | 'col',
+        position?: 'before' | 'after',
+        sourcePaneId?: PaneId,
+      ) => void)
+    | null
   >(null)
 
   // Standard tab-management keyboard shortcuts. Browser muscle memory:
@@ -16278,6 +18909,14 @@ function App() {
   //   Ctrl/Cmd+1..9   → jump to tab N (clamps to last tab if N > count)
   // These work regardless of which element is focused, because they're
   // chorded with Ctrl/Cmd and don't conflict with typing.
+
+  // Forward-ref to handleSlashAction (declared below). Same pattern as
+  // fireSendRef - the keydown effect needs to dispatch /clear via
+  // handleSlashAction, but the latter is declared further down.
+  const handleSlashActionRef = useRef<
+    ((command: string, args?: string) => boolean) | null
+  >(null)
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       const ctrl = e.ctrlKey || e.metaKey
@@ -16399,7 +19038,7 @@ function App() {
               // Same path the Composer's local Ctrl+L hits - dispatch
               // the existing /clear native action. Works regardless of
               // composer focus when routed through here.
-              handleSlashAction('clear', '')
+              handleSlashActionRef.current?.('clear', '')
               return
             case 'toggleVoice':
               // Voice polish: dispatch a window event the Composer
@@ -16465,11 +19104,11 @@ function App() {
         )
         const entry = sorted[0]
         if (!entry) {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph shortcut] Ctrl+Shift+T → no archive to restore')
           return
         }
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph shortcut] Ctrl+Shift+T → reopening', {
           uid: entry.uid,
           title: entry.title,
@@ -16520,7 +19159,7 @@ function App() {
           ? tabSessions.length - 1
           : Math.min(n - 1, tabSessions.length - 1)
         if (tabSessions[targetIdx]) {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph shortcut] Ctrl+' + n + ' → jump', { targetIdx })
           setActiveUid(tabSessions[targetIdx].uid)
         }
@@ -16536,6 +19175,14 @@ function App() {
     handleNewSession,
     archivedSessions,
     rightSidebarOpen,
+    // Stale-closure fix: chord lookup reads the live keybindings, the
+    // find branch reads findOpen, and the tab-jump branch indexes into
+    // tabSessions. All three would silently use a stale snapshot if
+    // omitted (rebound chord ignored, Ctrl+F path wrong, Ctrl+N picks
+    // the wrong tab after the strip changes).
+    findOpen,
+    glyphSettings.keybindings,
+    tabSessions,
   ])
 
   // Native handlers for slash commands. The composer calls this BEFORE sending
@@ -16676,7 +19323,7 @@ function App() {
         case 'exit':
         case 'quit': {
           if (!active) return true
-          handleCloseSession(active.uid)
+          handleCloseSessionRef.current?.(active.uid)
           return true
         }
         case 'copy': {
@@ -16703,7 +19350,7 @@ function App() {
           // than the old list-as-notice. /agents-editor is kept as a
           // discoverable alias that does the same thing.
           if (!active) return true
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph agents] case agents HIT - opening modal')
           ;(async () => {
             try {
@@ -16713,7 +19360,7 @@ function App() {
               }
               setAgentsEditorOpen(true)
             } catch (e) {
-              // eslint-disable-next-line no-console
+               
               console.error('[glyph agents] glyph_claude_home failed:', e)
               addNotice(active.uid, i18n.t('chrome:notices.agentsHomeNotFound', { error: String(e) }))
             }
@@ -16727,7 +19374,7 @@ function App() {
           // instead of a notice-list. Falls back to the bare list when
           // ~/.claude/ can't be resolved (e.g. claude not yet installed).
           if (!active) return true
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph skills] case skills HIT - opening modal')
           const sessionUid = active.uid
           ;(async () => {
@@ -16738,7 +19385,7 @@ function App() {
               }
               setSkillsEditorOpen(true)
             } catch (e) {
-              // eslint-disable-next-line no-console
+               
               console.error('[glyph skills] glyph_claude_home failed:', e)
               const lines: string[] = ['Installed skills (modal unavailable):']
               if (globalInventory.skills.length === 0) {
@@ -16769,24 +19416,17 @@ function App() {
           // something extra. If the user wants silence on a particular
           // tab while it works, that's the right-click mute toggle.
           if (!active) return true
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph bg] case bg HIT - posting auto-backgrounding notice', {
             isStreaming: active.isStreaming,
           })
           addNotice(
             active.uid,
-            [
-              '🌙 Glyph כבר עובדת ברקע אוטומטית.',
-              '',
-              active.isStreaming
-                ? 'הסשן הזה כרגע בזרם תגובה - אפשר לעבור לטאב אחר, הוא ימשיך לרוץ. כשהתגובה תושלם תקבל התראה.'
-                : 'כשתשלח הודעה ותעבור לטאב אחר, הסשן ימשיך לרוץ ברקע ותקבל התראה כשתגובה תגיע.',
-              '',
-              'שווה לדעת:',
-              '  • לחיצה ימנית על טאב → "השתק" כדי לבטל את ההתראות לסשן ספציפי.',
-              '  • נקודה כחולה על טאב מסמנת "תגובה הגיעה ולא קראת אותה עדיין".',
-              '  • Ctrl+Tab כדי לעבור בין סשנים במהירות.',
-            ].join('\n')
+            i18n.t('chrome:notices2.backgroundExplainer', {
+              statusLine: active.isStreaming
+                ? i18n.t('chrome:notices2.backgroundStatusStreaming')
+                : i18n.t('chrome:notices2.backgroundStatusIdle'),
+            })
           )
           return true
         }
@@ -16796,7 +19436,7 @@ function App() {
           // updateGlyphSettings; the .dark class on <html> drives every
           // existing Tailwind colour utility through CSS variable overrides
           // in index.css.
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph theme] case theme HIT - opening picker')
           setThemePickerOpen(true)
           return true
@@ -16806,7 +19446,7 @@ function App() {
           // /keybindings - documents the keys Glyph itself listens for.
           // Editing/remapping is intentionally deferred until a user asks
           // for it; the static reference covers the discovery use case.
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph keybindings] case keybindings HIT - opening modal')
           setKeybindingsModalOpen(true)
           return true
@@ -16818,7 +19458,7 @@ function App() {
           // WebView; the Glyph-side question is "which status-bar segments
           // do you want visible." Changes write through GlyphSettings and
           // persist on toggle.
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph statusline] case statusline HIT - opening modal')
           setStatuslineModalOpen(true)
           return true
@@ -16830,7 +19470,7 @@ function App() {
           // sees. The CLI's /rename labels its session log; Glyph's session
           // IDs are stable, so renaming is purely a UX nicety.
           if (!active) return true
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph rename] case rename HIT', { current: active.title })
           setRenameModalOpen(true)
           return true
@@ -16842,7 +19482,7 @@ function App() {
           // objective on every turn even in long sessions where the
           // original intent might otherwise fall out of context.
           if (!active) return true
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph goal] case goal HIT', { current: active.goal })
           setGoalModalOpen(true)
           return true
@@ -16854,7 +19494,7 @@ function App() {
           // status bar already tracks live totals, so this just dumps a
           // structured snapshot the user can copy into a bug report.
           if (!active) return true
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph context] case context HIT', {
             messages: active.messages.length,
             totalTokens: active.totalTokens,
@@ -16868,26 +19508,34 @@ function App() {
           const durationLabel = durationMs == null
             ? '-'
             : durationMs < 60_000
-            ? `${Math.round(durationMs / 1000)} שניות`
-            : `${Math.round(durationMs / 60_000)} דקות`
+            ? i18n.t('chrome:notices2.contextDurationSeconds', { n: Math.round(durationMs / 1000) })
+            : i18n.t('chrome:notices2.contextDurationMinutes', { n: Math.round(durationMs / 60_000) })
+          const modeValue = active.isStreaming
+            ? i18n.t('chrome:notices2.contextModeStreaming')
+            : active.claudeSessionId
+            ? i18n.t('chrome:notices2.contextModeSession', { id: active.claudeSessionId.slice(0, 8) })
+            : i18n.t('chrome:notices2.contextModeIdle')
           addNotice(
             active.uid,
             [
-              `שימוש בהקשר · ${active.title}`,
+              i18n.t('chrome:notices2.contextHeader', { title: active.title }),
               ``,
-              `הודעות בשיחה:        ${active.messages.length}`,
-              `טוקנים סה״כ:         ${formatTokens(total)} (${formatHebrewNumber(total)})`,
-              `  • קלט:             ${formatTokens(t.input)}`,
-              `  • פלט:             ${formatTokens(t.output)}`,
-              `  • קריאה ממטמון:    ${formatTokens(t.cacheRead)}`,
-              `  • כתיבה למטמון:    ${formatTokens(t.cacheCreation)}`,
-              `עלות מצטברת:        $${active.totalCost.toFixed(4)}`,
-              `מודל פעיל:           ${active.model}`,
-              `מצב:                 ${active.isStreaming ? 'בזרימה' : active.claudeSessionId ? `סשן ${active.claudeSessionId.slice(0, 8)}` : 'סרק'}`,
-              `מצב הרשאות:          ${active.permissionMode}`,
-              active.effort ? `מאמץ:                ${active.effort}` : null,
-              active.selectedAgent ? `סוכן פעיל:           ${active.selectedAgent}${active.agentPinned ? ' (נעוץ)' : ''}` : null,
-              durationMs ? `זמן בזרם הנוכחי:     ${durationLabel}` : null,
+              i18n.t('chrome:notices2.contextMessages', { count: active.messages.length }),
+              i18n.t('chrome:notices2.contextTokens', { tokens: formatTokens(total), tokensFull: formatHebrewNumber(total) }),
+              i18n.t('chrome:notices2.contextInput', { tokens: formatTokens(t.input) }),
+              i18n.t('chrome:notices2.contextOutput', { tokens: formatTokens(t.output) }),
+              i18n.t('chrome:notices2.contextCacheRead', { tokens: formatTokens(t.cacheRead) }),
+              i18n.t('chrome:notices2.contextCacheWrite', { tokens: formatTokens(t.cacheCreation) }),
+              i18n.t('chrome:notices2.contextCost', { cost: active.totalCost.toFixed(4) }),
+              i18n.t('chrome:notices2.contextModel', { model: active.model }),
+              i18n.t('chrome:notices2.contextMode', { value: modeValue }),
+              i18n.t('chrome:notices2.contextPerm', { mode: active.permissionMode }),
+              active.effort ? i18n.t('chrome:notices2.contextEffort', { effort: active.effort }) : null,
+              active.selectedAgent
+                ? i18n.t('chrome:notices2.contextAgent', { name: active.selectedAgent }) +
+                  (active.agentPinned ? i18n.t('chrome:notices2.contextAgentPinned') : '')
+                : null,
+              durationMs ? i18n.t('chrome:notices2.contextDuration', { label: durationLabel }) : null,
             ]
               .filter((line): line is string => line !== null)
               .join('\n')
@@ -16912,17 +19560,22 @@ function App() {
             addNotice(active.uid, i18n.t('chrome:notices.cmdNoConversationYet', { cmd }))
             return true
           }
+          // Localized framing prompts. We pick the Hebrew variant when
+          // the UI is Hebrew so claude responds in Hebrew, English
+          // variant otherwise. Both ask for the same content; only the
+          // language instruction differs.
+          const heUi = i18n.language === 'he'
           const promptByCmd: Record<string, string> = {
-            recap: 'אנא ספק תקציר תמציתי של השיחה עד כה ב-5–10 נקודות. סדר את הנקודות לפי חשיבות, ושמור על שפה תמציתית בעברית.',
-            insights: 'אילו תובנות, דפוסים, או החלטות בעלות חשיבות זיהית בשיחה הזו עד עכשיו? התמקד בדברים שכדאי לזכור לעתיד או שיכולים להוביל לשיפור.',
-            compact: 'סכם את השיחה עד כה למסמך תקציר עצמאי, שכולל את ההקשר, ההחלטות שהתקבלו, והמצב הנוכחי. המטרה היא שאוכל לפתוח שיחה חדשה ולהדביק את הסיכום כדי להמשיך מאותה נקודה בלי לאבד את ההקשר.',
+            recap: heUi ? i18n.t('modals:prompts.recapHe') : i18n.t('modals:prompts.recap'),
+            insights: heUi ? i18n.t('modals:prompts.insightsHe') : i18n.t('modals:prompts.insights'),
+            compact: heUi ? i18n.t('modals:prompts.compactHe') : i18n.t('modals:prompts.compact'),
           }
           const prompt = promptByCmd[cmd]
-          // eslint-disable-next-line no-console
+           
           console.info(`[glyph ${cmd}] case ${cmd} HIT - dispatching via fireSend`, { promptLen: prompt.length })
           const send = fireSendRef.current
           if (!send) {
-            // eslint-disable-next-line no-console
+             
             console.error(`[glyph ${cmd}] fireSendRef not initialised - bailing`)
             addNotice(active.uid, i18n.t('chrome:notices.cmdFireSendUnavailable', { cmd }))
             return true
@@ -16947,13 +19600,13 @@ function App() {
             addNotice(active.uid, i18n.t('chrome:notices.cmdNeedsWorkspace', { cmd }))
             return true
           }
-          // eslint-disable-next-line no-console
+           
           console.info(`[glyph ${cmd}] case ${cmd} HIT`, { cwd, args })
           const sessionUid = active.uid
           const targetSession = active
           ;(async () => {
             try {
-              // eslint-disable-next-line no-console
+               
               console.info(`[glyph backend] invoke glyph_git_diff (for /${cmd})`, { cwd, args })
               const result = await invoke<{
                 stdout: string
@@ -16961,7 +19614,7 @@ function App() {
                 exit_code: number
                 command: string
               }>('glyph_git_diff', { cwd, args })
-              // eslint-disable-next-line no-console
+               
               console.info(`[glyph backend] glyph_git_diff result (for /${cmd})`, {
                 stdout_len: result.stdout.length,
                 exit_code: result.exit_code,
@@ -16969,7 +19622,11 @@ function App() {
               if (result.exit_code !== 0) {
                 addNotice(
                   sessionUid,
-                  `/${cmd} נכשל בעת קריאת git diff (exit ${result.exit_code}): ${result.stderr.trim() || 'no stderr'}`
+                  i18n.t('chrome:notices2.reviewDiffFailed', {
+                    cmd,
+                    exit: result.exit_code,
+                    stderr: result.stderr.trim() || 'no stderr',
+                  })
                 )
                 return
               }
@@ -16977,10 +19634,11 @@ function App() {
                 addNotice(sessionUid, i18n.t('chrome:notices.cmdGitDiffEmpty', { cmd }))
                 return
               }
+              const heUi = i18n.language === 'he'
               const framing =
                 cmd === 'review'
-                  ? 'סקור את ה-diff הבא של עץ העבודה. ציין: באגים פוטנציאליים, מקרי קצה לא מטופלים, בעיות סגנון או חוסר אחידות, ושיפורים שכדאי לבצע. השב בעברית.'
-                  : 'סקור את ה-diff הבא של עץ העבודה מנקודת מבט אבטחה. חפש: קלט לא מאומת, סיכוני injection (SQL/XSS/command/path), חשיפת סודות, שימוש לא נכון בהצפנה, בעיות AuthN/AuthZ, IDOR, deserialization, race conditions, וכל פגיעות OWASP רלוונטית. השב בעברית.'
+                  ? heUi ? i18n.t('modals:prompts.reviewCodeHe') : i18n.t('modals:prompts.reviewCode')
+                  : heUi ? i18n.t('modals:prompts.reviewSecurityHe') : i18n.t('modals:prompts.reviewSecurity')
               const fullPrompt = [
                 framing,
                 '',
@@ -16990,16 +19648,16 @@ function App() {
               ].join('\n')
               const send = fireSendRef.current
               if (!send) {
-                // eslint-disable-next-line no-console
+                 
                 console.error(`[glyph ${cmd}] fireSendRef not initialised`)
                 addNotice(sessionUid, i18n.t('chrome:notices.cmdFireSendUnavailableShort', { cmd }))
                 return
               }
-              // eslint-disable-next-line no-console
+               
               console.info(`[glyph ${cmd}] dispatching review via fireSend`, { diffLen: result.stdout.length, framingLen: framing.length })
               void send(targetSession, fullPrompt, [])
             } catch (e) {
-              // eslint-disable-next-line no-console
+               
               console.error(`[glyph ${cmd}] failed:`, e)
               addNotice(sessionUid, i18n.t('chrome:notices.cmdFailed', { cmd, error: String(e) }))
             }
@@ -17021,8 +19679,12 @@ function App() {
           // behaviour lives in the table.
           if (!active) return true
           const entry = EXTERNAL_SHORTCUTS[cmd]
-          // eslint-disable-next-line no-console
-          console.info('[glyph external] case external HIT', { cmd, url: entry?.url, label: entry?.label })
+          // entry.labelKey is a dynamic string (one of chrome:externalShortcuts.*)
+          // so we cast through the looser overload to satisfy the literal-
+          // union type i18next derives from HeResources.
+          const entryLabel = entry ? (i18n.t as (k: string) => string)(entry.labelKey) : ''
+
+          console.info('[glyph external] case external HIT', { cmd, url: entry?.url, label: entryLabel })
           if (!entry) {
             // Defensive - shouldn't fire because the switch case names
             // match the table keys, but if a typo ever slips through, the
@@ -17033,27 +19695,21 @@ function App() {
           if (!entry.url) {
             addNotice(
               active.uid,
-              [
-                `/${cmd} (${entry.label}) מזוהה אבל עדיין לא מקושר ב-Glyph.`,
-                ``,
-                `כדי להשתמש בפקודה כרגע, הרץ בטרמינל: claude /${cmd}`,
-                ``,
-                `(כשאמת את ה-URL הרשמי של הפקודה, הוסף אותו ל-EXTERNAL_SHORTCUTS ב-App.tsx.)`,
-              ].join('\n')
+              i18n.t('chrome:notices2.externalNotLinked', { cmd, label: entryLabel })
             )
             return true
           }
           const sessionUid = active.uid
           ;(async () => {
             try {
-              // eslint-disable-next-line no-console
+
               console.info('[glyph backend] invoke glyph_open_url', { url: entry.url })
               await invoke('glyph_open_url', { url: entry.url })
-              // eslint-disable-next-line no-console
+
               console.info('[glyph backend] glyph_open_url ok', { url: entry.url })
-              addNotice(sessionUid, i18n.t('chrome:notices.openedInBrowser', { label: entry.label, url: entry.url }))
+              addNotice(sessionUid, i18n.t('chrome:notices.openedInBrowser', { label: entryLabel, url: entry.url }))
             } catch (e) {
-              // eslint-disable-next-line no-console
+               
               console.error('[glyph external] glyph_open_url failed:', e)
               addNotice(sessionUid, i18n.t('chrome:notices.cmdFailed', { cmd, error: String(e) }))
             }
@@ -17081,26 +19737,26 @@ function App() {
           //
           // No --print, no --output-format. The PTY is the UI.
           if (!active) return true
-          // eslint-disable-next-line no-console
+           
           console.info(`[glyph ${cmd}] case ${cmd} HIT - opening transient PTY`)
           const title =
             cmd === 'login'
-              ? '🔑 התחברות לקלוד · /login'
+              ? i18n.t('modals:pty.loginTitle')
               : cmd === 'rewind'
-              ? '⏪ חזרה לנקודת ביקורת · /rewind'
-              : '🛰️ שלט מרחוק · /remote-control'
+              ? i18n.t('modals:pty.rewindTitle')
+              : i18n.t('modals:pty.remoteTitle')
           const successMsg =
             cmd === 'login'
-              ? '✓ ההתחברות הושלמה. נסה את /usage לראות את הסטטוס המעודכן.'
+              ? i18n.t('modals:pty.loginSuccess')
               : cmd === 'rewind'
-              ? '✓ /rewind הושלם. שיחות פתוחות עשויות להזדקק ל-/clear כדי להתאים את עצמן.'
-              : '✓ /remote-control נסגר. הסשן ממשיך לרוץ כרגיל כאן ב-Glyph.'
+              ? i18n.t('modals:pty.rewindSuccess')
+              : i18n.t('modals:pty.remoteSuccess')
           setTransientPty({
             title,
             command: 'claude',
             args: [`/${cmd}`],
             onSuccess: () => {
-              // eslint-disable-next-line no-console
+               
               console.info(`[glyph ${cmd}] transient PTY exited 0`)
               addNotice(active.uid, successMsg)
             },
@@ -17122,21 +19778,21 @@ function App() {
           //   /agents-editor → deferred (storage location unverified)
           //   /hooks         → deferred (storage location unverified)
           if (!active) return true
-          // eslint-disable-next-line no-console
+           
           console.info(`[glyph ${cmd}] case ${cmd} HIT`)
           const sessionUid = active.uid
           const ensureHome = async (): Promise<string | null> => {
             if (claudeHome != null) return claudeHome || null
             try {
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph backend] invoke glyph_claude_home')
               const home = await invoke<string>('glyph_claude_home')
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph backend] glyph_claude_home result', { home })
               setClaudeHome(home)
               return home
             } catch (e) {
-              // eslint-disable-next-line no-console
+               
               console.error('[glyph backend] glyph_claude_home failed:', e)
               setClaudeHome('')
               addNotice(sessionUid, i18n.t('chrome:notices.cmdHomeNotFound', { cmd, error: String(e) }))
@@ -17149,7 +19805,7 @@ function App() {
             const sep = home.includes('\\') ? '\\' : '/'
             if (cmd === 'config') {
               const settingsPath = `${home}${sep}settings.json`
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph config] opening settings.json in viewer', { path: settingsPath })
               setViewerState({ path: settingsPath, edit: true })
             } else if (cmd === 'skills-editor') {
@@ -17176,7 +19832,7 @@ function App() {
                   : `${cwd}/.mcp.json`
                 : null
               try {
-                // eslint-disable-next-line no-console
+                 
                 console.info('[glyph backend] invoke read_file (for /mcp, settings)', { path: settingsPath })
                 const raw = await invoke<string>('read_file', { path: settingsPath })
                 const parsed = JSON.parse(raw) as {
@@ -17199,7 +19855,7 @@ function App() {
                 let workspaceMcp: Record<string, unknown> = {}
                 if (mcpJsonPath) {
                   try {
-                    // eslint-disable-next-line no-console
+                     
                     console.info('[glyph backend] invoke read_file (for /mcp, workspace)', { path: mcpJsonPath })
                     const wsRaw = await invoke<string>('read_file', { path: mcpJsonPath })
                     const wsParsed = JSON.parse(wsRaw) as { mcpServers?: Record<string, unknown> }
@@ -17209,7 +19865,7 @@ function App() {
                   }
                 }
                 const workspaceNames = Object.keys(workspaceMcp)
-                // eslint-disable-next-line no-console
+                 
                 console.info('[glyph mcp] sources parsed', {
                   workspace: workspaceNames.length,
                   enabled: enabled.length,
@@ -17226,49 +19882,46 @@ function App() {
                 if (total === 0) {
                   addNotice(
                     sessionUid,
-                    [
-                      `/mcp: אין שרתי MCP מוגדרים בשום מקור.`,
-                      ``,
-                      `מקורות שנבדקו:`,
-                      `  • ${mcpJsonPath ?? '(אין workspace) /.mcp.json'}`,
-                      `  • ${settingsPath} → enabledMcpjsonServers / allowedMcpServers / pluginConfigs`,
-                      ``,
-                      `כדי להוסיף שרת ל-workspace, צור .mcp.json בתיקייה עם:`,
-                      `{ "mcpServers": { "my-server": { "command": "...", "args": [] } } }`,
-                    ].join('\n')
+                    i18n.t('chrome:notices2.mcpEmpty', {
+                      mcpJsonPath: mcpJsonPath ?? i18n.t('chrome:notices2.mcpEmptyNoWorkspace'),
+                      settingsPath,
+                    })
                   )
                 } else {
-                  const lines: string[] = [`/mcp: ${total} שרתים בכל המקורות:`, '']
+                  const lines: string[] = [
+                    i18n.t('chrome:notices2.mcpHeader', { count: total }),
+                    '',
+                  ]
                   if (workspaceNames.length) {
-                    lines.push(`📁 Workspace .mcp.json:`)
+                    lines.push(i18n.t('chrome:notices2.mcpSectionWorkspace'))
                     workspaceNames.forEach((n) => lines.push(`  • ${n}`))
                     lines.push('')
                   }
                   if (enabled.length) {
-                    lines.push(`✓ אושרו למשתמש (enabledMcpjsonServers):`)
+                    lines.push(i18n.t('chrome:notices2.mcpSectionEnabled'))
                     enabled.forEach((n) => lines.push(`  • ${n}`))
                     lines.push('')
                   }
                   if (disabled.length) {
-                    lines.push(`✗ נדחו (disabledMcpjsonServers):`)
+                    lines.push(i18n.t('chrome:notices2.mcpSectionDisabled'))
                     disabled.forEach((n) => lines.push(`  • ${n}`))
                     lines.push('')
                   }
                   if (allowedEnterprise.length) {
-                    lines.push(`🏢 Enterprise (allowedMcpServers):`)
+                    lines.push(i18n.t('chrome:notices2.mcpSectionEnterprise'))
                     allowedEnterprise.forEach((n) => lines.push(`  • ${n}`))
                     lines.push('')
                   }
                   if (pluginScoped.length) {
-                    lines.push(`🧩 פר-פלאגין (pluginConfigs):`)
+                    lines.push(i18n.t('chrome:notices2.mcpSectionPlugin'))
                     pluginScoped.forEach((n) => lines.push(`  • ${n}`))
                     lines.push('')
                   }
-                  lines.push(`הפעל /config כדי לערוך הגדרות, או ערוך .mcp.json ידנית עבור הגדרות workspace.`)
+                  lines.push(i18n.t('chrome:notices2.mcpFooter'))
                   addNotice(sessionUid, lines.join('\n'))
                 }
               } catch (e) {
-                // eslint-disable-next-line no-console
+                 
                 console.error('[glyph mcp] read_file or parse failed:', e)
                 addNotice(sessionUid, i18n.t('chrome:notices.mcpFailed', { error: String(e) }))
               }
@@ -17302,7 +19955,7 @@ function App() {
             addNotice(active.uid, i18n.t('chrome:notices.branchNeedsWorkspace'))
             return true
           }
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph branch] case branch HIT - opening modal', { cwd })
           setBranchPickerOpen(true)
           return true
@@ -17316,18 +19969,10 @@ function App() {
           // Option A (read claude's native session files) remains pending -
           // see project_glyph_resume_pending memory.
           if (!active) return true
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph resume] case resume HIT', { archivedCount: archivedSessions.length })
           if (archivedSessions.length === 0) {
-            addNotice(
-              active.uid,
-              [
-                `/resume: עדיין אין שיחות סגורות בארכיון.`,
-                ``,
-                `שיחות נארכבות אוטומטית כשסוגרים טאב שיש לו היסטוריה של claude.`,
-                `סגור את הטאב הנוכחי אחרי שהשיחה התקדמה, ואז /resume יראה אותה כאן.`,
-              ].join('\n')
-            )
+            addNotice(active.uid, i18n.t('chrome:notices2.resumeEmpty'))
             return true
           }
           setResumePickerOpen(true)
@@ -17352,7 +19997,7 @@ function App() {
           const defaultName = `${safeTitle}-${new Date()
             .toISOString()
             .slice(0, 10)}.md`
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph export] case export HIT', {
             messages: active.messages.length,
             defaultName,
@@ -17360,13 +20005,13 @@ function App() {
           const sessionSnapshot = active
           ;(async () => {
             try {
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph export] opening save dialog')
               const chosen = await save({
                 defaultPath: defaultName,
                 filters: [{ name: 'Markdown', extensions: ['md'] }, { name: 'All', extensions: ['*'] }],
               })
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph export] save dialog result', { chosen })
               if (!chosen) {
                 // User cancelled. No notice - cancelling is not an error.
@@ -17437,14 +20082,14 @@ function App() {
                 lines.push('')
               }
               const md = lines.join('\n')
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph backend] invoke write_file', { path: chosen, length: md.length })
               await invoke('write_file', { path: chosen, content: md })
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph export] write_file ok')
               addNotice(sessionSnapshot.uid, i18n.t('chrome:notices.exportSaved', { path: chosen }))
             } catch (e) {
-              // eslint-disable-next-line no-console
+               
               console.error('[glyph export] failed:', e)
               addNotice(sessionSnapshot.uid, i18n.t('chrome:notices.exportFailed', { error: String(e) }))
             }
@@ -17457,19 +20102,19 @@ function App() {
           // a notice. The next start_session invocation reads addedDirs
           // and passes one --add-dir flag per entry to claude.
           if (!active) return true
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph add-dir] case add-dir HIT')
           const sessionUid = active.uid
           ;(async () => {
             try {
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph add-dir] opening folder dialog')
               const chosen = await open({
                 directory: true,
                 multiple: false,
-                title: 'בחר תיקייה להוסיף לקלוד',
+                title: i18n.t('chat:dialogs.pickAddDir'),
               })
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph add-dir] dialog result', { chosen })
               if (!chosen || Array.isArray(chosen)) {
                 return
@@ -17484,10 +20129,10 @@ function App() {
               )
               addNotice(
                 sessionUid,
-                `📁 התיקייה נוספה להרשאות הקריאה של קלוד עבור השיחה הזו: ${chosen}\n\nהיא תועבר ל-claude כ-\`--add-dir\` בהודעה הבאה.`
+                i18n.t('chrome:notices2.addDirAdded', { path: chosen })
               )
             } catch (e) {
-              // eslint-disable-next-line no-console
+               
               console.error('[glyph add-dir] failed:', e)
               addNotice(sessionUid, i18n.t('chrome:notices.addDirFailed', { error: String(e) }))
             }
@@ -17504,12 +20149,12 @@ function App() {
             addNotice(active.uid, i18n.t('chrome:notices.diffNeedsWorkspace'))
             return true
           }
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph diff] case diff HIT', { cwd, args })
           const sessionUid = active.uid
           ;(async () => {
             try {
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph backend] invoke glyph_git_diff', { cwd, args })
               const result = await invoke<{
                 stdout: string
@@ -17517,7 +20162,7 @@ function App() {
                 exit_code: number
                 command: string
               }>('glyph_git_diff', { cwd, args })
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph backend] invoke glyph_git_diff result', {
                 exit_code: result.exit_code,
                 stdout_len: result.stdout.length,
@@ -17546,7 +20191,7 @@ function App() {
                 )
               )
             } catch (e) {
-              // eslint-disable-next-line no-console
+               
               console.error('[glyph diff] glyph_git_diff failed:', e)
               addNotice(sessionUid, i18n.t('chrome:notices.diffFailed', { error: String(e) }))
             }
@@ -17671,7 +20316,7 @@ function App() {
             !globalInventory.agents.includes(command))
         if (isSkillLike) {
           const proceed = window.confirm(
-            `הסוכן הפעיל (${active.selectedAgent}) משתמש במודל / כלים מצומצמים. המיומנות "${command}" עלולה לא לעבוד כמצופה.\n\nלחץ "ביטול" כדי להוריד את הסוכן ולנסות שוב, או "אישור" כדי לשלוח בכל זאת.`
+            i18n.t('chat:agentSkillWarning', { agent: active.selectedAgent, command })
           )
           if (!proceed) {
             // User chose to drop the agent - clear it and don't send. They'll
@@ -17706,8 +20351,26 @@ function App() {
     // so a new init message (which always produces a new globalInventory
     // object) reliably busts the callback cache. cwd is included because
     // /memory needs the workspace path to resolve `<workspace>/CLAUDE.md`.
-    [active, globalInventory, addNotice, cwd]
+    // activeUid + archivedSessions.length + claudeHome + toggleSidebar were
+    // closed over but absent — stale closures would have skipped /resume,
+    // mis-routed /sidebar, and re-read a wiped claudeHome path.
+    [
+      active,
+      activeUid,
+      globalInventory,
+      addNotice,
+      cwd,
+      archivedSessions.length,
+      claudeHome,
+      toggleSidebar,
+    ]
   )
+
+  // Wire the forward-ref so the keydown effect's 'clearChat' branch can
+  // dispatch through to the current handleSlashAction closure.
+  useEffect(() => {
+    handleSlashActionRef.current = handleSlashAction
+  })
 
   const handleCloseSession = useCallback(
     (uid: string) => {
@@ -17724,7 +20387,7 @@ function App() {
             .map((s) => s.uid),
         )
         if (cascadeUids.size > 0) {
-          // eslint-disable-next-line no-console
+           
           console.info('[panes close] cascade-closing pane sessions', {
             tabUid: uid,
             paneUids: [...cascadeUids],
@@ -17744,10 +20407,10 @@ function App() {
             .map((s) => s.uid),
         ]
         for (const u of toCancel) {
-          // eslint-disable-next-line no-console
+           
           console.info('[panes close] cancel mid-stream subprocess', { uid: u })
           invoke('cancel_session', { sessionUid: u }).catch((e) =>
-            // eslint-disable-next-line no-console
+             
             console.warn('[panes close] cancel_session failed', { uid: u, e }),
           )
         }
@@ -17757,7 +20420,7 @@ function App() {
         // archive stays meaningful instead of filling with stubs from
         // every accidental tab-open.
         if (closing && (closing.claudeSessionId || closing.messages.length > 0)) {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph resume] archiving closed session', {
             uid: closing.uid,
             claudeSessionId: closing.claudeSessionId,
@@ -17808,6 +20471,7 @@ function App() {
   // Publish handleCloseSession into the forward-ref used by the keyboard
   // shortcut effect at the top of this component. Re-runs on every
   // render so the ref always points at the latest closure.
+  // eslint-disable-next-line react-hooks/refs -- justified: latest-ref publish for the global keydown effect mounted once on first render; reading .current inside the keydown callback is the documented use of useRef.
   handleCloseSessionRef.current = handleCloseSession
 
   // Step 4a/5e: split whichever leaf is currently focused into two panes
@@ -17820,15 +20484,29 @@ function App() {
   // pane (resolved 2026-05-19 with the user — every reference IDE does
   // this and forcing a re-pick on every split kills the tmux feeling).
   const splitActivePane = useCallback(
-    (dir: 'row' | 'col', position: 'before' | 'after' = 'after') => {
-      if (!activeTab) return
-      const sourcePane = sessions.find((s) => s.uid === activeUid)
+    (
+      dir: 'row' | 'col',
+      position: 'before' | 'after' = 'after',
+      sourcePaneIdOverride?: PaneId,
+    ) => {
+      // Resolve which pane to split. If a caller passes
+      // sourcePaneIdOverride (e.g. the tab-strip context menu, which
+      // knows the target tab's primary uid directly), use that — works
+      // even when the targeted tab isn't currently active. Otherwise
+      // fall back to the focused pane (keyboard / workspace-pill menu).
+      const sourcePaneId = sourcePaneIdOverride ?? activeUid
+      const sourcePane = sessions.find((s) => s.uid === sourcePaneId)
       if (!sourcePane) return
+      // Find the tab that owns this pane. For primaries (no parentTabId)
+      // the tab id IS the pane uid; for secondaries it's the parentTabId.
+      const tabId = sourcePane.parentTabId ?? sourcePane.uid
+      const tab = tabs.find((t) => t.id === tabId)
+      if (!tab) return
 
       sessionCounter.current += 1
       const newPane: Session = {
         ...newSession(sessionCounter.current),
-        parentTabId: activeTab.id,
+        parentTabId: tab.id,
         workspaceCwd: sourcePane.workspaceCwd,
         accountId: sourcePane.accountId,
         selectedModel: sourcePane.selectedModel,
@@ -17837,10 +20515,10 @@ function App() {
         permissionMode: sourcePane.permissionMode,
         effort: sourcePane.effort,
       }
-      const containerId = `container-${activeTab.id}-${Date.now()}`
+      const containerId = `container-${tab.id}-${Date.now()}`
       const newLayout = splitLeafInLayout(
-        activeTab.layout,
-        activeUid,
+        tab.layout,
+        sourcePaneId,
         { kind: 'leaf', paneId: newPane.uid },
         dir,
         containerId,
@@ -17853,18 +20531,18 @@ function App() {
       // the user from picking it (defensive double-check).
       const depth = layoutDepth(newLayout)
       if (depth > MAX_LAYOUT_DEPTH) {
-        // eslint-disable-next-line no-console
+         
         console.info('[panes split] rejected — would exceed depth cap', {
-          tabId: activeTab.id,
+          tabId: tab.id,
           attemptedDepth: depth,
           cap: MAX_LAYOUT_DEPTH,
         })
         return
       }
 
-      // eslint-disable-next-line no-console
+       
       console.info('[panes split] dispatch', {
-        tabId: activeTab.id,
+        tabId: tab.id,
         sourcePaneId: sourcePane.uid,
         newPaneId: newPane.uid,
         dir,
@@ -17875,15 +20553,15 @@ function App() {
       setSessions((prev) => [...prev, newPane])
       setTabLayouts((prev) => ({
         ...prev,
-        [activeTab.id]: {
+        [tab.id]: {
           layout: newLayout,
           activePaneId: newPane.uid,
-          zoomedPaneId: prev[activeTab.id]?.zoomedPaneId ?? null,
+          zoomedPaneId: prev[tab.id]?.zoomedPaneId ?? null,
         },
       }))
       setActiveUid(newPane.uid)
     },
-    [activeTab, activeUid, sessions],
+    [tabs, activeUid, sessions],
   )
 
   // Step 4a/c: close a pane in the active tab, recursively. Three cases:
@@ -17910,12 +20588,12 @@ function App() {
     // pane closes via the × button or Alt+W chord.
     const closingPane = sessions.find((s) => s.uid === closingPaneId)
     if (closingPane?.isStreaming) {
-      // eslint-disable-next-line no-console
+       
       console.info('[panes close] cancel mid-stream subprocess', {
         uid: closingPaneId,
       })
       invoke('cancel_session', { sessionUid: closingPaneId }).catch((e) =>
-        // eslint-disable-next-line no-console
+         
         console.warn('[panes close] cancel_session failed', {
           uid: closingPaneId,
           e,
@@ -17935,7 +20613,7 @@ function App() {
     const survivorPaneId = firstLeafInLayout(newLayout)
     if (!survivorPaneId) {
       // Defensive — a non-null tree must contain at least one leaf.
-      // eslint-disable-next-line no-console
+       
       console.warn('[panes close] non-null layout with no leaves, cascading', {
         tabId: activeTab.id,
         closingPaneId,
@@ -17946,7 +20624,7 @@ function App() {
     }
     const closingIsPrimary = closingPaneId === activeTab.id
 
-    // eslint-disable-next-line no-console
+     
     console.info('[panes close] dispatch', {
       tabId: activeTab.id,
       closedPaneId: closingPaneId,
@@ -18016,7 +20694,7 @@ function App() {
   const togglePaneZoom = useCallback(() => {
     if (!activeTab) return
     if (activeTab.layout.kind === 'leaf') {
-      // eslint-disable-next-line no-console
+       
       console.info('[panes zoom] no-op — tab has no split', {
         tabId: activeTab.id,
       })
@@ -18027,7 +20705,7 @@ function App() {
       if (!carry) return prev
       const currentlyZoomed = carry.zoomedPaneId !== null
       const nextZoom = currentlyZoomed ? null : activeUid
-      // eslint-disable-next-line no-console
+       
       console.info('[panes zoom] toggle', {
         tabId: activeTab.id,
         from: carry.zoomedPaneId,
@@ -18052,14 +20730,14 @@ function App() {
       if (activeTab.layout.kind === 'leaf') return
       const target = findPaneInDirection(activeTab.layout, activeUid, dir)
       if (!target) {
-        // eslint-disable-next-line no-console
+         
         console.info('[panes focus] no pane in direction', {
           dir,
           from: activeUid,
         })
         return
       }
-      // eslint-disable-next-line no-console
+       
       console.info('[panes focus] direction', {
         dir,
         from: activeUid,
@@ -18092,10 +20770,12 @@ function App() {
   // the rebindable system means users can change the chord set from
   // Settings; the editable-target guard for focus chords moved into
   // the central dispatcher.
+  /* eslint-disable react-hooks/refs -- justified: latest-ref publish for the central keydown dispatcher mounted once on first render; reading .current inside the keydown callback is the documented use of useRef. */
   togglePaneZoomRef.current = togglePaneZoom
   closeActivePaneRef.current = closeActivePane
   focusPaneInDirectionRef.current = focusPaneInDirection
   splitActivePaneRef.current = splitActivePane
+  /* eslint-enable react-hooks/refs */
 
   // Step 4a: capture the user's drag-resize into tabLayouts so it survives
   // a restart. ResizableLayout wires this onto each Group's
@@ -18412,7 +21092,7 @@ function App() {
       sessionCounter.current += 1
       const dup: Session = {
         ...newSession(sessionCounter.current),
-        title: `${target.title} (עותק)`,
+        title: `${target.title} (${i18n.t('chrome:menus.duplicateSuffix')})`,
         selectedModel: target.selectedModel,
         permissionMode: target.permissionMode,
         effort: target.effort,
@@ -18511,6 +21191,7 @@ function App() {
     if (!rightSidebarOpen) return
     if (!showAllProjects && !cwd) return
     let cancelled = false
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: opens the loading spinner and clears prior error before kicking off the claude-native session fetch via Tauri RPC; reset back in the async flow.
     setClaudeNativeLoading(true)
     setClaudeNativeError(null)
     console.info('[glyph sessions claude] fetch start', {
@@ -18615,12 +21296,7 @@ function App() {
       setActiveUid(fresh.uid)
       addNotice(
         fresh.uid,
-        [
-          `↻ ממשיכים סשן של claude (${meta.sessionId.slice(0, 8)}).`,
-          ``,
-          `Glyph לא ראה את ההודעות הקודמות, אז הן לא יוצגו כאן.`,
-          `אבל claude זוכר את ההקשר - שלח הודעה ותראה שהיא בונה על מה שכבר נאמר.`,
-        ].join('\n')
+        i18n.t('chrome:notices2.resumeClaudeNative', { shortId: meta.sessionId.slice(0, 8) })
       )
     },
     [sessions, archivedSessions, handleOpenArchived, addNotice]
@@ -18684,6 +21360,7 @@ function App() {
     const presentIds = new Set(claudeNativeSessions.map((s) => s.sessionId))
     const orphans = pinIds.filter((id) => !presentIds.has(id))
     if (orphans.length === 0) return
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: evicts orphan claude-pin entries whose session files vanished; gated by `orphans.length === 0` early return so it only fires when there's stale state to drop.
     setGlyphSettings((prev) => {
       const next = { ...(prev.claudePins ?? {}) }
       for (const id of orphans) {
@@ -18858,31 +21535,12 @@ function App() {
   // receives its own emit (Tauri delivers to all listeners including
   // self): the dedupe check makes self-delivery harmless.
   //
-  // Function-declared (not useCallback) so they're hoisted and
+  // Broadcasters live at module scope (hoisted across the file) so
   // earlier mutation sites - including handleCloseSession defined
-  // above - can call them.
-  function broadcastArchiveAdd(entries: Session[]) {
-    for (const entry of entries) {
-      emit('glyph:archive-add', toPersistable(entry)).catch((err) =>
-        console.error('[glyph archive sync] emit add failed', err)
-      )
-    }
-  }
-  function broadcastArchiveRemove(uids: string[]) {
-    for (const uid of uids) {
-      emit('glyph:archive-remove', { uid }).catch((err) =>
-        console.error('[glyph archive sync] emit remove failed', err)
-      )
-    }
-  }
-  // Update broadcasts are exported here for future pin / color sync.
-  // Not currently wired - see plan punch list.
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  function broadcastArchiveUpdate(entry: Session) {
-    emit('glyph:archive-update', toPersistable(entry)).catch((err) =>
-      console.error('[glyph archive sync] emit update failed', err)
-    )
-  }
+  // above - can call them without TDZ issues.
+  // (Future pin / color sync would emit 'glyph:archive-update' here;
+  // restore the broadcaster when that work lands. Kept out of the
+  // current tree to keep noUnusedLocals clean.)
 
   useEffect(() => {
     const unlistens: UnlistenFn[] = []
@@ -19144,7 +21802,7 @@ function App() {
             return { ...m, shell: { ...m.shell, includeInPrompt: flipped } }
           })
           if (nextValue == null) return s
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph shell] toggle includeInPrompt', {
             messageId,
             includeInPrompt: nextValue,
@@ -19182,7 +21840,7 @@ function App() {
         if (next.length > HISTORY_MAX_PER_WORKSPACE) {
           next = next.slice(next.length - HISTORY_MAX_PER_WORKSPACE)
         }
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph history] append', {
           cwd,
           newLength: next.length,
@@ -19306,7 +21964,7 @@ function App() {
             promptParts.push('---')
           }
           promptParts.push('')
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph shell] prepend', {
             entries: blocks.length,
             totalBytes,
@@ -19317,7 +21975,7 @@ function App() {
       if (trimmedText) {
         promptParts.push(trimmedText)
       } else if (attachments.length > 0) {
-        promptParts.push('קבצים מצורפים:')
+        promptParts.push(i18n.t('chat:promptAttachmentsHeader'))
       }
       for (const a of attachments) {
         promptParts.push(`@${a.path}`)
@@ -19339,7 +21997,7 @@ function App() {
           // it fires on the first real user message regardless of prior
           // notices, AND it leaves manually-renamed sessions (`/rename`)
           // alone because their title no longer matches the pattern.
-          const titleIsDefault = /^שיחה \d+$/.test(s.title)
+          const titleIsDefault = /^(?:שיחה|Session) \d+$/.test(s.title)
           const candidate = text.slice(0, 30).trim() || attachments[0]?.name || ''
           // Stamp `consumedAt` on the shell entries that just rode along on
           // this prompt so subsequent turns don't re-attach them. Entries
@@ -19368,6 +22026,34 @@ function App() {
           }
         })
       )
+      // Phase 6b: gather image-kind attachment paths so the backend can
+      // base64-encode them as vision content blocks. Non-image attachments
+      // (videos, generic files) keep going through the @<path> text-ref
+      // path the prompt already includes. When vision is off in Settings,
+      // we pass an empty list and the backend short-circuits.
+      //
+      // Defense-in-depth double filter: `attachment.kind === 'image'` is
+      // the primary check, but we also re-verify the file extension is
+      // in the supported set (png/jpg/gif/webp). This catches the edge
+      // case where a clipboard paste with a misleading MIME got
+      // mis-tagged as kind='image' — without the ext check, those would
+      // hit the Rust encoder, fail with UnsupportedMime, and surface as
+      // a spurious rejection notice. The Rust side has the canonical
+      // check (vision::mime_for_ext); this is purely a UX guard.
+      const VISION_EXT_RE = /\.(png|jpe?g|gif|webp)$/i
+      const visionEnabled =
+        glyphSettings.harness?.imageVision?.enabled !== false
+      const imagePaths = visionEnabled
+        ? attachments
+            .filter((a) => a.kind === 'image' && VISION_EXT_RE.test(a.path))
+            .map((a) => a.path)
+        : []
+      if (imagePaths.length > 0) {
+        console.info('[vision wire] sending images', {
+          count: imagePaths.length,
+          paths: imagePaths,
+        })
+      }
       try {
         await invoke('start_session', {
           sessionUid: target.uid,
@@ -19384,6 +22070,7 @@ function App() {
           // (same as v0.3 behavior). For loaded sessions this is the
           // accountId stamped by save_sessions backstop.
           accountId: target.accountId ?? null,
+          imagePaths,
         })
       } catch (e) {
         const msg = String(e)
@@ -19406,6 +22093,7 @@ function App() {
   // Publish the freshest fireSend to the forward-reference declared higher
   // up the file. handleSlashAction's chat-prompt cases (/recap, /insights,
   // /review, /security-review, /compact) read .current at invocation time.
+  // eslint-disable-next-line react-hooks/refs -- justified: latest-ref publish for handleSlashAction's chat-prompt cases; reading .current at invocation time inside the user-action callback is the documented use of useRef.
   fireSendRef.current = fireSend
 
   // `!`-prefix shell dispatch. Runs the command in the workspace cwd via
@@ -19419,7 +22107,7 @@ function App() {
   const executeShellCommand = useCallback(
     async (sessionUid: string, rawCommand: string) => {
       const command = rawCommand.trim()
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph shell] dispatch', {
         sessionUid,
         commandLen: command.length,
@@ -19468,7 +22156,7 @@ function App() {
         )
       )
       try {
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph backend] invoke glyph_run_shell', {
           cwd,
           commandLen: command.length,
@@ -19483,7 +22171,7 @@ function App() {
           truncated_stdout: boolean
           truncated_stderr: boolean
         }>('glyph_run_shell', { cwd, command })
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph backend] invoke glyph_run_shell result', {
           exit_code: result.exit_code,
           duration_ms: result.duration_ms,
@@ -19519,7 +22207,7 @@ function App() {
           )
         )
       } catch (e) {
-        // eslint-disable-next-line no-console
+         
         console.error('[glyph shell] glyph_run_shell failed:', e)
         const errMsg = String(e)
         setSessions((prev) =>
@@ -19551,7 +22239,7 @@ function App() {
         )
       }
     },
-    [cwd]
+    [cwd, addNotice]
   )
 
   const handleSend = useCallback(
@@ -19682,7 +22370,7 @@ function App() {
         const windowAttention = document.hasFocus()
         const tabAttention = s.uid === activeUid
         const userIsWatching = windowAttention && tabAttention
-        // eslint-disable-next-line no-console
+         
         console.info('[glyph notify] streaming-done edge', {
           uid: s.uid,
           title: s.title,
@@ -19694,7 +22382,7 @@ function App() {
           // for silence on this tab; we honour that even for the unread
           // dot because the whole point is "don't bug me about this one".
           if (s.muted) {
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph notify] session is muted - skipping cues', { uid: s.uid })
             prevStreamingRef.current.set(s.uid, isStreaming)
             return
@@ -19718,15 +22406,15 @@ function App() {
                 new Notification(`Claude - ${s.title}`, {
                   body:
                     s.totalCost > 0
-                      ? `התשובה הגיעה. עלות מצטברת: $${s.totalCost.toFixed(4)}`
-                      : 'התשובה הגיעה.',
+                      ? i18n.t('chat:notifReplyWithCost', { cost: s.totalCost.toFixed(4) })
+                      : i18n.t('chat:notifReply'),
                   tag: `glyph-done-${s.uid}`,
                 })
               } else if (Notification.permission !== 'denied') {
                 Notification.requestPermission().catch(() => {})
               }
             } catch (e) {
-              // eslint-disable-next-line no-console
+               
               console.warn('[glyph notify] notification failed:', e)
             }
           }
@@ -19800,7 +22488,7 @@ function App() {
       // at whatever the placeholder rename set it to.
       titleGenGuard.current.add(s.uid)
       const sessionUid = s.uid
-      // eslint-disable-next-line no-console
+       
       console.info('[glyph title] generating AI title for session', {
         uid: sessionUid,
         userCount: userMsgs.length,
@@ -19821,7 +22509,7 @@ function App() {
       ].join('\n')
       ;(async () => {
         try {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph backend] invoke glyph_oneshot_prompt (for title)', { promptLen: prompt.length })
           // No cwd / model overrides - keep it cheap and fast. Uses
           // claude's default model (typically Sonnet) which is more than
@@ -19839,7 +22527,7 @@ function App() {
             .replace(/^["'`]+|["'`]+$/g, '')
             .replace(/[\r\n]+/g, ' ')
             .slice(0, 60)
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph title] AI title result', { uid: sessionUid, title: cleaned })
           if (!cleaned) return
           // Only apply if the user hasn't manually renamed in the meantime.
@@ -19849,7 +22537,7 @@ function App() {
             )
           )
         } catch (e) {
-          // eslint-disable-next-line no-console
+           
           console.error('[glyph title] generation failed:', e)
         }
       })()
@@ -19920,6 +22608,47 @@ function App() {
     glyphSettings,
     updateGlyphSettings,
   }
+
+  // Phase 4 + 5: derive the drift pill once per render so the JSX reads
+  // clean AND the show/hide observability hook below has a stable value
+  // to diff against. Ties on detectedAtMs (vanishingly rare but possible
+  // when two gaps are detected in the same ms tick) are broken by gap.id
+  // string compare — keeps the pill deterministic across renders so
+  // it doesn't flicker between two candidates.
+  const driftPill = useMemo<{ name: string; kind: GapKind } | null>(() => {
+    if (glyphSettings.harness?.drift?.banner === false) return null
+    const news = featureGaps.filter((g) => g.status === 'new')
+    if (news.length === 0) return null
+    const latest = news.reduce((acc, g) => {
+      if (g.detectedAtMs > acc.detectedAtMs) return g
+      if (g.detectedAtMs === acc.detectedAtMs && g.id > acc.id) return g
+      return acc
+    }, news[0])
+    return { name: latest.name, kind: latest.kind }
+  }, [featureGaps, glyphSettings.harness?.drift?.banner])
+
+  // Phase 5: observability sweep — log every pill visibility transition
+  // so a "why did the pill flicker?" question is answerable from the
+  // console. Refs hold the previous value so the effect only fires on
+  // actual changes, not on every render.
+  const prevDriftPillRef = useRef<{ name: string; kind: GapKind } | null>(null)
+  useEffect(() => {
+    const prev = prevDriftPillRef.current
+    if (!prev && driftPill) {
+      console.info('[drift banner] show', {
+        name: driftPill.name,
+        kind: driftPill.kind,
+      })
+    } else if (prev && !driftPill) {
+      console.info('[drift banner] hide')
+    } else if (prev && driftPill && prev.name !== driftPill.name) {
+      console.info('[drift banner] switch', {
+        from: prev.name,
+        to: driftPill.name,
+      })
+    }
+    prevDriftPillRef.current = driftPill
+  }, [driftPill])
 
   return (
     <div className="h-full bg-surface-1 text-fg-1 flex flex-col">
@@ -20005,6 +22734,12 @@ function App() {
           })
           updateGlyphSettings({ language: choice })
         }}
+        driftPill={driftPill}
+        onOpenClaudeCoverage={() => {
+          console.info('[drift pill] open settings claudeCoverage')
+          setSettingsInitialCategory('claudeCoverage')
+          setShowSettings(true)
+        }}
       />
       <TabStrip
         sessions={tabSessions}
@@ -20050,7 +22785,7 @@ function App() {
                   const result = await openFileDialog({
                     multiple: false,
                     directory: true,
-                    title: 'בחר תיקיית עבודה',
+                    title: i18n.t('chat:dialogs.pickWorkspace'),
                   })
                   if (typeof result === 'string' && result) {
                     console.info('[glyph tabstrip] set workspace for tab', {
@@ -20093,7 +22828,7 @@ function App() {
               action: () => {
                 const dup: Session = {
                   ...newSession(sessionCounter.current + 1),
-                  title: `${target.title} (עותק)`,
+                  title: `${target.title} (${i18n.t('chrome:menus.duplicateSuffix')})`,
                   selectedModel: target.selectedModel,
                   permissionMode: target.permissionMode,
                   effort: target.effort,
@@ -20111,6 +22846,57 @@ function App() {
                 setActiveUid(dup.uid)
               },
             },
+            ...(() => {
+              // Step 3b+: surface Split actions on the tab-strip context
+              // menu so users discover the feature where they already
+              // right-click. The workspace-pill menu still works for
+              // splitting a *non-primary* pane (different surface in a
+              // multi-pane tab). uid here is always the tab's primary,
+              // so we pass it explicitly to splitActivePane so the right
+              // tab is split even if the right-clicked tab isn't the
+              // currently active one.
+              const targetTab = tabs.find((t) => t.id === uid)
+              const targetTabDepth = targetTab
+                ? layoutDepth(targetTab.layout)
+                : 0
+              const canSplit =
+                !!targetTab && targetTabDepth < MAX_LAYOUT_DEPTH
+              const depthHint = canSplit
+                ? undefined
+                : i18n.t('chrome:menus.splitDepthCapHint')
+              const splitItems: ContextMenuItem[] = [
+                { kind: 'separator' },
+                {
+                  id: 'split-right',
+                  label: i18n.t('chrome:menus.splitRight'),
+                  enabled: canSplit,
+                  title: depthHint,
+                  action: () => splitActivePane('row', 'after', uid),
+                },
+                {
+                  id: 'split-left',
+                  label: i18n.t('chrome:menus.splitLeft'),
+                  enabled: canSplit,
+                  title: depthHint,
+                  action: () => splitActivePane('row', 'before', uid),
+                },
+                {
+                  id: 'split-down',
+                  label: i18n.t('chrome:menus.splitDown'),
+                  enabled: canSplit,
+                  title: depthHint,
+                  action: () => splitActivePane('col', 'after', uid),
+                },
+                {
+                  id: 'split-up',
+                  label: i18n.t('chrome:menus.splitUp'),
+                  enabled: canSplit,
+                  title: depthHint,
+                  action: () => splitActivePane('col', 'before', uid),
+                },
+              ]
+              return splitItems
+            })(),
             { kind: 'separator' },
             {
               id: 'close-others',
@@ -20136,13 +22922,13 @@ function App() {
                 // being closed so no orphan token spend leaks past.
                 for (const s of toClose) {
                   if (s.isStreaming) {
-                    // eslint-disable-next-line no-console
+                     
                     console.info('[panes close] cancel mid-stream subprocess', {
                       uid: s.uid,
                     })
                     invoke('cancel_session', { sessionUid: s.uid }).catch(
                       (e) =>
-                        // eslint-disable-next-line no-console
+                         
                         console.warn('[panes close] cancel_session failed', {
                           uid: s.uid,
                           e,
@@ -20204,13 +22990,13 @@ function App() {
                 )
                 for (const s of toClose) {
                   if (s.isStreaming) {
-                    // eslint-disable-next-line no-console
+                     
                     console.info('[panes close] cancel mid-stream subprocess', {
                       uid: s.uid,
                     })
                     invoke('cancel_session', { sessionUid: s.uid }).catch(
                       (e) =>
-                        // eslint-disable-next-line no-console
+                         
                         console.warn('[panes close] cancel_session failed', {
                           uid: s.uid,
                           e,
@@ -20260,13 +23046,13 @@ function App() {
           openContextMenu(e, items, 'tabstrip')
         }}
         onStartRename={(uid) => {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph tabstrip] start inline rename', { uid })
           setActiveUid(uid)
           setTabRenamingUid(uid)
         }}
         onCommitRename={(uid, next) => {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph tabstrip] commit rename', { uid, next })
           setSessions((prev) =>
             prev.map((s) =>
@@ -20276,12 +23062,12 @@ function App() {
           setTabRenamingUid(null)
         }}
         onCancelRename={() => {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph tabstrip] cancel rename')
           setTabRenamingUid(null)
         }}
         onDragOut={(uid, screenPos) => {
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph tabstrip] drag-out triggered', { uid, screenPos })
           const target = sessions.find((s) => s.uid === uid)
           if (target) popOutSession(target, screenPos)
@@ -20292,7 +23078,7 @@ function App() {
           // sessions array map: index 0 == visually-rightmost. Dropping
           // source onto target should put source at target's index and
           // shift the displaced tabs.
-          // eslint-disable-next-line no-console
+           
           console.info('[glyph tabstrip] reorder', { sourceUid, targetUid })
           if (sourceUid === targetUid) return
           setSessions((prev) => {
@@ -20307,9 +23093,6 @@ function App() {
           })
         }}
       />
-      {active?.permissionMode === 'bypassPermissions' && (
-        <BypassBanner onRevert={() => handlePermissionChange('default')} />
-      )}
       <div className="flex-1 flex overflow-hidden">
         {/* Sidebar wrapper. Always mounted; width animates between 0 and
             SIDEBAR_CSS_WIDTH via CSS transition. The Rust task that drives
@@ -20445,6 +23228,7 @@ function App() {
                             e,
                           )
                         }
+                        // eslint-disable-next-line react-hooks/refs -- justified: called from an async onClick handler, not during render; finalizeOpenArchived mutates sessionCounter.current internally which is the intended use of useRef.
                         finalizeOpenArchived(
                           crossAccountResume.entryUid,
                           crossAccountResume.archivedAcctId,
@@ -20604,8 +23388,8 @@ function App() {
         if (quickPicker === 'model') {
           return (
             <QuickPicker
-              title="מודל"
-              options={MODEL_CHOICES.map((c) => ({
+              title={tr('modals:quickPicker.modelTitle')}
+              options={modelChoices().map((c) => ({
                 value: c.value,
                 label: c.label,
               }))}
@@ -20621,8 +23405,8 @@ function App() {
         if (quickPicker === 'effort') {
           return (
             <QuickPicker
-              title="מאמץ"
-              options={EFFORT_CHOICES.map((c) => ({
+              title={tr('modals:quickPicker.effortTitle')}
+              options={effortChoices().map((c) => ({
                 value: c.value ?? '',
                 label: c.label,
               }))}
@@ -20638,8 +23422,8 @@ function App() {
         if (quickPicker === 'permissions') {
           return (
             <QuickPicker
-              title="מצב הרשאות"
-              options={PERMISSION_CHOICES.map((c) => ({
+              title={tr('modals:quickPicker.permissionsTitle')}
+              options={permissionChoices().map((c) => ({
                 value: c.value,
                 label: `${c.icon} ${c.label}`,
                 description: c.description,
@@ -20706,7 +23490,7 @@ function App() {
           // literal so Anthropic terminology matches the CLI exactly.
           modelOptions={[
             { value: 'inherit', label: tr('settings:sessionModels.inherit') },
-            ...MODEL_CHOICES.map((c) =>
+            ...modelChoices().map((c) =>
               c.value === ''
                 ? { value: c.value, label: tr('settings:sessionModels.systemDefault') }
                 : { value: c.value, label: c.label }
@@ -20758,6 +23542,31 @@ function App() {
               alert(`Import from URL failed: ${e.message ?? e}`)
             })
           }}
+          featureGaps={featureGaps}
+          onSetGapStatus={async (gapId, status) => {
+            try {
+              await invoke('glyph_set_gap_status', { gapId, status })
+              setFeatureGaps((prev) =>
+                prev.map((g) => (g.id === gapId ? { ...g, status } : g))
+              )
+            } catch (e) {
+              console.error('[drift gaps] set_status failed', { gapId, status, e })
+            }
+          }}
+          onDismissAllGaps={async () => {
+            try {
+              const flipped = await invoke<number>('glyph_dismiss_all_gaps')
+              console.info('[drift gaps] dismiss_all flipped', { flipped })
+              setFeatureGaps((prev) =>
+                prev.map((g) =>
+                  g.status === 'new' ? { ...g, status: 'acknowledged' } : g
+                )
+              )
+            } catch (e) {
+              console.error('[drift gaps] dismiss_all failed', e)
+            }
+          }}
+          claudeVersionInfo={claudeVersionInfo}
         />
       )}
       {themeEditorState && (
@@ -20828,16 +23637,15 @@ function App() {
       )}
       {themePickerOpen && (
         <QuickPicker
-          title="ערכת נושא · /theme"
+          title={tr('modals:quickPicker.themeTitle')}
           options={[
             // Sentinel for OS-pref following. Distinct from any themeId so
             // the picker's `current` resolution can tell "user wants auto"
             // from "user picked a specific theme."
             {
               value: '__auto__',
-              label: '⚙ אוטומטי',
-              description:
-                'Follows your system preference. Switches live when the OS theme changes.',
+              label: tr('modals:quickPicker.themeAutoLabel'),
+              description: tr('modals:quickPicker.themeAutoDescription'),
             },
             // PR1a polish: labels resolved via i18n at render time.
             // The `tr` from useTranslation is multi-namespace and its
@@ -20915,7 +23723,7 @@ function App() {
           current={active.title}
           onSubmit={(next) => {
             const targetUid = active.uid
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph rename] applying', { uid: targetUid, from: active.title, to: next })
             setSessions((prev) =>
               prev.map((s) =>
@@ -20931,7 +23739,7 @@ function App() {
         <HooksModal
           claudeHome={claudeHome}
           onOpenSettings={(path) => {
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph hooks] opening settings.json viewer', { path })
             setHooksModalOpen(false)
             setViewerState({ path, edit: true })
@@ -20944,13 +23752,13 @@ function App() {
           claudeHome={claudeHome}
           liveAgents={globalInventory.agents}
           onOpenFile={(path) => {
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph agents-editor] opening agent file', { path })
             setAgentsEditorOpen(false)
             setViewerState({ path, edit: true })
           }}
           onCreateNew={() => {
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph agents] launching CreateAgentModal')
             setAgentsEditorOpen(false)
             setCreateAgentOpen(true)
@@ -20963,16 +23771,12 @@ function App() {
           claudeHome={claudeHome}
           onCreated={(path) => {
             const sessionUid = active.uid
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph agent-create] created', { path })
             setCreateAgentOpen(false)
             addNotice(
               sessionUid,
-              [
-                `✓ סוכן חדש נוצר: ${path}`,
-                ``,
-                `claude טוען סוכנים בתחילת השיחה. כדי שהסוכן החדש יופיע בפלטה, התחל שיחה חדשה (טאב חדש) או הרץ /clear בטאב הנוכחי.`,
-              ].join('\n')
+              i18n.t('chrome:notices2.agentCreated', { path })
             )
             setViewerState({ path, edit: true })
           }}
@@ -20983,7 +23787,7 @@ function App() {
         <SkillsEditorModal
           claudeHome={claudeHome}
           onOpenFile={(path) => {
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph skills-editor] opening skill file', { path })
             setSkillsEditorOpen(false)
             setViewerState({ path, edit: true })
@@ -20995,16 +23799,16 @@ function App() {
         <PluginsModal
           claudeHome={claudeHome}
           onOpenFile={(path) => {
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph plugin] opening plugin file', { path })
             setPluginsModalOpen(false)
             setViewerState({ path, edit: true })
           }}
           onRevealFolder={(path) => {
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph plugin] reveal folder in OS', { path })
             invoke('reveal_in_file_manager', { path, select: false }).catch((e) => {
-              // eslint-disable-next-line no-console
+               
               console.error('[glyph plugin] reveal_in_file_manager failed:', e)
             })
           }}
@@ -21015,7 +23819,7 @@ function App() {
         <ResumePickerModal
           archived={archivedSessions}
           onResume={(entry) => {
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph resume] applying', {
               uid: entry.uid,
               claudeSessionId: entry.claudeSessionId,
@@ -21054,16 +23858,16 @@ function App() {
             setResumePickerOpen(false)
             addNotice(
               fresh.uid,
-              `↻ שיחה משוחזרת. ההודעה הבאה תמשיך מהנקודה הזו (--resume ${entry.claudeSessionId?.slice(0, 8) ?? '-'}).`
+              i18n.t('chrome:notices2.resumeReplayed', { shortId: entry.claudeSessionId?.slice(0, 8) ?? '-' })
             )
           }}
           onForget={(uid) => {
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph resume] forgetting archived entry', { uid })
             setArchivedSessions((arch) => arch.filter((a) => a.uid !== uid))
           }}
           onResumeClaude={(entry) => {
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph resume] applying claude-native', {
               sessionId: entry.sessionId,
               cwd: entry.cwd,
@@ -21085,12 +23889,7 @@ function App() {
             setResumePickerOpen(false)
             addNotice(
               fresh.uid,
-              [
-                `↻ ממשיכים סשן של claude (${entry.sessionId?.slice(0, 8) ?? '-'}).`,
-                ``,
-                `Glyph לא ראה את ההודעות הקודמות, אז הן לא יוצגו כאן.`,
-                `אבל claude זוכר את ההקשר - שלח הודעה ותראה שהיא בונה על מה שכבר נאמר.`,
-              ].join('\n')
+              i18n.t('chrome:notices2.resumeClaudeNative', { shortId: entry.sessionId?.slice(0, 8) ?? '-' })
             )
           }}
           onClose={() => setResumePickerOpen(false)}
@@ -21101,12 +23900,12 @@ function App() {
           cwd={cwd}
           onCheckout={(branch) => {
             const sessionUid = active.uid
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph branch] onCheckout dispatched', { branch })
             setBranchPickerOpen(false)
             ;(async () => {
               try {
-                // eslint-disable-next-line no-console
+                 
                 console.info('[glyph backend] invoke glyph_git_checkout', { cwd, branch })
                 const result = await invoke<{
                   stdout: string
@@ -21114,7 +23913,7 @@ function App() {
                   exit_code: number
                   command: string
                 }>('glyph_git_checkout', { cwd, branch })
-                // eslint-disable-next-line no-console
+                 
                 console.info('[glyph backend] glyph_git_checkout result', {
                   exit_code: result.exit_code,
                   stdout_len: result.stdout.length,
@@ -21149,7 +23948,7 @@ function App() {
                   )
                 )
               } catch (e) {
-                // eslint-disable-next-line no-console
+                 
                 console.error('[glyph branch] glyph_git_checkout failed:', e)
                 addNotice(sessionUid, i18n.t('chrome:notices.branchCheckoutFailed', { error: String(e) }))
               }
@@ -21163,7 +23962,7 @@ function App() {
           current={active.goal}
           onSubmit={(next) => {
             const targetUid = active.uid
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph goal] applying', { uid: targetUid, from: active.goal, to: next })
             setSessions((prev) =>
               prev.map((s) => (s.uid === targetUid ? { ...s, goal: next } : s))
@@ -21274,7 +24073,7 @@ function App() {
             // commands / unknown built-ins.
             const handled = handleSlashAction(item.value, '')
             if (!handled && active) {
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph cmdk] not handled locally - forwarding to claude as /cmd', {
                 value: item.value,
               })
@@ -21311,14 +24110,14 @@ function App() {
           onPick={(item) => {
             setSessionSwitcherOpen(false)
             if (item.kind === 'open') {
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph cmdp] jumping to open tab', { uid: item.uid })
               setActiveUid(item.uid)
               return
             }
             // Archived → reopen exactly like Ctrl+Shift+T, but for the
             // specific entry the user chose.
-            // eslint-disable-next-line no-console
+             
             console.info('[glyph cmdp] reopening archived', {
               uid: item.uid,
               title: item.title,
@@ -21357,10 +24156,10 @@ function App() {
         if (!target) return null
         return (
           <ColorPickerModal
-            title={`צבע השיחה - ${target.title}`}
+            title={i18n.t('modals:colorPicker.tabColorTitle', { title: target.title })}
             current={target.color ?? null}
             onSelect={(color) => {
-              // eslint-disable-next-line no-console
+               
               console.info('[glyph tabstrip] applying color', { uid: target.uid, color })
               setSessions((prev) =>
                 prev.map((s) => (s.uid === target.uid ? { ...s, color } : s))

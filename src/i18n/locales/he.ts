@@ -53,6 +53,12 @@ const he = {
       languageHebrew: 'עברית',
       languageTitle: 'שפה · {{current}} · קליק להחלפה, קליק ימני לתפריט',
       languageAriaLabel: 'שפה: {{current}}',
+      // Phase 4 drift pill. Visible only when a `new` gap exists AND
+      // the banner setting is on. Names the most recent gap (Outsider
+      // critique in the master plan: counter is meaningless).
+      driftPillLabel: '{{name}}',
+      driftPillTitle: 'Claude הוסיף {{kind}}: {{name}} · לחץ כדי לראות',
+      driftPillAria: 'חדש מ-Claude: {{kind}} בשם {{name}}',
     },
     tabs: {
       newTab: '+ שיחה חדשה',
@@ -61,6 +67,7 @@ const he = {
       mutedAria: 'מושתק',
       newReplyTitle: 'תגובה חדשה',
       mutedTitle: 'השיחה הזו מושתקת',
+      defaultTitle: 'שיחה {{n}}',
     },
     notices: {
       cantPopOutLast:
@@ -97,7 +104,7 @@ const he = {
       intro: 'סמן את הרכיבים שברצונך להציג בשורת המצב העליונה. השינויים חלים מיד ונשמרים אוטומטית.',
       showGitBranch: 'ענף Git',
       showContext: 'מד חלון ההקשר',
-      showRateLimits: 'מגבלות שימוש (5ש׳ · 7י)',
+      showRateLimits: 'מגבלות שימוש (5 שעות · 7 ימים)',
       showModel: 'מודל פעיל',
       showTokens: 'מונה טוקנים',
       showCost: 'עלות מצטברת',
@@ -117,6 +124,8 @@ const he = {
       mute: '🔕 השתק',
       unmute: '🔔 בטל השתקה',
       duplicateSession: 'שכפל שיחה',
+      // סיומת לכותרת של שיחה משוכפלת, למשל "שיחה 3 (עותק)".
+      duplicateSuffix: 'עותק',
       setTabWorkspace: 'הגדר סביבת עבודה לטאב הזה…',
       setTabWorkspaceWithCurrent: 'סביבת עבודה: {{name}} (שינוי…)',
       closeOthers: 'סגור שיחות אחרות',
@@ -158,6 +167,62 @@ const he = {
       madeBy: 'מאת kritix.io',
       madeByTitle: 'פתח את kritix.io',
     },
+    // External shortcuts catalog (chrome-level since these are surfaced
+    // via the slash palette / browser-open notice). Keyed by command id
+    // to match EXTERNAL_SHORTCUTS in App.tsx.
+    externalShortcuts: {
+      upgrade: 'שדרוג Claude',
+      privacySettings: 'הגדרות פרטיות של Claude',
+      desktop: 'הורדת Claude למחשב',
+      mobile: 'הורדת Claude לנייד',
+      chrome: 'התקנת Claude ב-Chrome',
+      radio: 'Claude FM (lo-fi radio)',
+      stickers: 'הזמנת מדבקות Claude Code',
+      passes: 'שיתוף שבוע חינם של Claude Code',
+    },
+    // Notices that need extra interpolation slots beyond the existing
+    // chrome:notices namespace.
+    notices2: {
+      externalNotLinked: '/{{cmd}} ({{label}}) מזוהה אבל עדיין לא מקושר ב-Glyph.\n\nכדי להשתמש בפקודה כרגע, הרץ בטרמינל: claude /{{cmd}}\n\n(כשאמת את ה-URL הרשמי של הפקודה, הוסף אותו ל-EXTERNAL_SHORTCUTS ב-App.tsx.)',
+      reviewDiffFailed: '/{{cmd}} נכשל בעת קריאת git diff (exit {{exit}}): {{stderr}}',
+      addDirAdded: '📁 התיקייה נוספה להרשאות הקריאה של קלוד עבור השיחה הזו: {{path}}\n\nהיא תועבר ל-claude כ-`--add-dir` בהודעה הבאה.',
+      backgroundExplainer: '🌙 Glyph כבר עובדת ברקע אוטומטית.\n\n{{statusLine}}\n\nשווה לדעת:\n  • לחיצה ימנית על טאב → "השתק" כדי לבטל את ההתראות לסשן ספציפי.\n  • נקודה כחולה על טאב מסמנת "תגובה הגיעה ולא קראת אותה עדיין".\n  • Ctrl+Tab כדי לעבור בין סשנים במהירות.',
+      backgroundStatusStreaming: 'הסשן הזה כרגע בזרם תגובה - אפשר לעבור לטאב אחר, הוא ימשיך לרוץ. כשהתגובה תושלם תקבל התראה.',
+      backgroundStatusIdle: 'כשתשלח הודעה ותעבור לטאב אחר, הסשן ימשיך לרוץ ברקע ותקבל התראה כשתגובה תגיע.',
+      contextHeader: 'שימוש בהקשר · {{title}}',
+      contextMessages: 'הודעות בשיחה:        {{count}}',
+      contextTokens: 'טוקנים סה״כ:         {{tokens}} ({{tokensFull}})',
+      contextInput: '  • קלט:             {{tokens}}',
+      contextOutput: '  • פלט:             {{tokens}}',
+      contextCacheRead: '  • קריאה ממטמון:    {{tokens}}',
+      contextCacheWrite: '  • כתיבה למטמון:    {{tokens}}',
+      contextCost: 'עלות מצטברת:        ${{cost}}',
+      contextModel: 'מודל פעיל:           {{model}}',
+      contextMode: 'מצב:                 {{value}}',
+      contextModeStreaming: 'בזרימה',
+      contextModeIdle: 'סרק',
+      contextModeSession: 'סשן {{id}}',
+      contextPerm: 'מצב הרשאות:          {{mode}}',
+      contextEffort: 'מאמץ:                {{effort}}',
+      contextAgent: 'סוכן פעיל:           {{name}}',
+      contextAgentPinned: ' (נעוץ)',
+      contextDuration: 'זמן בזרם הנוכחי:     {{label}}',
+      contextDurationSeconds: '{{n}} שניות',
+      contextDurationMinutes: '{{n}} דקות',
+      mcpEmpty: '/mcp: אין שרתי MCP מוגדרים בשום מקור.\n\nמקורות שנבדקו:\n  • {{mcpJsonPath}}\n  • {{settingsPath}} → enabledMcpjsonServers / allowedMcpServers / pluginConfigs\n\nכדי להוסיף שרת ל-workspace, צור .mcp.json בתיקייה עם:\n{ "mcpServers": { "my-server": { "command": "...", "args": [] } } }',
+      mcpEmptyNoWorkspace: '(אין workspace) /.mcp.json',
+      mcpHeader: '/mcp: {{count}} שרתים בכל המקורות:',
+      mcpFooter: 'הפעל /config כדי לערוך הגדרות, או ערוך .mcp.json ידנית עבור הגדרות workspace.',
+      mcpSectionWorkspace: '📁 Workspace .mcp.json:',
+      mcpSectionEnabled: '✓ אושרו למשתמש (enabledMcpjsonServers):',
+      mcpSectionDisabled: '✗ נדחו (disabledMcpjsonServers):',
+      mcpSectionEnterprise: '🏢 Enterprise (allowedMcpServers):',
+      mcpSectionPlugin: '🧩 פר-פלאגין (pluginConfigs):',
+      resumeEmpty: '/resume: עדיין אין שיחות סגורות בארכיון.\n\nשיחות נארכבות אוטומטית כשסוגרים טאב שיש לו היסטוריה של claude.\nסגור את הטאב הנוכחי אחרי שהשיחה התקדמה, ואז /resume יראה אותה כאן.',
+      resumeReplayed: '↻ שיחה משוחזרת. ההודעה הבאה תמשיך מהנקודה הזו (--resume {{shortId}}).',
+      resumeClaudeNative: '↻ ממשיכים סשן של claude ({{shortId}}).\n\nGlyph לא ראה את ההודעות הקודמות, אז הן לא יוצגו כאן.\nאבל claude זוכר את ההקשר - שלח הודעה ותראה שהיא בונה על מה שכבר נאמר.',
+      agentCreated: '✓ סוכן חדש נוצר: {{path}}\n\nclaude טוען סוכנים בתחילת השיחה. כדי שהסוכן החדש יופיע בפלטה, התחל שיחה חדשה (טאב חדש) או הרץ /clear בטאב הנוכחי.',
+    },
     sidebar: {
       title: 'היסטוריה',
       closeTitle: 'סגור',
@@ -191,6 +256,9 @@ const he = {
   },
 
   chat: {
+    // Used by fromPersisted as a default tab title when an older session
+    // file is missing the title field. New sessions get tabs.defaultTitle.
+    defaultTitleFallback: 'שיחה',
     empty: {
       title: 'שלום! זוהי שיחה חדשה.',
       body: 'כתוב הודעה, הדבק תמונה, או צרף קובץ עם 📎. אפשר גם ללחוץ על קובץ בסרגל הצד כדי להוסיף אותו להודעה.',
@@ -259,6 +327,11 @@ const he = {
       permPlan: 'מצב תכנון (Plan mode)',
       permAuto: 'מצב אוטומטי (Auto mode)',
       permBypass: 'עקיפת אישורים (Bypass permissions)',
+      permAskDesc: 'אישור לכל פעולה (חוסם כלים ב--print)',
+      permAcceptEditsDesc: 'עריכות וכלי קריאה אוטומטית',
+      permPlanDesc: 'תכנון בלבד, ללא ביצוע',
+      permAutoDesc: 'Claude בוחר את ההרשאות המתאימות לכל משימה',
+      permBypassDesc: 'ביצוע כל הפעולות ללא אישור',
       clearAgent: 'נקה סוכן',
       usageTitle: 'שימוש בשיחה עד כה (טוקנים · עלות)',
     },
@@ -272,6 +345,107 @@ const he = {
       switchTo: 'החלף ל-{{label}}',
       newTabWith: 'פתח טאב חדש עם {{label}}',
     },
+    // UserBubble: queued-message indicator + actions.
+    bubble: {
+      queued: 'ממתין בתור',
+      sendNow: 'שלח עכשיו',
+      sendNowTitle: 'עצור את התשובה הנוכחית ושלח הודעה זו עכשיו',
+      removeFromQueue: 'הסר מהתור',
+      attachmentRemoveAria: 'הסר קובץ מצורף',
+    },
+    // ThinkingBubble: extended-thinking summary + redacted variant.
+    thinking: {
+      label: 'חשיבה',
+      labelRedacted: 'חשיבה (מקוצרת)',
+      redactedPreview: '(תוכן החשיבה אינו חשוף במצב זה)',
+      matchesTitle: '{{count}} תוצאות חיפוש בתוך החשיבה',
+      redactedPlain: 'Claude ביצע חשיבה מורחבת לפני שענה על שאלה זו, אבל Glyph מריץ את Claude במצב סקריפט שבו תוכן החשיבה אינו נחשף. רק חתימה מוצפנת הגיעה ל-Glyph, ולכן לא ניתן להציג כאן את החשיבה עצמה.',
+      redactedWhyToggle: 'הסבר טכני',
+      redactedBody1Prefix: 'ה-CLI של Claude מוחק את בלוק תוכן החשיבה בהרצה עם',
+      redactedBody1Suffix: '. גם --include-partial-messages לא חושף את התוכן (אומת אמפירית). המחיקה נאכפת בצד ה-CLI, לא ב-Glyph.',
+      redactedBody2: 'חשיבה גלויה זמינה רק במצב טרמינל אינטראקטיבי, ש-Glyph במכוון לא משתמש בו עבור צ׳אט. בקשה לפיצ׳ר לחשיפת חשיבה גלויה ב-stream-json נפתחה מול Anthropic.',
+    },
+    // ToolBubble: hidden match indicator on tool input/output search hits.
+    tool: {
+      hiddenMatchesTitle: '{{count}} תוצאות חיפוש בקלט/פלט של הכלי',
+    },
+    // DiffBubble: header + empty + truncation states.
+    diff: {
+      noChanges: 'אין שינויים',
+      copyAll: 'העתק',
+      copyAllTitle: 'העתק את כל הפלט',
+      truncatedNote: '… ({{count}} שורות נוספות חתוכות - לחץ "העתק" לפלט המלא)',
+      emptyClean: 'אין שינויים לא מקומיים בעץ העבודה.',
+      emptyFailed: 'הפקודה נכשלה - בדוק את שורת הסטטוס.',
+    },
+    // ShellBubble: `!`-prefixed shell exec output card.
+    shell: {
+      sentToClaude: '✓ נשלח לקלוד',
+      sentToClaudeTitle: 'נשלח לקלוד בשעה {{time}}',
+      sendToClaude: 'שלח לקלוד',
+      copyAll: 'העתק',
+      copyAllTitle: 'העתק את כל הפלט',
+      truncatedNote: '… ({{count}} שורות נוספות חתוכות - לחץ "העתק" לפלט המלא)',
+      backendTruncated: '⚠ הפלט המקורי קוצץ ב-backend ל-256 KiB כדי להגן על הזיכרון. הצגנו את הסוף.',
+      emptyClean: 'הפקודה רצה בהצלחה ולא הדפיסה דבר.',
+      emptyExit: 'הפקודה הסתיימה עם exit {{code}} ללא פלט.',
+    },
+    // ShellQueueChip: pending `!`-output queue that will ride along with
+    // the next claude prompt.
+    shellQueue: {
+      hideList: 'הסתר רשימה',
+      showList: 'הצג את הפלטים שיישלחו',
+      countSuffix: 'פלטי shell יישלחו עם ההודעה הבאה',
+      clearAll: 'ניקוי הכול',
+      dropTitle: 'הסר פלט זה מההודעה הבאה',
+      dropAria: 'הסר את הפלט הזה מההודעה הבאה',
+    },
+    // Composer: jump-to-bottom button shown over the transcript.
+    transcript: {
+      jumpToBottomTitle: 'קפוץ לסוף השיחה',
+      jumpToBottomAria: 'קפוץ להודעה האחרונה',
+      newMessagesPill: '↓ הצג הודעות חדשות',
+    },
+    // In-chat thinking bubble shown while Claude is generating a response
+    // but hasn't emitted visible text/tool output yet (e.g. right after the
+    // user sends, or right after they submit an AskUserQuestion). Separate
+    // namespace from `thinking` above, which labels the redacted reasoning
+    // bubble.
+    thinkingStatus: {
+      label: 'Claude חושב…',
+      // ש׳ in Hebrew abbreviates שעות (hours), not שניות (seconds). The
+      // standard abbreviation for seconds is שנ׳. The counter ticks in
+      // single digits up to a few minutes, so compactness matters.
+      elapsed: '{{seconds}}שנ׳',
+    },
+    // History search modal.
+    historySearch: {
+      header: 'חיפוש בהיסטוריה',
+      hint: '↑↓ נווט · Enter בחר · Esc סגור',
+      placeholder: 'הקלד טקסט לסינון…',
+      emptyHistory: 'אין היסטוריה עדיין - שלח כמה הודעות וחזור.',
+      emptyMatch: 'אין התאמות לחיפוש.',
+    },
+    // @-mention file picker hint footer.
+    atPalette: {
+      noWorkspace: 'אין קבצים באינדקס - בחר תיקיית עבודה כדי לאפשר חיפוש @.',
+      noMatch: 'אין התאמה.',
+      truncatedNote: '⚠ האינדקס קוצץ ל-{{shown}} מתוך ~{{total}} קבצים. צמצם את החיפוש לתוצאות מדויקות יותר.',
+    },
+    // OS file dialog titles used by the composer + add-dir flow.
+    dialogs: {
+      pickAttachment: 'בחר קובץ להוספה',
+      pickWorkspace: 'בחר תיקיית עבודה',
+      pickAddDir: 'בחר תיקייה להוסיף לקלוד',
+    },
+    // Confirmation prompt shown before sending a skill while a session
+    // agent with restricted tools is active.
+    agentSkillWarning: 'הסוכן הפעיל ({{agent}}) משתמש במודל / כלים מצומצמים. המיומנות "{{command}}" עלולה לא לעבוד כמצופה.\n\nלחץ "ביטול" כדי להוריד את הסוכן ולנסות שוב, או "אישור" כדי לשלוח בכל זאת.',
+    // Used by fireSend when the user sent attachments without text.
+    promptAttachmentsHeader: 'קבצים מצורפים:',
+    // Notification body when streaming finishes while Glyph is unfocused.
+    notifReply: 'התשובה הגיעה.',
+    notifReplyWithCost: 'התשובה הגיעה. עלות מצטברת: ${{cost}}',
   },
 
   settings: {
@@ -292,6 +466,7 @@ const he = {
       keybindings: { label: 'מקשי קיצור', hint: 'תצוגה בלבד של קיצורי המקשים' },
       diagnostics: { label: 'אבחון', hint: 'מיקום הקובץ, איפוס, גרסת סכמה' },
       privacy: { label: 'פרטיות ועדכונים', hint: 'עדכונים אוטומטיים, דיווחי קריסה, שימוש אנונימי' },
+      claudeCoverage: { label: 'כיסוי Claude', hint: 'תכונות ניסיוניות של פענוח אירועי stream-json' },
       accounts: { label: 'חשבונות', hint: 'ניהול כמה חשבונות Claude בו-זמנית' },
     },
     language: {
@@ -328,11 +503,36 @@ const he = {
       rescueTitle: 'נעלת את עצמך?',
       rescueBody:
         'אם בחרת ערך לא קריא (למשל ניגודיות נמוכה מדי) שהופך את Glyph לבלתי שמיש, אפשר להפעיל את Glyph מטרמינל עם דגל ההצלה. הקובץ הנוכחי יישמר כגיבוי מתוארך ו-Glyph ייטען עם ברירות המחדל.',
+      bugBundle: {
+        title: 'חבילת דיווח באג',
+        body: 'סיכום עמוד אחד של גרסת Glyph, מערכת ההפעלה וה-Claude CLI שלך — עם נתיבים מוחלטים, מפתחות API וטוקני Bearer מצונזרים. צור, סקור, ואז העתק או פתח GitHub issue ממולא מראש. שום דבר לא יוצא מהמחשב שלך עד שתלחץ על Submit ב-GitHub.',
+        generate: 'צור חבילה',
+        regenerate: 'צור מחדש',
+        generating: 'יוצר…',
+        copy: 'העתק ללוח',
+        copied: '✓ הועתק',
+        openIssueDraft: 'פתח issue draft ב-GitHub',
+      },
     },
     privacySection: {
       title: 'פרטיות ועדכונים',
       subtitle:
         'Glyph שומר הכל מקומית כברירת מחדל. שום דבר מהפרומפטים, השיחות או הקבצים שלך לא יוצא מהמחשב הזה אלא אם תפעיל אפשרות כאן.',
+      controlsHeading: 'בקרות',
+      checkNow: {
+        idle: 'בדוק עכשיו',
+        busy: 'בודק…',
+        error: 'לא ניתן לבדוק עדכונים: {{error}}',
+      },
+      updateBanner: {
+        title: 'עדכון זמין · v{{version}}',
+        current: 'כרגע מותקנת v{{current}}.',
+        installNow: 'התקן עכשיו',
+        installing: 'מתקין… Glyph יופעל מחדש.',
+        disabledByPolicy:
+          'התקנה אוטומטית מושבתת בהגדרות שלך — שנה את "כשעדכון זמין" בהמשך כדי להתקין.',
+        applyError: 'לא ניתן להתקין את העדכון: {{error}}',
+      },
       autoUpdateCheck: 'בדיקת עדכונים',
       autoUpdateCheckHint:
         'כאשר מופעל: Glyph שואל מניפסט פומבי האם יש בילד חתום חדש יותר. הבדיקה אנונימית — שום דבר על המחשב, החשבון או השימוש שלך לא נשלח. כבה כדי להישאר שקט לחלוטין.',
@@ -349,7 +549,7 @@ const he = {
         'אם Glyph קורס, שלח יומן קריסה מצונזר למפעיל (הודעת ה-panic, ה-backtrace, גרסת האפליקציה וה-CLI, מחרוזת מערכת ההפעלה). לעולם לא נשלחים פרומפטים, תמלילים, תוכן קבצים או מפתחות API. כבוי כברירת מחדל — השליטה אצלך.',
       sendAnonymousUsage: 'שלח שימוש אנונימי',
       sendAnonymousUsageHint:
-        'שלח אירועים נדירים ואנונימיים — "Glyph הופעל", "תכונה X נעשה בה שימוש N פעמים". בלי תוכן, בלי מזהים, בלי שמירת IP. כבוי כברירת מחדל. מתג נפרד מדיווחי הקריסה כדי שאפשר לבחור אחד מהם בלי השני.',
+        'שמור לאירועי שימוש אנונימיים בהסכמה שיגיעו בעתיד. כרגע אין טלמטריה — הפעלת המתג לא משפיעה על שום דבר נצפה היום. כשטלמטריית שימוש תושק, מתג זה ישלוט בה (נפרד מדיווחי הקריסה כדי שאפשר לבחור אחד מהם בלי השני). כבוי כברירת מחדל; שום דבר לא יוצא מהמחשב שלך בשני המצבים.',
       lastCrash: {
         title: 'קריסה אחרונה',
         loading: 'מחפש יומן קריסות…',
@@ -359,7 +559,81 @@ const he = {
         hide: 'הסתר פרטים',
         readError: 'לא ניתן לקרוא את קובץ הקריסה: {{error}}',
         olderCount: '+ {{count}} יומני קריסה ישנים על הדיסק',
+        report: 'דווח על הקריסה',
+        reporting: 'פותח…',
       },
+    },
+    // Phase 3 of _plans/2026-05-20-claude-harness-coverage-infrastructure.md —
+    // experimental opt-in to the new stream-json dispatcher in
+    // src-tauri/src/dispatch.rs. Phase 4 added drift detector keys + the
+    // "מה חדש ב-Claude" subsection.
+    claudeCoverageSection: {
+      title: 'כיסוי Claude',
+      subtitle:
+        'Glyph מפענח את הפלט של claude --print stream-json אירוע-אירוע. הצינור הניסיוני החדש מטפל גם באירועים ש-Glyph לא הכיר עד עתה (rate_limit_event, פיצ׳רים חדשים של Claude) במקום לזרוק אותם בשקט. נדרשת הפעלה מחדש של Glyph כדי להחיל את השינוי.',
+      controlsHeading: 'בקרות',
+      useNewPipeline: 'הצינור החדש (ניסיוני)',
+      useNewPipelineHint:
+        'מפעיל את ה-L1 dispatcher: מסלל אירועי stream-json לפי מפתח מנורמל, פולט sdk:rate_limit_event ו-sdk:unknown_event לאירועים שהצינור הישן הפיל בשקט. כבוי כברירת מחדל. הפעל רק אם אתה מוכן לדווח על בעיות.',
+      restartNote: 'נדרש להפעיל את Glyph מחדש כדי שהשינוי ייכנס לתוקף.',
+      driftEnabled: 'זיהוי פיצ׳רים חדשים של Claude',
+      driftEnabledHint:
+        'בודק על כל הפעלה אם Claude הוסיף כלים, פקודות, סקילים, פלאגינים, שרתי MCP, סוכנים או אירועי stream-json חדשים. דורש שהצינור הניסיוני יהיה פעיל.',
+      driftBanner: 'הצג פס עליון על פיצ׳רים חדשים',
+      driftBannerHint:
+        'מציג גלולה צבעונית בראש המסך עם שם הפיצ׳ר החדש האחרון. כיבוי משאיר את הרשימה למטה פעילה אבל מסתיר את הגלולה.',
+      whatsNewHeading: 'מה חדש ב-Claude',
+      whatsNewEmpty:
+        'אין פיצ׳רים חדשים שלא ראית. Glyph יציג כאן כל כלי, פקודה, סקיל, פלאגין, שרת MCP, סוכן או אירוע stream-json חדש בפעם הראשונה שנתקלים בו.',
+      whatsNewDismissAll: 'סמן את כל החדשים כ"ראיתי"',
+      whatsNewDismissed: 'סומן כראוי ({{count}})',
+      gapStatusNew: 'חדש',
+      gapStatusAcknowledged: 'ראיתי',
+      gapStatusWontDo: 'לא רלוונטי',
+      gapKindTool: 'כלי',
+      gapKindSlashCommand: 'פקודה',
+      gapKindSkill: 'סקיל',
+      gapKindPlugin: 'פלאגין',
+      gapKindMcpServer: 'שרת MCP',
+      gapKindAgent: 'סוכן',
+      gapKindCliVersion: 'גרסת CLI',
+      gapKindStreamEventKey: 'אירוע stream-json',
+      // Phase 5: version mismatch row + warning toggle.
+      versionHeading: 'גרסת Claude CLI',
+      versionInstalled: 'מותקן',
+      versionTestedAgainst: 'Glyph נבחן מול',
+      versionStatusMatch: 'תאימות מלאה',
+      versionStatusNewer: 'גרסה חדשה יותר',
+      versionStatusOlder: 'גרסה ישנה יותר',
+      versionStatusUnknown: 'לא ניתן לזהות',
+      versionUnknown: '(לא ידוע)',
+      versionMismatchWarn: 'אזהרה על אי-תאימות גרסה',
+      versionMismatchWarnHint:
+        'מציג הודעה בשיחה הראשונה אחרי הפעלה כש-Claude CLI לא תואם לגרסה ש-Glyph נבחן מולה. ההודעה מופיעה פעם אחת בלבד עד ההפעלה הבאה.',
+      // v0.2 #3: hook events toggle.
+      includeHookEvents: 'הצג אירועי hooks של Claude',
+      includeHookEventsHint:
+        'מעביר את הדגל --include-hook-events ל-Claude כדי לפלוט אירועי hook (PostToolUse, PreCommit וכו׳) כשורות notice בשיחה. כבוי כברירת מחדל. נדרשת הפעלה מחדש של Glyph.',
+      includePartialMessages: 'אירועי הודעות חלקיות (ניסיוני)',
+      includePartialMessagesHint:
+        'מעביר את הדגל --include-partial-messages ל-Claude כדי לפלוט עדכוני הודעות בזמן אמת. כרגע אירועי החלקים נופלים למסלול האירועים הלא-מזוהים. נוסיף תצוגה ייעודית ב-Phase 6a אחרי שנראה את המבנה האמיתי. נדרשת הפעלה מחדש של Glyph.',
+      // Phase 6b: image vision input toggle.
+      imageVisionEnabled: 'שלח תמונות כקלט ויזואלי (Claude 3+)',
+      imageVisionEnabledHint:
+        'מצורפי תמונות נשלחים ל-Claude כבלוקי תמונה מקודדים ב-base64, נותן למודל גישה ישירה לפיקסלים. כבוי = שיטה ישנה של @<path> ו-Read. כל תמונה עולה טוקנים. כבה אם עלות מטרידה אותך. דרישות: png/jpg/gif/webp, מקסימום 5MB וגם 8 תמונות לכל הודעה.',
+      // Phase 6c: fixture capture toggle.
+      fixtureCaptureEnabled: 'שמור פלט מלא של שיחות לדיסק (דיבאג)',
+      fixtureCaptureEnabledHint:
+        'כותב כל שורת stream-json של Claude לקובץ .jsonl תחת app-local-data/glyph/fixtures/. שימושי לאיסוף fixtures לבדיקות. הקבצים גדלים מהר (~1MB לדקה) ומכילים את כל מה ש-Claude רואה ופולט. כבוי כברירת מחדל. נקה את התיקייה תקופתית.',
+      // v0.2 #4: manual changelog probe.
+      changelogHeading: 'מה חדש ב-Claude (בדיקה ידנית)',
+      changelogIntro:
+        'בודק את code.claude.com/changelog ידנית. עשוי להישבר אם המבנה של הדף משתנה. זו בדיקה מאמץ-מיטבי, לא מקור אמת.',
+      changelogCheck: 'בדוק עכשיו',
+      changelogFetching: 'בודק…',
+      changelogError: 'הבדיקה נכשלה: {{error}}',
+      changelogEmpty: 'לא נמצאו כותרות. המבנה של הדף אולי השתנה.',
+      changelogResultsHeading: 'כותרות שנמצאו ({{count}})',
     },
     accounts: {
       title: 'חשבונות Claude',
@@ -422,6 +696,7 @@ const he = {
       increase: 'הגדל',
       enabled: 'מופעל',
       disabled: 'מבוטל',
+      loading: 'טוען…',
       resetToDefault: 'החזר לברירת המחדל',
       reset: 'איפוס',
     },
@@ -766,5 +1041,397 @@ const he = {
   },
 }
 
-export default he
-export type HeResources = typeof he
+// Glyph's modals: the chat surface's pop-up flows. Kept under their own
+// namespace so the chat-bubble strings (chat:*) and the modals proper
+// stay separate even though both live inside the same chat shell.
+const modals = {
+  // AskUserQuestion tool card. Embedded inside the chat transcript when
+  // claude asks the user via the AskUserQuestion harness tool.
+  askUser: {
+    headerSent: 'AskUserQuestion · נשלח',
+    headerAsking: 'AskUserQuestion · Claude שואל אותך',
+    otherOption: 'אחר / Other…',
+    otherPlaceholder: 'הקלד את התשובה החופשית שלך…',
+    statusSent: 'התשובות שלך נשלחו ל-Claude.',
+    statusPrompt: 'בחר תשובה לכל שאלה, ואז שלח.',
+    submitting: 'שולח…',
+    submitted: 'נשלח',
+    submit: 'שלח תשובה ל-Claude',
+    submitError: 'שגיאה בשליחה:',
+    recommendedBadge: '★ מומלץ',
+  },
+  // ExitPlanMode card. Inline modal that surfaces when claude requests
+  // approval to exit plan mode. Six choice rows + a free-text "Other"
+  // path. Mirrors the AskUserQuestion two-phase pick-then-send pattern.
+  exitPlanMode: {
+    headerAsking: 'ExitPlanMode · Claude מבקש את אישורך לתוכנית',
+    headerSent: 'ExitPlanMode · נבחר: {{choice}}',
+    noPlan: '(אין תוכן לתוכנית)',
+    customPlaceholder:
+      'הקלד הוראה מותאמת אישית ל-Claude… (לדוגמה: "אשר אבל דלג על שלב 3", "שנה את הגישה ל-X")',
+    statusSent: 'הבחירה שלך נשלחה ל-Claude.',
+    statusTypeFirst: 'הקלד את ההוראה שלך, ואז שלח.',
+    statusReadyToSend: 'בחירתך מסומנת — לחץ "שלח" לאישור.',
+    statusPickFirst: 'בחר אפשרות, ואז שלח.',
+    submit: 'שלח',
+    submitting: 'שולח…',
+    submitted: 'נשלח',
+    submitError: 'שגיאה בשליחה:',
+    choiceAcceptEditsLabel: 'אישור + auto-edit',
+    choiceAcceptEditsSub: 'אישור התוכנית, אישור אוטומטי של עריכות קבצים',
+    choiceDefaultLabel: 'אישור (default)',
+    choiceDefaultSub: 'אישור התוכנית, שאלה לפני פעולות הרסניות',
+    choiceAutoLabel: 'אישור + auto',
+    choiceAutoSub: 'אישור התוכנית, הרצה אוטונומית',
+    choiceKeepPlanningLabel: 'המשך תכנון',
+    choiceKeepPlanningSub: 'הישאר במצב תכנון, חידוד נוסף',
+    choiceUltraplanLabel: 'Ultraplan',
+    choiceUltraplanSub: 'העמקת התוכנית לפני ביצוע',
+    choiceOtherLabel: 'אחר / Other…',
+    choiceOtherSub: 'כתוב הוראה מותאמת אישית — אישור חלקי, בקשת תיקון, שינוי כיוון',
+  },
+  // Inline modals from App.tsx. Grouped by the modal's component name so
+  // future audits can map a key back to its origin instantly.
+  init: {
+    title: '⚙ אתחל פרויקט · /init',
+    closeAria: 'סגור',
+    intro1: 'Glyph ישלח את הפרטים האלה ל-Claude וייצור',
+    intro2: 'בתיקיית סביבת העבודה. אפשר להשאיר שדות ריקים - Claude ימלא TODO לפי הצורך.',
+    projectName: 'שם הפרויקט',
+    primaryLanguage: 'שפה ראשית',
+    framework: 'פריימוורק / סטאק',
+    description: 'תיאור קצר (לא חובה)',
+    conventions: 'קונבנציות שתרצה שיאכפו (לא חובה)',
+    conventionsPlaceholder: 'לדוגמה: tabs, lowercase identifiers, no semicolons...',
+    cancel: 'ביטול',
+    submitIdle: 'יצירת CLAUDE.md',
+    submitBusy: 'מייצר...',
+  },
+  commandPalette: {
+    placeholder: 'חפש פקודה…',
+    noResults: 'לא נמצאו פקודות.',
+  },
+  sessionSwitcher: {
+    placeholder: 'חפש שיחה (פתוחה או בארכיון)…',
+    noResults: 'לא נמצאו שיחות.',
+    badgeOpen: 'פעיל',
+    badgeArchived: 'ארכיון',
+  },
+  keybindings: {
+    title: '⌨ קיצורי מקלדת · /keybindings',
+    closeAria: 'סגור',
+    footer: 'התאמה אישית של קיצורי מקלדת תגיע בגרסה עתידית. בינתיים - ההגדרות לעיל קבועות.',
+    sessions: {
+      title: 'ניווט בין שיחות',
+      newSession: 'שיחה חדשה',
+      reopenLast: 'פתח מחדש את השיחה האחרונה שנסגרה',
+      closeActive: 'סגירת השיחה הפעילה',
+      nextSession: 'מעבר לשיחה הבאה',
+      previousSession: 'מעבר לשיחה הקודמת',
+      byNumber: 'מעבר לשיחה לפי מספר',
+      lastSession: 'מעבר לשיחה האחרונה',
+      paletteGlobal: 'פלטת פקודות גלובלית',
+      sessionSearch: 'חיפוש שיחה (פתוחות + ארכיון)',
+    },
+    composer: {
+      title: 'תיבת ההודעה',
+      enter: 'שליחת ההודעה (כאשר הפלטה סגורה)',
+      shiftEnter: 'שורה חדשה בלי לשלוח',
+      ctrlEnter: 'הפסקת השליחה הנוכחית ושליחת חדשה',
+      slash: 'פתיחת פלטת פקודות',
+      atSign: 'התחלת איזכור קובץ מתוך החיפוש',
+    },
+    palette: {
+      title: 'פלטת הפקודות',
+      navigate: 'מעבר בין הפקודות',
+      activate: 'הפעלת הפקודה המסומנת',
+      closeKeep: 'סגירת הפלטה (הטקסט נשמר)',
+    },
+    pickers: {
+      title: 'חלוניות בחירה (מודל / מצב / מאמץ / ערכת נושא)',
+      navigate: 'מעבר בין האפשרויות',
+      select: 'בחירה',
+      escClose: 'סגירה בלי לשנות',
+      backdropLabel: 'לחיצה על הרקע',
+      backdropClose: 'סגירה בלי לשנות',
+    },
+    voice: {
+      title: 'הקלטה קולית',
+      micClickLabel: 'לחיצה על 🎤',
+      micClickAction: 'התחלת / הפסקת הקלטה',
+      micRightClickLabel: 'לחיצה ימנית על 🎤',
+      micRightClickAction: 'החלפת שפה (עברית ↔ אנגלית)',
+      silenceLabel: '~2 שניות שקט',
+      silenceAction: 'שליחה אוטומטית',
+    },
+    files: {
+      title: 'עץ הקבצים',
+      ctrlClickLabel: 'Ctrl + לחיצה',
+      ctrlClickAction: 'בחירה מרובה',
+      shiftClickLabel: 'Shift + לחיצה',
+      shiftClickAction: 'בחירת טווח',
+      dragLabel: 'גרירה',
+      dragAction: 'העברת קבצים',
+      rightClickLabel: 'לחיצה ימנית',
+      rightClickAction: 'תפריט הקשר (העתקה / מחיקה / שינוי שם)',
+    },
+    general: {
+      title: 'כללי',
+      devtools: 'פתיחת כלי הפיתוח (DevTools)',
+      reload: 'רענון החלון',
+      fullscreen: 'מסך מלא',
+    },
+  },
+  rename: {
+    title: '✏ שינוי שם שיחה · /rename',
+    placeholder: 'שם השיחה',
+    cancel: 'ביטול',
+    save: 'שמור',
+  },
+  goal: {
+    title: '🎯 מטרת שיחה · /goal',
+    body: 'הטקסט הזה יישלח בראש כל פנייה כדי שהמודל יזכור את המטרה הכוללת. השאר ריק כדי לאפס.',
+    placeholder: 'לדוגמה: לבנות צ׳אטבוט תמיכה לעברית עם RTL מלא ופונקציית הקלטה קולית',
+    hint: 'Ctrl/Cmd + Enter לשמירה · Esc לסגירה',
+    cancel: 'ביטול',
+    save: 'שמור',
+    clear: 'אפס מטרה',
+  },
+  branch: {
+    title: '🌿 ענפי Git · /branch',
+    closeAria: 'סגור',
+    loading: 'טוען ענפים…',
+    empty: 'לא נמצאו ענפים - האם זה repo Git תקין?',
+    local: 'מקומי',
+    upstreamTitle: 'מסנכרן עם {{upstream}}',
+    upstreamNone: 'אין upstream',
+    currentLine: 'כרגע ב-',
+  },
+  skills: {
+    title: '🧠 כישורים מותקנים · /skills-editor',
+    closeAria: 'סגור',
+    loading: 'טוען רשימת כישורים…',
+    emptyPrefix: 'אין כישורים מותקנים. הוסף אחד ב-',
+    emptySuffix: '.',
+    footer: 'לחיצה תפתח את ה-SKILL.md של הכישור לעריכה.',
+  },
+  hooks: {
+    title: '🪝 Hooks · /hooks',
+    closeAria: 'סגור',
+    loading: 'טוען הגדרות…',
+    emptyHeader: 'אין hooks מוגדרים ב-',
+    emptyBody: 'Hooks הם פקודות שמופעלות אוטומטית סביב פעולות claude - לפני/אחרי שימוש בכלי, התחלת סשן, סיום סשן וכו׳. הוסף שדה',
+    emptyBodyAfter: 'ל-settings.json עם מבנה כמו:',
+    editJson: 'ערוך JSON',
+  },
+  agentChoices: {
+    modelInherit: 'ירושה (כמו השיחה הראשית)',
+    modelSonnet: 'Sonnet (איזון מהירות/יכולת)',
+    modelOpus: 'Opus (יכולת מרבית)',
+    modelHaiku: 'Haiku (מהיר וזול)',
+    colorNone: '-',
+    colorRed: 'אדום (Red)',
+    colorBlue: 'כחול (Blue)',
+    colorGreen: 'ירוק (Green)',
+    colorYellow: 'צהוב (Yellow)',
+    colorPurple: 'סגול (Purple)',
+    colorOrange: 'כתום (Orange)',
+    colorPink: 'ורוד (Pink)',
+    colorCyan: 'טורקיז (Cyan)',
+  },
+  createAgent: {
+    title: '✨ סוכן חדש',
+    closeAria: 'סגור',
+    nameLabel: 'שם (אותיות קטנות ומקפים בלבד)',
+    nameInvalid: 'שם לא תקין - אותיות קטנות, ספרות, ומקפים בלבד; חייב להתחיל באות/ספרה.',
+    descriptionLabel: 'תיאור',
+    descriptionHint: '- מתי claude צריך להאציל את העבודה לסוכן הזה',
+    descriptionPlaceholder: 'בודק קוד מבחינת איכות, אבטחה, ומיטב הפרקטיקות',
+    modelLabel: 'מודל',
+    colorLabel: 'צבע (לא חובה)',
+    toolsLabel: 'כלים (לא חובה - ריק = יורש את כל הכלים)',
+    toolsExamples: 'דוגמאות שכיחות: Read, Write, Edit, Glob, Grep, Bash, WebFetch, WebSearch, Skill, Agent',
+    systemLabel: 'הנחיות מערכת',
+    systemHint: '- הנחיות הסוכן (גוף הקובץ)',
+    systemPlaceholder: 'אתה סוקר קוד. כאשר אתה מופעל, נתח את הקוד וספק משוב ספציפי וניתן ליישום בנושאי איכות, אבטחה, ומיטב הפרקטיקות...',
+    cancel: 'ביטול',
+    save: 'צור סוכן',
+    saving: 'שומר…',
+  },
+  agentsEditor: {
+    title: '🤖 סוכנים מותאמים · /agents-editor',
+    closeAria: 'סגור',
+    createNew: 'צור סוכן חדש',
+    yoursHeader: 'שלך (~/.claude/agents/)',
+    emptyPrefix: 'אין עדיין סוכנים מותאמים שלך. השתמש בכפתור "צור סוכן חדש" למעלה, או הוסף קובץ ידני ב-',
+    emptySuffix: '.',
+    loading: 'טוען רשימת סוכנים…',
+    liveHeader: 'פעילים בשיחה (פלאגינים / מובנים)',
+    liveHint: 'סוכנים שמופיעים בהודעת ה-init של claude. שמורים לקריאה בלבד מהמודל הזה - לעריכה, השתמש בפלאגין/הסקריפט שמספק אותם.',
+    footer: 'לחיצה על סוכן שלך תפתח אותו לעריכה. claude יזהה סוכנים חדשים בשיחה הבאה.',
+    folderEmpty: 'התיקייה {{name}} ריקה.',
+    folderReadFail: 'לא ניתן לקרוא את {{path}}: {{error}}',
+  },
+  plugins: {
+    title: '🧩 פלאגינים מותקנים · /plugin',
+    closeAria: 'סגור',
+    loading: 'טוען…',
+    empty: 'אין פלאגינים מותקנים.',
+    openFolder: 'פתח תיקייה',
+    editJson: 'ערוך JSON',
+  },
+  resume: {
+    title: '↻ שיחות סגורות · /resume',
+    closeAria: 'סגור',
+    emptyTitle: 'אין עדיין שיחות בארכיון.',
+    emptyHint: 'שיחות נארכבות אוטומטית כשסוגרים טאב שיש לו היסטוריה של claude.',
+    loadClaudeError: 'שגיאה בטעינת סשנים מ-claude:',
+    glyphArchiveHeader: 'ארכיון Glyph (היסטוריה מלאה)',
+    forget: 'שכח',
+    claudeNativeHeader: 'סשנים של claude (ללא היסטוריה ב-Glyph)',
+    claudeNativeHint: 'סשנים שהתחלת מחוץ ל-Glyph. לחיצה תפתח טאב חדש שמשתמש ב--resume - claude יודע את ההקשר בצד שלו, אבל ההודעות הקודמות לא יוצגו ב-Glyph כי לא ראינו אותן.',
+    claudeNativeLoading: 'טוען גם סשנים של claude…',
+    footer: 'בחירה תפתח טאב חדש - claude ימשיך את הסשן עם --resume.',
+    previewEmpty: '(אין הודעות משתמש)',
+  },
+  statusline: {
+    closeText: 'סגור',
+  },
+  quickPicker: {
+    closeAria: 'סגור',
+    currentBadge: '✓ נוכחי',
+    modelTitle: 'מודל',
+    effortTitle: 'מאמץ',
+    permissionsTitle: 'מצב הרשאות',
+    themeTitle: 'ערכת נושא · /theme',
+    themeAutoLabel: '⚙ אוטומטי',
+    themeAutoDescription: 'Follows your system preference. Switches live when the OS theme changes.',
+  },
+  colorPicker: {
+    closeAria: 'סגור',
+    rgbAria: 'בורר צבע RGB',
+    previewTitle: 'תצוגה מקדימה',
+    quickColors: 'צבעים מהירים',
+    clear: 'הסר צבע',
+    cancel: 'ביטול',
+    save: 'שמור',
+    tabColorTitle: 'צבע השיחה - {{title}}',
+  },
+  fileViewer: {
+    closeAria: 'סגור',
+    binaryWarning: 'לא ניתן להציג את הקובץ הזה ב-Glyph - הוא ככל הנראה קובץ בינארי (לא טקסט).',
+    openExternal: 'פתח באפליקציה חיצונית',
+  },
+  bypass: {
+    title: 'הפעלת מצב Bypass Permissions',
+    body1: 'במצב זה, ה-agent יבצע פעולות (הרצת פקודות, עריכת קבצים, מחיקה) ללא לבקש אישור. שגיאה אחת של ה-agent יכולה לגרום לנזק שאין ממנו דרך חזרה.',
+    body2: 'להמשך, הקלד בדיוק את הטקסט הבא:',
+    placeholder: 'הקלד כאן',
+    cancel: 'ביטול',
+    confirm: 'הפעל למרות הסיכון',
+    pillLabel: 'Bypass',
+    pillRevert: 'חזור',
+    pillTitle: 'מצב Bypass פעיל בלשונית זו — לחץ לחזרה ל-Default',
+  },
+  pty: {
+    closeAria: 'סגור',
+    loginTitle: '🔑 התחברות לקלוד · /login',
+    rewindTitle: '⏪ חזרה לנקודת ביקורת · /rewind',
+    remoteTitle: '🛰️ שלט מרחוק · /remote-control',
+    loginSuccess: '✓ ההתחברות הושלמה. נסה את /usage לראות את הסטטוס המעודכן.',
+    rewindSuccess: '✓ /rewind הושלם. שיחות פתוחות עשויות להזדקק ל-/clear כדי להתאים את עצמן.',
+    remoteSuccess: '✓ /remote-control נסגר. הסשן ממשיך לרוץ כרגיל כאן ב-Glyph.',
+  },
+  sidebarTree: {
+    undoTitle: 'בטל (Ctrl+Z)',
+    redoTitle: 'בצע שוב (Ctrl+Shift+Z / Ctrl+Y)',
+    newFileTitle: 'קובץ חדש',
+    refreshTitle: 'רענן',
+    rootLabel: 'קבצים',
+    loading: 'טוען…',
+    empty: '(ריק)',
+  },
+  // Trash confirm prompts (window.confirm in App.tsx).
+  trash: {
+    confirmMany: 'להעביר {{count}} פריטים לפח? אפשר לבטל עם Ctrl+Z.',
+    confirmFolder: 'להעביר את התיקייה "{{name}}" לפח? אפשר לבטל עם Ctrl+Z.',
+    confirmOne: 'להעביר את "{{name}}" לפח? אפשר לבטל עם Ctrl+Z.',
+    confirmManyShort: 'להעביר {{count}} פריטים לפח?',
+    confirmOneShort: 'להעביר את "{{name}}" לפח?',
+  },
+  // Tab tooltips that don't already live in chrome:tabs.*.
+  tabTooltips: {
+    newReply: 'תגובה חדשה',
+    muted: 'השיחה הזו מושתקת',
+    mutedAria: 'מושתק',
+    bypass: 'מצב Bypass פעיל',
+  },
+  // Slash-prompts that App sends as user prompts on /recap, /insights,
+  // /compact, /review, /security-review. Localized so claude responds in
+  // the right language.
+  prompts: {
+    recap: 'Please give me a concise recap of this conversation so far in 5–10 bullet points, ordered by importance, in tight prose.',
+    insights: 'What insights, patterns, or important decisions have you identified in this conversation so far? Focus on things worth remembering for the future or that could lead to improvement.',
+    compact: 'Summarize the conversation so far into a self-contained recap document that includes the context, decisions made, and current state. The goal: I can open a fresh conversation and paste this summary to continue from the same point without losing context.',
+    reviewCode: 'Review the following working-tree diff. Call out: potential bugs, unhandled edge cases, style or consistency issues, and improvements worth making. Reply in English.',
+    reviewSecurity: 'Review the following working-tree diff from a security perspective. Look for: unvalidated input, injection risks (SQL/XSS/command/path), secret exposure, misuse of cryptography, AuthN/AuthZ issues, IDOR, deserialization, race conditions, and any relevant OWASP weaknesses. Reply in English.',
+    recapHe: 'אנא ספק תקציר תמציתי של השיחה עד כה ב-5–10 נקודות. סדר את הנקודות לפי חשיבות, ושמור על שפה תמציתית בעברית.',
+    insightsHe: 'אילו תובנות, דפוסים, או החלטות בעלות חשיבות זיהית בשיחה הזו עד עכשיו? התמקד בדברים שכדאי לזכור לעתיד או שיכולים להוביל לשיפור.',
+    compactHe: 'סכם את השיחה עד כה למסמך תקציר עצמאי, שכולל את ההקשר, ההחלטות שהתקבלו, והמצב הנוכחי. המטרה היא שאוכל לפתוח שיחה חדשה ולהדביק את הסיכום כדי להמשיך מאותה נקודה בלי לאבד את ההקשר.',
+    reviewCodeHe: 'סקור את ה-diff הבא של עץ העבודה. ציין: באגים פוטנציאליים, מקרי קצה לא מטופלים, בעיות סגנון או חוסר אחידות, ושיפורים שכדאי לבצע. השב בעברית.',
+    reviewSecurityHe: 'סקור את ה-diff הבא של עץ העבודה מנקודת מבט אבטחה. חפש: קלט לא מאומת, סיכוני injection (SQL/XSS/command/path), חשיפת סודות, שימוש לא נכון בהצפנה, בעיות AuthN/AuthZ, IDOR, deserialization, race conditions, וכל פגיעות OWASP רלוונטית. השב בעברית.',
+  },
+}
+
+// In-session find bar (Ctrl+F). Used by src/FindBar.tsx. Stand-alone
+// namespace because the bar lives on top of the chat surface but isn't
+// part of the chat bubble chrome itself.
+const find = {
+  // Counter strings shown next to the search input.
+  counter: {
+    invalid: 'ביטוי לא תקין',
+    tooSlow: 'החיפוש איטי מדי - נסה ביטוי אחר',
+    tooMany: 'יותר מ‑{{count}} תוצאות - צמצם את החיפוש',
+    empty: 'אין תוצאות',
+  },
+  // ARIA + tooltips for the bar's chrome.
+  ariaBar: 'חיפוש בשיחה',
+  placeholder: 'חיפוש בשיחה…  (Ctrl+F)',
+  peekHide: 'הסתר את רשימת התוצאות',
+  peekShow: 'הצג את כל התוצאות',
+  peekAria: 'הצג את כל התוצאות',
+  scannedIn: 'נסרק תוך {{ms}} ms',
+  prevTitle: 'תוצאה קודמת (Shift+Enter)',
+  prevAria: 'תוצאה קודמת',
+  nextTitle: 'תוצאה הבאה (Enter)',
+  nextAria: 'תוצאה הבאה',
+  caseSensitive: 'התאם רישיות (Alt+C)',
+  wholeWord: 'התאם מילה שלמה (Alt+W)',
+  regex: 'ביטוי רגולרי (Alt+R)',
+  nikud: 'התעלם מניקוד (Alt+N)',
+  closeTitle: 'סגור (Esc)',
+  closeAria: 'סגור חיפוש',
+  peekListAria: 'כל התוצאות',
+  // Result-row badges identifying each match's source field. Kept short
+  // so the snippet line still has room.
+  badges: {
+    user: 'אתה',
+    thinking: 'חשיבה',
+    notice: 'הודעה',
+    tool: 'כלי',
+    toolInput: 'כלי·קלט',
+    toolOutput: 'כלי·פלט',
+    diffCommand: 'diff·פקודה',
+    shellCommand: 'shell·פקודה',
+    attachmentName: 'קובץ',
+  },
+}
+
+const heFull = {
+  ...he,
+  modals,
+  find,
+}
+
+export default heFull
+export type HeResources = typeof heFull
