@@ -122,6 +122,14 @@ import { useFindBar } from './useFindBar'
 // both into the hook so the hook stays UI-state-only.
 import { useThemeHost } from './useThemeHost'
 
+// C3 extraction: bypass-permissions confirm modal + state machine.
+// Split across PermissionFlow.tsx (component) and usePermission.ts
+// (hook) because Fast Refresh requires component files to export
+// only components — but they ship together so the high-blast-radius
+// bypass entry stays auditable in one corner of the tree.
+import { BypassConfirmModal } from './PermissionFlow'
+import { usePermission } from './usePermission'
+
 // PR1a polish: theme labels live in src/i18n/locales/{en,he}.ts under
 // settings.themeCatalog.<id>.label and are resolved at render time via
 // resolveThemeLabel(theme, t). The hardcoded English table that lived
@@ -217,7 +225,7 @@ function getLanguageExtension(filename: string) {
 }
 
 type Role = 'user' | 'assistant' | 'thinking' | 'tool' | 'notice' | 'diff' | 'shell'
-type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'auto' | 'bypassPermissions'
+export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'auto' | 'bypassPermissions'
 type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
 interface Attachment {
@@ -10066,78 +10074,8 @@ function AboutModal({ onClose }: AboutModalProps) {
   )
 }
 
-interface BypassConfirmModalProps {
-  onConfirm: () => void
-  onCancel: () => void
-}
-
-function BypassConfirmModal({ onConfirm, onCancel }: BypassConfirmModalProps) {
-  const { t: tr } = useTranslation('modals')
-  const [text, setText] = useState('')
-  const required = 'ENABLE BYPASS'
-  const matches = text === required
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCancel()
-      if (e.key === 'Enter' && matches) onConfirm()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [matches, onCancel, onConfirm])
-
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-      <div
-        dir="rtl"
-        className="max-w-md w-full bg-surface-0 rounded-2xl shadow-2xl border-2 border-red-500 overflow-hidden"
-      >
-        <div className="bg-red-50 px-6 py-4 border-b border-red-200">
-          <h2 className="text-lg font-semibold text-red-700 flex items-center gap-2">
-            <span>⚠️</span>
-            <span>{tr('bypass.title')}</span>
-          </h2>
-        </div>
-        <div className="px-6 py-4 space-y-3 text-sm text-fg-1">
-          <p>
-            {tr('bypass.body1')}
-          </p>
-          <p>{tr('bypass.body2')}</p>
-          <div
-            dir="ltr"
-            className="font-mono bg-fg-1 text-surface-0 px-3 py-2 rounded text-center font-semibold tracking-wider"
-          >
-            {required}
-          </div>
-          <input
-            type="text"
-            dir="ltr"
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            className="w-full rounded-lg border-2 border-strong px-3 py-2 font-mono focus:border-red-500 focus:outline-none"
-            placeholder={tr('bypass.placeholder')}
-            autoFocus
-          />
-        </div>
-        <div className="bg-surface-1 px-6 py-3 flex gap-2 justify-end border-t border-default">
-          <button
-            onClick={onCancel}
-            className="px-4 py-2 rounded-lg text-fg-1 hover:bg-surface-3"
-          >
-            {tr('bypass.cancel')}
-          </button>
-          <button
-            onClick={onConfirm}
-            disabled={!matches}
-            className="px-4 py-2 rounded-lg bg-red-600 text-white hover:bg-red-700 disabled:bg-border-strong disabled:text-fg-2 disabled:cursor-not-allowed"
-          >
-            {tr('bypass.confirm')}
-          </button>
-        </div>
-      </div>
-    </div>
-  )
-}
+// C3 extraction: BypassConfirmModal lives in PermissionFlow.tsx
+// alongside the usePermission hook that lifts its state.
 
 // Transient PTY modal (Phase 2.5): spawns an arbitrary command in a real PTY
 // inside a modal, lets the user interact, and auto-closes when the process
@@ -14783,7 +14721,9 @@ function App() {
     })
   }, [tabs, activeTabId, tabLayouts])
 
-  const [bypassConfirmFor, setBypassConfirmFor] = useState<string | null>(null)
+  // C3 extraction: bypass-permissions state + handlers live in
+  // usePermission (see src/PermissionFlow.tsx). The hook call sits
+  // later in App() (after `active` and `setSessions` are available).
   const [accountModalOpen, setAccountModalOpen] = useState(false)
   const [aboutOpen, setAboutOpen] = useState(false)
   // Unified context-menu state. One menu open at a time; every right-click
@@ -21011,19 +20951,13 @@ function App() {
     [active]
   )
 
-  const handlePermissionChange = useCallback(
-    (value: PermissionMode) => {
-      if (!active) return
-      if (value === 'bypassPermissions' && active.permissionMode !== 'bypassPermissions') {
-        setBypassConfirmFor(active.uid)
-        return
-      }
-      setSessions((prev) =>
-        prev.map((s) => (s.uid === active.uid ? { ...s, permissionMode: value } : s))
-      )
-    },
-    [active]
-  )
+  // C3 extraction: bypass-permissions confirm flow.
+  const {
+    bypassConfirmFor,
+    handlePermissionChange,
+    handleConfirmBypass,
+    handleCancelBypass,
+  } = usePermission({ active, setSessions })
 
   const handleEffortChange = useCallback(
     (value: Effort | null) => {
@@ -21179,19 +21113,8 @@ function App() {
     [cwd]
   )
 
-  const handleConfirmBypass = useCallback(() => {
-    if (!bypassConfirmFor) return
-    setSessions((prev) =>
-      prev.map((s) =>
-        s.uid === bypassConfirmFor ? { ...s, permissionMode: 'bypassPermissions' } : s
-      )
-    )
-    setBypassConfirmFor(null)
-  }, [bypassConfirmFor])
-
-  const handleCancelBypass = useCallback(() => {
-    setBypassConfirmFor(null)
-  }, [])
+  // C3 extraction: handleConfirmBypass / handleCancelBypass live in
+  // usePermission (returned at the top of App()).
 
   const handleCancel = useCallback(async () => {
     if (!active) return
