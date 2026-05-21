@@ -126,7 +126,6 @@ export function normalizeText(
   // Pre-size buffers to text.length - we only ever drop chars, never add.
   const map = new Uint32Array(text.length + 1)
   let outLen = 0
-  let normalized = ''
   // Avoid string-builder-per-char overhead: accumulate, then assign once.
   const buf: string[] = []
   for (let i = 0; i < text.length; i++) {
@@ -141,7 +140,7 @@ export function normalizeText(
     }
   }
   map[outLen] = text.length
-  normalized = buf.join('')
+  const normalized = buf.join('')
   // Trim the index map to the exact normalized length + 1. A subarray
   // share the underlying buffer, no copy.
   const trimmed = map.subarray(0, outLen + 1)

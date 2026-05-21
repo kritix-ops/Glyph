@@ -1,0 +1,3 @@
+{"type":"compact_boundary","session_id":"abc","timestamp":1716220000000,"reason":"context_low"}
+{"type":"message_start","message":{"id":"msg_01","role":"assistant"}}
+{"type":"hook_event","hook_name":"PreToolUse","payload":{"tool":"Bash"}}

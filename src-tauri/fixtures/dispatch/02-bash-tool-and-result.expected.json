@@ -1,0 +1,10 @@
+[
+  {
+    "event_key": "assistant/-/text/-",
+    "route": "handle_assistant"
+  },
+  {
+    "event_key": "user/-/-/-",
+    "route": "handle_user"
+  }
+]

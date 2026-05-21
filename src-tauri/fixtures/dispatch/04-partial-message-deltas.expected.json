@@ -1,0 +1,9 @@
+[
+  { "event_key": "message_start/-/-/-",         "route": "log_only" },
+  { "event_key": "content_block_start/-/-/-",   "route": "log_only" },
+  { "event_key": "content_block_delta/-/-/-",   "route": "handle_content_block_delta" },
+  { "event_key": "content_block_delta/-/-/-",   "route": "handle_content_block_delta" },
+  { "event_key": "content_block_stop/-/-/-",    "route": "log_only" },
+  { "event_key": "message_delta/-/-/-",         "route": "log_only" },
+  { "event_key": "message_stop/-/-/-",          "route": "handle_message_stop" }
+]

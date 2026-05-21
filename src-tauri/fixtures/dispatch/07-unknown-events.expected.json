@@ -1,0 +1,14 @@
+[
+  {
+    "event_key": "compact_boundary/-/-/-",
+    "route": "handle_unknown_event"
+  },
+  {
+    "event_key": "message_start/-/-/-",
+    "route": "log_only"
+  },
+  {
+    "event_key": "hook_event/-/-/-",
+    "route": "handle_unknown_event"
+  }
+]

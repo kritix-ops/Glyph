@@ -63,7 +63,7 @@ i18n.use(initReactI18next).init({
   fallbackLng: 'he',
   supportedLngs: ['he', 'en'],
   defaultNS: 'common',
-  ns: ['common', 'chrome', 'chat', 'settings', 'account'],
+  ns: ['common', 'chrome', 'chat', 'settings', 'account', 'modals', 'find'],
   resources: {
     he,
     en,

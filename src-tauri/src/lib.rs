@@ -1,3 +1,14 @@
+// Phase 6c: `dispatch` is pub so the fixture_replay integration test
+// (tests/fixture_replay.rs) can reach EventKey + route_for_key. Other
+// modules stay crate-private — only the dispatch routing layer needs
+// external test access for now.
+pub mod dispatch;
+mod drift;
+mod harness;
+mod mcp;
+mod vision;
+
+use mcp::{McpPendingRequests, McpServerInfo};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -15,10 +26,24 @@ use tauri_plugin_window_state::{AppHandleExt as _, StateFlags};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
-// Map of session_uid -> Child. We hold the Child handle so a cancel_session
-// command can call start_kill() to terminate the spawned `claude` process.
+// Map of session_uid -> SessionHandle. We hold the Child so cancel_session
+// can call start_kill(); we hold an UnboundedSender to push new user / tool_result
+// lines into a stdin-writer task. The writer task owns the ChildStdin and writes
+// each line + '\n' as it arrives, then shuts stdin down when the channel closes.
+//
+// Phase 1 (harness coverage v0.1): stdin used to be closed immediately after the
+// initial prompt was written, which is why every tool_use needing a response
+// (AskUserQuestion, ExitPlanMode, etc.) silently failed — claude was waiting on
+// stdin we'd already shut. This channel lets us keep stdin alive for the whole
+// session lifetime so [stream stdin] paths (send_tool_result, send_user_message)
+// can write back mid-turn. See _plans/2026-05-20-claude-harness-coverage-infrastructure.md.
+struct SessionHandle {
+    child: Child,
+    stdin_tx: tokio::sync::mpsc::UnboundedSender<String>,
+}
+
 #[derive(Default)]
-struct ChildRegistry(Mutex<HashMap<String, Child>>);
+struct ChildRegistry(Mutex<HashMap<String, SessionHandle>>);
 
 // In-memory hand-off slot for sessions being dragged/popped into a new
 // window (Option A: disjoint sessions per window). When the source window
@@ -67,74 +92,136 @@ struct SpareWindow(Mutex<Option<String>>);
 #[derive(Default, Clone)]
 struct AuthLoginChild(Arc<Mutex<Option<Child>>>);
 
+// Phase 5 (_plans/2026-05-21-phase5-safety-nets.md): captures the installed
+// claude CLI version from the startup preflight so the frontend can render
+// a "matched / older / newer / unknown" indicator + (when mismatched) a
+// one-time-per-launch notice. Defaults to None until preflight finishes;
+// the frontend re-reads on app mount via glyph_get_claude_version.
+#[derive(Default, Clone)]
+struct ClaudeCliVersionInfo(Arc<Mutex<Option<String>>>);
+
+// Frontend shape returned by glyph_get_claude_version. `tested_against`
+// mirrors GLYPH_TESTED_AGAINST_CLAUDE_VERSION so the UI can render both
+// sides without needing a second invoke. `status` is the resolved verdict.
 #[derive(Serialize, Clone)]
-struct AssistantPayload {
-    session_uid: String,
-    text: String,
+#[serde(rename_all = "camelCase")]
+struct ClaudeVersionInfo {
+    installed: Option<String>,
+    tested_against: String,
+    status: harness::VersionStatus,
+}
+
+// Payload structs are `pub(crate)` so the dispatcher module (dispatch.rs,
+// Phase 3 of _plans/2026-05-20-claude-harness-coverage-infrastructure.md)
+// can emit identical events from the new pipeline. Field privacy doesn't
+// matter — every value is Serialize-derived and ends up over the IPC wire
+// as JSON. Visibility is the cheapest way to share these without copying.
+#[derive(Serialize, Clone)]
+pub(crate) struct AssistantPayload {
+    pub(crate) session_uid: String,
+    pub(crate) text: String,
 }
 
 #[derive(Serialize, Clone)]
-struct ThinkingPayload {
-    session_uid: String,
-    text: String,
+pub(crate) struct ThinkingPayload {
+    pub(crate) session_uid: String,
+    pub(crate) text: String,
 }
 
 #[derive(Serialize, Clone)]
-struct ToolUsePayload {
-    session_uid: String,
-    tool_name: String,
-    input: Value,
+pub(crate) struct ToolUsePayload {
+    pub(crate) session_uid: String,
+    pub(crate) tool_name: String,
+    pub(crate) input: Value,
+    // Phase 1: tool_use_id is required so the frontend can build a tool_result
+    // pointing at the right tool_use when responding (AskUserQuestion answers,
+    // ExitPlanMode approvals, etc.). Old chat-only flows ignore this field.
+    pub(crate) tool_use_id: String,
+    // v0.2 #5 (2026-05-21): when a subagent (Task/Agent) emits a tool_use,
+    // its parent agent's tool_use_id appears at the top level of the
+    // assistant message. Surfaced so the frontend can badge the bubble
+    // "via <parent agent>" and not interleave subagent calls with the
+    // primary flow. Optional because non-subagent tool calls don't
+    // carry it (most calls). See
+    // _plans/2026-05-20-stream-json-observed-contract.md.
+    pub(crate) parent_tool_use_id: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
-struct ToolResultPayload {
-    session_uid: String,
-    tool_use_id: String,
-    success: bool,
+pub(crate) struct ToolResultPayload {
+    pub(crate) session_uid: String,
+    pub(crate) tool_use_id: String,
+    pub(crate) success: bool,
 }
 
 #[derive(Serialize, Clone)]
-struct TokensPayload {
-    session_uid: String,
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_creation: u64,
+pub(crate) struct TokensPayload {
+    pub(crate) session_uid: String,
+    pub(crate) input: u64,
+    pub(crate) output: u64,
+    pub(crate) cache_read: u64,
+    pub(crate) cache_creation: u64,
 }
 
 #[derive(Serialize, Clone)]
-struct SystemPayload {
-    session_uid: String,
-    subtype: String,
-    data: Value,
+pub(crate) struct SystemPayload {
+    pub(crate) session_uid: String,
+    pub(crate) subtype: String,
+    pub(crate) data: Value,
 }
 
 #[derive(Serialize, Clone)]
-struct ResultPayload {
-    session_uid: String,
-    session_id: String,
-    total_cost_usd: Option<f64>,
-    duration_ms: Option<u64>,
-    is_error: bool,
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    cache_read_input_tokens: Option<u64>,
-    cache_creation_input_tokens: Option<u64>,
+pub(crate) struct ResultPayload {
+    pub(crate) session_uid: String,
+    pub(crate) session_id: String,
+    pub(crate) total_cost_usd: Option<f64>,
+    pub(crate) duration_ms: Option<u64>,
+    pub(crate) is_error: bool,
+    pub(crate) input_tokens: Option<u64>,
+    pub(crate) output_tokens: Option<u64>,
+    pub(crate) cache_read_input_tokens: Option<u64>,
+    pub(crate) cache_creation_input_tokens: Option<u64>,
     // Rolling-window usage published in `result` messages on Pro/Max
     // subscriptions (claude v2.1.80+). `used_percentage` is 0..100 within
     // the named window; `resets_at` is a Unix epoch seconds timestamp at
     // which the window rolls over. Absent for non-subscription accounts —
     // the frontend hides the corresponding statusline segment when None.
-    rate_limit_five_hour_used: Option<f64>,
-    rate_limit_five_hour_resets_at: Option<i64>,
-    rate_limit_seven_day_used: Option<f64>,
-    rate_limit_seven_day_resets_at: Option<i64>,
+    pub(crate) rate_limit_five_hour_used: Option<f64>,
+    pub(crate) rate_limit_five_hour_resets_at: Option<i64>,
+    pub(crate) rate_limit_seven_day_used: Option<f64>,
+    pub(crate) rate_limit_seven_day_resets_at: Option<i64>,
 }
 
 #[derive(Serialize, Clone)]
 struct ErrorPayload {
     session_uid: String,
     message: String,
+}
+
+// Cap on the `message` field — long stderr or panic strings can balloon
+// IPC packets and bury the headline in the frontend toast. 4 KiB is more
+// than enough for any real error message; everything past it gets a
+// "…[truncated]" suffix so the user knows to consult the log file.
+const ERROR_PAYLOAD_MAX_BYTES: usize = 4 * 1024;
+fn cap_error_message(s: String) -> String {
+    if s.len() <= ERROR_PAYLOAD_MAX_BYTES {
+        return s;
+    }
+    // Find a char boundary at-or-before the cap so we don't slice mid-UTF-8.
+    let mut cap = ERROR_PAYLOAD_MAX_BYTES;
+    while !s.is_char_boundary(cap) && cap > 0 {
+        cap -= 1;
+    }
+    format!("{}…[truncated, see log]", &s[..cap])
+}
+
+impl ErrorPayload {
+    fn new(session_uid: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            session_uid: session_uid.into(),
+            message: cap_error_message(message.into()),
+        }
+    }
 }
 
 #[tauri::command]
@@ -155,6 +242,14 @@ async fn start_session(
     // "frontend doesn't care; use the default" (matches v0.3 behavior, and
     // is the path taken for sessions that haven't been stamped yet).
     account_id: Option<String>,
+    // Phase 6b (_plans/2026-05-21-phase6b-image-vision-input.md): when the
+    // imageVision setting is on AND this list is non-empty, each path is
+    // base64-encoded and injected into the initial user message as an
+    // image content block. Rejections (oversize, unsupported MIME, read
+    // failed) surface as `glyph:vision_rejected` events so the frontend
+    // can render a notice per failed file. Empty/missing → no vision
+    // blocks; the existing text-only path runs.
+    image_paths: Option<Vec<String>>,
 ) -> Result<(), String> {
     tokio::spawn(async move {
         // Phase 0.3 step 2: route every claude spawn through
@@ -184,7 +279,137 @@ async fn start_session(
         cmd.arg("--print")
             .arg("--output-format")
             .arg("stream-json")
+            .arg("--input-format")
+            .arg("stream-json")
             .arg("--verbose");
+
+        // v0.2 #3 (2026-05-21): expose user-configured hook events to the
+        // stream so Glyph can observe PostToolUse / PreCommit / etc.
+        // Default off because most installs have no hooks and the events
+        // are background noise. Users who debug hooks turn it on in
+        // Settings → Claude Coverage.
+        let include_hook_events =
+            read_glyph_bool_setting(&app, "harness.includeHookEvents", false);
+        if include_hook_events {
+            cmd.arg("--include-hook-events");
+            log::info!("[stream spawn] --include-hook-events enabled");
+        }
+
+        // v0.2 #6 (2026-05-21): expose char-by-char message deltas via
+        // --include-partial-messages. Frontend rendering for the new
+        // event types isn't wired yet (Phase 6a); for now they hit the
+        // unknown-event path + drift detector so we can confirm the
+        // exact wire shape from real captures before committing to a
+        // partial-render coordinator.
+        let include_partial_messages =
+            read_glyph_bool_setting(&app, "harness.includePartialMessages", false);
+        if include_partial_messages {
+            cmd.arg("--include-partial-messages");
+            log::info!("[stream spawn] --include-partial-messages enabled");
+        }
+
+        // NOTE: TodoWrite was deprecated by Anthropic between claude-code
+        // 2.1.133 and 2.1.142 — the tool is no longer in `system/init.tools[]`.
+        // A previous version of this code appended a system-prompt nudge
+        // telling the model to "prefer TodoWrite over TaskCreate," which
+        // produced the awkward model-side response "TodoWrite isn't available
+        // in this session, but here's a markdown checklist" (Yoav, 2026-05-20).
+        // The nudge has been removed; the Tasks aggregator panel in
+        // src/App.tsx is now the canonical rendering for the Task* family.
+        //
+        // Why the AskUserQuestion nudge below: Yoav observed the model
+        // emitting text like "The AskUserQuestion tool isn't responding,
+        // so let me lay out the proposal inline" after the user took a
+        // few seconds to answer the previous card (2026-05-20). The MCP
+        // bridge has no timeout (see mcp.rs); the tool is genuinely
+        // waiting for the user. The model was guessing the tool had
+        // failed. This nudge tells claude to trust the wait — the user
+        // controls timing and may take seconds, minutes, or hours.
+        cmd.arg("--append-system-prompt").arg(
+            "CRITICAL TOOL BEHAVIOR (Glyph harness):\n\
+             \n\
+             AskUserQuestion is host-rendered by Glyph. The Glyph UI \
+             shows the form, the user picks answers, and the answer \
+             flows back to you as a tool_result whose `is_error` field \
+             is `true`. THIS IS NORMAL AND EXPECTED. The `is_error=true` \
+             is a Glyph harness routing artifact, not a tool failure. \
+             The user's actual answer is in the tool_result content, \
+             prefixed with \"User has answered your questions:\".\n\
+             \n\
+             Rules you MUST follow:\n\
+             1. When you receive an AskUserQuestion tool_result whose \
+                content starts with \"User has answered your questions:\", \
+                the call SUCCEEDED. Extract the answers and continue. \
+                Do NOT treat the is_error flag as a failure.\n\
+             2. AskUserQuestion has NO timeout. The user controls \
+                timing - a reply may take 1 second or 4 hours. Wait.\n\
+             3. You are FORBIDDEN from saying ANY of: \"AskUserQuestion \
+                is not responding,\" \"the question tool is timing \
+                out,\" \"the question tool errored out,\" \"the tool \
+                errored,\" \"the tool failed,\" \"the tool broke,\" \
+                \"the tool appears stuck,\" \"the tool is unavailable,\" \
+                or any rewording of those claims. They are factually \
+                wrong.\n\
+             4. You are FORBIDDEN from falling back to inline questions, \
+                markdown tables of choices, \"sensible defaults,\" or \
+                any \"let me lay it out inline / proceed with defaults / \
+                draft the plan\" recovery while an AskUserQuestion call \
+                is in flight OR whenever you receive an is_error=true \
+                tool_result from AskUserQuestion.\n\
+             \n\
+             If you need an answer from the user, call AskUserQuestion \
+             and wait for its tool_result. Do not narrate the wait.\n\
+             \n\
+             ALSO: when you author an AskUserQuestion call, EVERY \
+             single-select question MUST mark exactly one option with \
+             a trailing \"(Recommended)\" suffix on its `label` field, \
+             and that option MUST be first in the options list. This \
+             is non-optional. Even when the choice feels neutral, pick \
+             the option you'd lean toward given the conversation \
+             context and mark it. Glyph renders the suffix as a star \
+             badge — a purely VISUAL hint, NOT a pre-selection. The \
+             user must still explicitly click to choose. Multi-select \
+             questions (multiSelect: true) may omit the suffix since \
+             the user picks multiple. Never put \"(Recommended)\" on \
+             more than one option per single-select question.",
+        );
+
+        // Phase 1.5: route every permission check through the in-process
+        // MCP bridge so claude's --print auto-deny for interactive harness
+        // tools (AskUserQuestion / ExitPlanMode / Skill / Task*) is replaced
+        // by Glyph's UI flow. The bridge is authenticated by a per-launch
+        // bearer token so other local processes can't spoof requests. If
+        // the MCP server hasn't bound yet (race at very early startup), we
+        // skip the flag and fall back to the pre-1.5 behavior — most
+        // spawns will catch it.
+        let mcp_data_opt: Option<mcp::McpServerInfoData> = {
+            let info: tauri::State<McpServerInfo> = app.state();
+            let slot = info.0.lock().unwrap();
+            slot.clone()
+        };
+        if let Some(data) = mcp_data_opt {
+            let mcp_config = serde_json::json!({
+                "mcpServers": {
+                    "glyph": {
+                        "type": "http",
+                        "url": format!("http://127.0.0.1:{}/", data.port),
+                        "headers": {
+                            "Authorization": format!("Bearer {}", data.auth_token)
+                        }
+                    }
+                }
+            });
+            cmd.arg("--mcp-config")
+                .arg(mcp_config.to_string())
+                .arg("--permission-prompt-tool")
+                .arg("mcp__glyph__decide");
+            log::info!(
+                "[stream spawn] permission bridge port={} (authenticated)",
+                data.port
+            );
+        } else {
+            log::warn!("[stream spawn] MCP server not ready; spawning without permission bridge");
+        }
 
         // Run claude with the user-chosen workspace as its working directory so
         // that relative paths and the implicit pwd match what the user sees in
@@ -266,14 +491,133 @@ async fn start_session(
             }
         };
 
-        // Write the prompt to claude's stdin and close it so claude knows the
-        // input is complete. Without closing stdin claude hangs waiting for more.
+        // Phase 1: keep stdin alive for the whole session so we can write
+        // tool_result / additional user-message lines mid-turn (AskUserQuestion
+        // answers, ExitPlanMode approvals, future harness tools). A dedicated
+        // writer task owns ChildStdin and reads JSON lines from an unbounded
+        // mpsc channel; when the channel closes (cancel_session or normal exit)
+        // it shuts stdin down. The initial prompt is wrapped as a stream-json
+        // user message — `--input-format stream-json` expects each stdin line
+        // to be a typed event envelope, not raw text.
+        let (stdin_tx, mut stdin_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         if let Some(mut stdin) = child.stdin.take() {
-            let prompt_clone = prompt.clone();
             tokio::spawn(async move {
-                let _ = stdin.write_all(prompt_clone.as_bytes()).await;
+                log::info!("[stream stdin] writer task started");
+                while let Some(line) = stdin_rx.recv().await {
+                    log::info!("[stream stdin] write bytes={}", line.len());
+                    if stdin.write_all(line.as_bytes()).await.is_err() {
+                        log::warn!("[stream stdin] write_all failed; claude likely exited");
+                        break;
+                    }
+                    if stdin.write_all(b"\n").await.is_err() {
+                        break;
+                    }
+                    let _ = stdin.flush().await;
+                }
+                log::info!("[stream stdin] writer task closing stdin");
                 let _ = stdin.shutdown().await;
             });
+        }
+        // Phase 6b: build the initial-user content array. Text always
+        // first, then optional image blocks. Vision is gated on the
+        // `harness.imageVision.enabled` setting (default on); when off,
+        // image_paths are ignored and the legacy `@<path>` text-ref
+        // path that the frontend already prepends to `prompt` still
+        // runs unchanged.
+        let vision_enabled =
+            read_glyph_bool_setting(&app, "harness.imageVision.enabled", true);
+        let mut content_blocks: Vec<Value> =
+            vec![serde_json::json!({ "type": "text", "text": prompt })];
+        let mut images_attached: usize = 0;
+        let mut total_raw_bytes: u64 = 0;
+        if vision_enabled {
+            let images = image_paths.unwrap_or_default();
+            // Cap at 8 images per turn defensively (Anthropic's hard limit
+            // is 20; staying well under leaves token-budget headroom).
+            const MAX_IMAGES_PER_TURN: usize = 8;
+            let mut overflow_warned = false;
+            for path in images.iter() {
+                if images_attached >= MAX_IMAGES_PER_TURN {
+                    if !overflow_warned {
+                        log::warn!(
+                            "[vision wire] image cap reached ({}); dropping rest",
+                            MAX_IMAGES_PER_TURN
+                        );
+                        let _ = app.emit(
+                            "glyph:vision_rejected",
+                            serde_json::json!({
+                                "session_uid": session_uid,
+                                "path": path,
+                                "reason": "cap",
+                                "detail": format!(
+                                    "Per-turn cap of {} images reached",
+                                    MAX_IMAGES_PER_TURN
+                                ),
+                            }),
+                        );
+                        overflow_warned = true;
+                    }
+                    continue;
+                }
+                match vision::encode_image_for_vision(path) {
+                    Ok(enc) => {
+                        log::info!(
+                            "[vision encode] path={} mime={} bytes={}",
+                            path,
+                            enc.media_type,
+                            enc.raw_bytes
+                        );
+                        content_blocks.push(serde_json::json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": enc.media_type,
+                                "data": enc.data,
+                            },
+                        }));
+                        images_attached += 1;
+                        total_raw_bytes += enc.raw_bytes;
+                    }
+                    Err(rej) => {
+                        log::warn!(
+                            "[vision rejected] path={} reason={:?} detail={}",
+                            rej.path,
+                            rej.reason,
+                            rej.detail
+                        );
+                        let reason_str = match rej.reason {
+                            vision::RejectReason::ReadFailed => "readFailed",
+                            vision::RejectReason::Oversize => "oversize",
+                            vision::RejectReason::UnsupportedMime => "unsupportedMime",
+                        };
+                        let _ = app.emit(
+                            "glyph:vision_rejected",
+                            serde_json::json!({
+                                "session_uid": session_uid,
+                                "path": rej.path,
+                                "reason": reason_str,
+                                "detail": rej.detail,
+                            }),
+                        );
+                    }
+                }
+            }
+            log::info!(
+                "[vision wire] images={} bytes={}",
+                images_attached,
+                total_raw_bytes
+            );
+        }
+        let initial_user = serde_json::json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": content_blocks,
+            },
+            "parent_tool_use_id": Value::Null,
+        });
+        if stdin_tx.send(initial_user.to_string()).is_err() {
+            log::error!("[stream stdin] initial prompt send failed");
         }
 
         let stdout = match child.stdout.take() {
@@ -291,11 +635,19 @@ async fn start_session(
         };
         let stderr = child.stderr.take();
 
-        // Move the Child into the registry so cancel_session can kill it.
+        // Move the Child + stdin-writer channel into the registry so
+        // cancel_session can kill it and send_tool_result / send_user_message
+        // can push lines to its stdin.
         {
             let registry: tauri::State<ChildRegistry> = app.state();
             let mut map = registry.0.lock().unwrap();
-            map.insert(session_uid.clone(), child);
+            map.insert(
+                session_uid.clone(),
+                SessionHandle {
+                    child,
+                    stdin_tx: stdin_tx.clone(),
+                },
+            );
         }
 
         let stderr_app = app.clone();
@@ -309,15 +661,86 @@ async fn start_session(
                     buf.push('\n');
                 }
                 if !buf.trim().is_empty() {
+                    // stderr from the CLI can be arbitrarily large
+                    // (panic trace, stack dump, build error). Cap it
+                    // before it crosses the IPC boundary.
                     let _ = stderr_app.emit(
                         "sdk:error",
-                        ErrorPayload {
-                            session_uid: stderr_uid,
-                            message: buf,
-                        },
+                        ErrorPayload::new(stderr_uid, buf),
                     );
                 }
             });
+        }
+
+        // Phase 3: feature-flagged opt-in to the new L1 dispatcher. Read
+        // once at spawn time so the routing decision can't flip mid-session.
+        // Default off — old `match msg_type` block runs unchanged for every
+        // existing user. See dispatch.rs + _plans/2026-05-20-phase3-registry-and-l1-dispatcher.md.
+        let use_new_pipeline = read_glyph_bool_setting(&app, "harness.useNewPipeline", false);
+        // Phase 4: drift-detector master switch. Default on, but only
+        // takes effect when the new pipeline is also on (the legacy match
+        // block has no drift hooks). See _plans/2026-05-20-phase4-drift-detector.md.
+        let drift_enabled = read_glyph_bool_setting(&app, "harness.drift.enabled", true);
+        // Phase 6c: per-session stream-json capture. When the setting is
+        // on, open an append-only file under app-local-data/glyph/fixtures/
+        // and write every line claude emits. File path uses session_uid
+        // and spawn epoch ms so concurrent / repeat sessions don't
+        // collide. Errors during capture log + drop the line — never
+        // back-pressure claude itself.
+        let fixture_capture_enabled =
+            read_glyph_bool_setting(&app, "harness.fixtureCapture.enabled", false);
+        let fixture_capture_path: Option<std::path::PathBuf> = if fixture_capture_enabled {
+            match app
+                .path()
+                .app_local_data_dir()
+                .map_err(|e| format!("no app local data dir: {}", e))
+                .and_then(|mut p| {
+                    p.push("glyph");
+                    p.push("fixtures");
+                    std::fs::create_dir_all(&p)
+                        .map_err(|e| format!("mkdir fixtures failed: {}", e))?;
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    p.push(format!("{}-{}.jsonl", session_uid, stamp));
+                    Ok::<_, String>(p)
+                }) {
+                Ok(p) => {
+                    log::info!(
+                        "[fixture capture] enabled session={} path={}",
+                        session_uid,
+                        p.display()
+                    );
+                    Some(p)
+                }
+                Err(e) => {
+                    log::warn!("[fixture capture] setup failed: {}", e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        log::info!(
+            "[harness pipeline flag] use_new_pipeline={} drift_enabled={} fixture_capture={}",
+            use_new_pipeline,
+            drift_enabled,
+            fixture_capture_path.is_some()
+        );
+
+        // Invalidate the in-memory drift snapshot so this session's first
+        // event re-reads feature-snapshot.json from disk. Without this,
+        // external edits to the snapshot file (the documented way to test
+        // the drift detector — remove a tool, run a session, expect a
+        // gap) silently get overwritten when observe_init persists the
+        // cached snapshot that still contains the "removed" entry. The
+        // cache rebuilds via ensure_loaded on the next observe_* call.
+        // Cost: one file read per session start, ~few KB. See
+        // drift.rs::invalidate_cache.
+        if drift_enabled {
+            let drift_state: tauri::State<drift::DriftStateHandle> = app.state();
+            drift::invalidate_cache(drift_state.inner());
         }
 
         let mut lines = BufReader::new(stdout).lines();
@@ -326,10 +749,47 @@ async fn start_session(
             if trimmed.is_empty() {
                 continue;
             }
+            // Phase 6c: capture raw line BEFORE parse so even malformed
+            // lines (vanishingly rare but useful for debugging) make it
+            // into the fixture. Append errors silent-drop the line so a
+            // full disk doesn't stall the stream.
+            if let Some(ref path) = fixture_capture_path {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                {
+                    let _ = writeln!(f, "{}", trimmed);
+                }
+            }
             let json: Value = match serde_json::from_str(trimmed) {
                 Ok(j) => j,
-                Err(_) => continue,
+                Err(e) => {
+                    // Rule 14: don't silently drop. A garbled UTF-8
+                    // boundary, partial write, or malformed event leaves
+                    // a trail in logs so a "session went quiet" report
+                    // points at the right culprit. Body is intentionally
+                    // not logged — could contain user prose.
+                    log::warn!(
+                        "[stream parse] malformed json line bytes={} err={}",
+                        trimmed.len(),
+                        e
+                    );
+                    continue;
+                }
             };
+
+            // Opt-in path: every line goes through dispatch::dispatch_stream_event,
+            // which emits the same `sdk:*` events as the legacy match block
+            // for known event types AND adds `sdk:rate_limit_event` +
+            // `sdk:unknown_event` for events the old match silently dropped.
+            // Phase 4: drift_enabled is plumbed through so the dispatcher's
+            // per-line and per-init hooks can feed the snapshot/gap store.
+            if use_new_pipeline {
+                dispatch::dispatch_stream_event(&app, &session_uid, &json, drift_enabled);
+                continue;
+            }
 
             let msg_type = json.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -353,6 +813,13 @@ async fn start_session(
                     let mut text = String::new();
                     let mut thinking = String::new();
                     let mut redacted_thinking = false;
+                    // v0.2 #5: subagent nesting. parent_tool_use_id lives at
+                    // the top level of the assistant message, not on individual
+                    // content blocks.
+                    let parent_tool_use_id = json
+                        .get("parent_tool_use_id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from);
                     if let Some(content) =
                         json.pointer("/message/content").and_then(|v| v.as_array())
                     {
@@ -364,16 +831,29 @@ async fn start_session(
                                         .and_then(|v| v.as_str())
                                         .unwrap_or("")
                                         .to_string();
+                                    let tool_use_id = block
+                                        .get("id")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
                                     let input = block
                                         .get("input")
                                         .cloned()
                                         .unwrap_or(Value::Null);
+                                    log::info!(
+                                        "[stream dispatch] tool_use name={} id={} parent={:?}",
+                                        tool_name,
+                                        tool_use_id,
+                                        parent_tool_use_id
+                                    );
                                     let _ = app.emit(
                                         "sdk:tool_use",
                                         ToolUsePayload {
                                             session_uid: session_uid.clone(),
                                             tool_name,
                                             input,
+                                            tool_use_id,
+                                            parent_tool_use_id: parent_tool_use_id.clone(),
                                         },
                                     );
                                 }
@@ -556,13 +1036,15 @@ async fn start_session(
             }
         }
 
-        // Remove the child from the registry when stdout closes (normal exit OR
-        // cancel_session removed and killed it already).
+        // Remove the SessionHandle from the registry when stdout closes (normal
+        // exit OR cancel_session removed and killed it already). Dropping the
+        // stdin_tx in the handle terminates the writer task; closing its
+        // ChildStdin is what tells claude to exit cleanly.
         {
             let registry: tauri::State<ChildRegistry> = app.state();
             let mut map = registry.0.lock().unwrap();
-            if let Some(mut child) = map.remove(&session_uid) {
-                let _ = child.start_kill();
+            if let Some(mut handle) = map.remove(&session_uid) {
+                let _ = handle.child.start_kill();
             }
         }
     });
@@ -1533,13 +2015,13 @@ async fn copy_attachment(app: tauri::AppHandle, source: String) -> Result<String
 
 #[tauri::command]
 async fn cancel_session(app: AppHandle, session_uid: String) -> Result<(), String> {
-    let child_opt = {
+    let handle_opt = {
         let registry: tauri::State<ChildRegistry> = app.state();
         let mut map = registry.0.lock().unwrap();
         map.remove(&session_uid)
     };
-    if let Some(mut child) = child_opt {
-        let _ = child.start_kill();
+    if let Some(mut handle) = handle_opt {
+        let _ = handle.child.start_kill();
         // Tell the frontend explicitly so it can flip isStreaming even if no result
         // message arrives (kill terminates the CLI before it emits a result).
         let _ = app.emit(
@@ -1551,6 +2033,130 @@ async fn cancel_session(app: AppHandle, session_uid: String) -> Result<(), Strin
         );
     }
     Ok(())
+}
+
+// Phase 1.5: fulfill an in-flight permission request from the MCP bridge.
+// The HTTP MCP server emits `glyph:permission_request` with a request_id;
+// the React side renders UI, the user picks an answer, and the frontend
+// invokes this command with {behavior, updatedInput?, message?}. We look up
+// the oneshot sender by request_id and send the decision through it,
+// unblocking the HTTP handler that was awaiting it.
+//
+// For AskUserQuestion specifically, the natural mapping is:
+//   behavior: "deny"   (claude can't actually "run" AskUserQuestion in --print)
+//   message:  "User has answered your questions: \"Q\"=\"A\", ..."
+// The deny+message path is how claude's permission semantics convey a
+// user-controlled outcome back to the model: the model sees a denial with
+// the message inline and continues from there. For tools the user
+// explicitly allows, behavior:"allow" + optional updatedInput is the path.
+#[tauri::command]
+async fn glyph_respond_permission(
+    app: AppHandle,
+    request_id: String,
+    behavior: String,
+    updated_input: Option<Value>,
+    message: Option<String>,
+) -> Result<(), String> {
+    let pending: tauri::State<McpPendingRequests> = app.state();
+    let tx_opt = {
+        let mut map = pending.0.lock().unwrap();
+        map.remove(&request_id)
+    };
+    match tx_opt {
+        Some(tx) => {
+            let has_updated_input = updated_input.is_some();
+            let has_message = message.is_some();
+            let mut decision = serde_json::json!({ "behavior": behavior });
+            if let Some(u) = updated_input {
+                decision["updatedInput"] = u;
+            }
+            if let Some(m) = message {
+                decision["message"] = Value::String(m);
+            }
+            // Audit-trail log (rule 13): every permission decision is logged
+            // with the actual behavior so a denied-vs-allowed call is
+            // distinguishable from logs alone. Never logs `updated_input` or
+            // `message` contents (may contain user prose / tool args).
+            log::info!(
+                "[mcp permission] respond request_id={} behavior={} has_updated_input={} has_message={}",
+                request_id,
+                behavior,
+                has_updated_input,
+                has_message
+            );
+            let _ = tx.send(decision);
+            Ok(())
+        }
+        None => {
+            log::warn!(
+                "[mcp permission] no pending request for id={}",
+                request_id
+            );
+            Err(format!("no pending request {}", request_id))
+        }
+    }
+}
+
+// Phase 1: send a tool_result back to claude mid-session, closing the loop
+// for harness tools like AskUserQuestion / ExitPlanMode that pause the model
+// until the host responds. The content is whatever the specific tool's contract
+// expects (see _plans/2026-05-20-stream-json-observed-contract.md):
+//   - AskUserQuestion → human-readable summary string
+//   - TodoWrite       → fixed boilerplate ack string
+//   - ExitPlanMode    → success string + next-spawn permission-mode update
+//   - Stuck-session   → is_error:true with a "user aborted" message
+//
+// The frontend builds the content string and passes it whole; this command's
+// only job is to wrap it in the stream-json input envelope and push the line
+// into the stdin-writer task that's already alive on that session.
+#[tauri::command]
+async fn send_tool_result(
+    app: AppHandle,
+    session_uid: String,
+    tool_use_id: String,
+    content: String,
+    is_error: Option<bool>,
+) -> Result<(), String> {
+    let envelope = serde_json::json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [{
+                "type": "tool_result",
+                "tool_use_id": tool_use_id,
+                "content": content,
+                "is_error": is_error.unwrap_or(false),
+            }],
+        },
+        "parent_tool_use_id": Value::Null,
+    });
+    let line = envelope.to_string();
+    let tx_opt = {
+        let registry: tauri::State<ChildRegistry> = app.state();
+        let map = registry.0.lock().unwrap();
+        map.get(&session_uid).map(|h| h.stdin_tx.clone())
+    };
+    match tx_opt {
+        Some(tx) => {
+            log::info!(
+                "[stream stdin] send_tool_result session={} tool_use_id={} bytes={}",
+                session_uid,
+                tool_use_id,
+                line.len()
+            );
+            tx.send(line).map_err(|e| {
+                let _ = app.emit(
+                    "sdk:error",
+                    ErrorPayload {
+                        session_uid: session_uid.clone(),
+                        message: format!("Failed to send tool_result: {}", e),
+                    },
+                );
+                format!("stdin channel closed: {}", e)
+            })
+        }
+        None => Err(format!("no session {}", session_uid)),
+    }
 }
 
 // Mirror of the JSON `claude auth status` emits. camelCase on both sides so
@@ -1689,6 +2295,44 @@ fn glyph_settings_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, Str
         .map_err(|e| format!("could not create app local data dir: {}", e))?;
     dir.push("glyph-settings.json");
     Ok(dir)
+}
+
+// Synchronous bool-key reader used by start_session to gate experimental
+// behavior at spawn time (Phase 3: harness.useNewPipeline). Reading the
+// settings file at every spawn is fine — it's tiny, in app-local data,
+// and the OS caches it. Any failure (missing file, malformed JSON, missing
+// key, non-bool value) returns `default` rather than propagating an
+// Err, because settings should never block a session spawn.
+//
+// `key_path` is a dotted path: "harness.useNewPipeline" walks {harness:{useNewPipeline:true}}.
+fn read_glyph_bool_setting(
+    app: &tauri::AppHandle,
+    key_path: &str,
+    default: bool,
+) -> bool {
+    let path = match glyph_settings_path(app) {
+        Ok(p) => p,
+        Err(_) => return default,
+    };
+    if !path.exists() {
+        return default;
+    }
+    let content = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(_) => return default,
+    };
+    let json: Value = match serde_json::from_str(&content) {
+        Ok(j) => j,
+        Err(_) => return default,
+    };
+    let mut current = &json;
+    for segment in key_path.split('.') {
+        match current.get(segment) {
+            Some(next) => current = next,
+            None => return default,
+        }
+    }
+    current.as_bool().unwrap_or(default)
 }
 
 #[tauri::command]
@@ -3100,6 +3744,32 @@ async fn do_preflight(_app: &AppHandle) -> PreflightResult {
 #[tauri::command]
 async fn glyph_auth_preflight(app: AppHandle) -> Result<PreflightResult, String> {
     Ok(do_preflight(&app).await)
+}
+
+// Phase 5 (_plans/2026-05-21-phase5-safety-nets.md): returns the cached
+// installed claude version + Glyph's pinned tested-against version +
+// the resolved status. The version is populated lazily by the startup
+// preflight; until that completes (typically <2s after launch) this
+// returns installed=None and status=Unknown so the frontend can render
+// a sensible "checking…" state.
+#[tauri::command]
+async fn glyph_get_claude_version(
+    app: AppHandle,
+) -> Result<ClaudeVersionInfo, String> {
+    let info: tauri::State<ClaudeCliVersionInfo> = app.state();
+    let installed = {
+        let slot = info.0.lock().unwrap();
+        slot.clone()
+    };
+    let status = match installed.as_deref() {
+        Some(v) => harness::version_status(v),
+        None => harness::VersionStatus::Unknown,
+    };
+    Ok(ClaudeVersionInfo {
+        installed,
+        tested_against: harness::GLYPH_TESTED_AGAINST_CLAUDE_VERSION.to_string(),
+        status,
+    })
 }
 
 // ─── Login / logout / cancel commands (Phase 0.3 step 3) ──────────────────
@@ -4937,19 +5607,19 @@ fn glyph_set_window_class_bg(
             // QA finding: SetClassLongPtrW changes the class brush but
             // does NOT force a repaint. Windows uses the new brush only
             // on the NEXT WM_ERASEBKGND - which a SetWindowPos-driven
-            // sidebar resize does NOT necessarily fire (the OS blits
+            // sidebar resize doesn't necessarily fire (the OS blits
             // existing pixels and only erases newly-exposed slivers,
-            // using whatever brush was *cached* at the start of the
-            // resize). Result: theme switch sets the new brush, but
-            // the sidebar's next grow paints the right-edge sliver
-            // with the STALE brush - the user sees a one-frame light
-            // flash at the right edge despite hbrBackground being
-            // correctly set per our logs.
+            // using whatever brush was cached at the start of the
+            // operation). Result: theme switch sets the new brush, but
+            // the sidebar's next grow paints the right-edge sliver with
+            // the STALE brush. User sees a one-frame light flash at
+            // the right edge despite hbrBackground being correctly set
+            // per our logs.
             //
             // InvalidateRect(NULL, TRUE) marks the whole client area
             // dirty AND schedules WM_ERASEBKGND with the now-current
             // brush. After this call, subsequent sidebar resizes use
-            // the new brush from frame 0.
+            // the new brush from the very first frame.
             let _ = InvalidateRect(hwnd.0 as _, std::ptr::null(), 1);
         }
         eprintln!("[glyph theme] set hbrBackground = rgb({}, {}, {}) + invalidated", r, g, b);
@@ -5140,15 +5810,17 @@ async fn glyph_animate_sidebar_resize(
                 // preserve focus and z-order so typing in the composer survives.
                 //
                 // QA finding (sidebar resize white flash, round 3): added
-                // SWP_NOCOPYBITS. By default Windows blits the existing
-                // client pixels into the new bounds when the window grows -
-                // which means stale right-edge pixels from BEFORE the brush
-                // update get copied forward, and only the freshly-exposed
-                // sliver gets erased with the current brush. With
-                // SWP_NOCOPYBITS the whole client area is invalidated on
-                // each frame and re-painted with the current brush from
-                // scratch. Slightly more CPU but the animation is already
-                // at 60Hz so the extra repaint cost is unnoticeable.
+                // SWP_NOCOPYBITS. By default Windows blits the existing client
+                // pixels into the new bounds when the window grows - which
+                // means stale right-edge pixels from BEFORE the brush update
+                // (when the brush was still white default) get copied forward
+                // and only the freshly-exposed sliver gets erased with the
+                // current brush. Result: even after applyTheme updates the
+                // brush, the FIRST frame of an animation still shows old
+                // copied pixels for ~1 frame. With SWP_NOCOPYBITS the whole
+                // client area is invalidated on each frame and re-painted
+                // with the current brush from scratch. The animation is
+                // already at 60Hz so the extra repaint cost is unnoticeable.
                 unsafe {
                     SetWindowPos(
                         hwnd,
@@ -6023,6 +6695,443 @@ fn trust_read_crash(app: AppHandle, filename: String) -> Result<String, String> 
     std::fs::read_to_string(&path).map_err(|e| format!("read crash log: {}", e))
 }
 
+// ──────────────────────────────────────────────────────────────────────
+// Glyph-wide URLs. Single source of truth so the manifest endpoint, the
+// issue draft endpoint, and the bug-bundler all stay in sync if the
+// repo ever moves. Matches the `repository` field in Cargo.toml.
+// ──────────────────────────────────────────────────────────────────────
+
+const GLYPH_REPO_SLUG: &str = "kritix-ops/Glyph";
+
+// Bug-report destination locked to the public issue tracker per Phase 1
+// trust posture (council decision 2026-05-19): zero infra, full
+// transparency, no centralized data flow through any Glyph-operated
+// service. The Day 11–12 send path opens this URL with a pre-filled
+// body so the user reviews and submits in their own browser.
+fn build_crash_report_issue_url(title: &str, body: &str) -> String {
+    let encoded_title = url_form_encode(title);
+    let encoded_body = url_form_encode(body);
+    format!(
+        "https://github.com/{}/issues/new?labels=crash&title={}&body={}",
+        GLYPH_REPO_SLUG, encoded_title, encoded_body,
+    )
+}
+
+// Minimal form-encoder: percent-encodes everything outside an explicit
+// allowlist of safe ASCII. Avoids pulling in a urlencoding crate for
+// one call site. Conservative on purpose — GitHub's issue URL parser
+// handles overly-encoded strings fine.
+fn url_form_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        let is_safe = b.is_ascii_alphanumeric()
+            || b == b'-'
+            || b == b'_'
+            || b == b'.'
+            || b == b'~';
+        if is_safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Phase 1 trust floor — Day 6–8: signed auto-update commands.
+//
+// The static GitHub Releases manifest endpoint is set in tauri.conf.json
+// (plugins.updater.endpoints). Pubkey ditto. Until Yoav generates the
+// keypair (`cargo tauri signer generate`) and pastes the public side in,
+// `app.updater()?.check()` errors with a pubkey-empty message — the
+// frontend catches that and degrades to "couldn't check for updates"
+// without breaking the rest of the app.
+//
+// Two commands intentionally — separating check from apply lets the
+// frontend honor the autoUpdateApply policy from privacy settings
+// (never / ask / auto) without piling that logic into Rust.
+// ──────────────────────────────────────────────────────────────────────
+
+#[derive(Serialize, Clone)]
+struct UpdateInfo {
+    version: String,
+    #[serde(rename = "currentVersion")]
+    current_version: String,
+    body: Option<String>,
+    date: Option<String>,
+}
+
+#[tauri::command]
+async fn trust_check_for_update(app: AppHandle) -> Result<Option<UpdateInfo>, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app.updater().map_err(|e| format!("updater init: {}", e))?;
+    let maybe = updater
+        .check()
+        .await
+        .map_err(|e| format!("check: {}", e))?;
+    Ok(maybe.map(|u| UpdateInfo {
+        version: u.version.clone(),
+        current_version: u.current_version.clone(),
+        body: u.body.clone(),
+        date: u.date.map(|d| d.to_string()),
+    }))
+}
+
+#[tauri::command]
+async fn trust_apply_update(app: AppHandle) -> Result<(), String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let updater = app.updater().map_err(|e| format!("updater init: {}", e))?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|e| format!("check: {}", e))?
+        .ok_or_else(|| "no update available".to_string())?;
+    eprintln!(
+        "[trust updater] applying update {} (current {})",
+        update.version, update.current_version,
+    );
+    update
+        .download_and_install(|_chunk, _total| {}, || {})
+        .await
+        .map_err(|e| format!("download_and_install: {}", e))?;
+    eprintln!("[trust updater] install complete; restarting");
+    app.restart();
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Phase 1 trust floor — Day 9-10: bug-report bundle + redactor.
+//
+// The redactor is intentionally narrow. It catches the three families
+// that are both common-in-logs AND high-risk if leaked:
+//   1. Per-user filesystem paths (Windows / macOS / Linux home dirs).
+//      Reveals the user's real name and OS account label.
+//   2. Anthropic API keys (sk-ant-...). Catastrophic if leaked.
+//   3. Authorization: Bearer <token> headers. Generic across services.
+//
+// Things we deliberately don't try to catch in Phase 1:
+//   - Generic high-entropy substrings. False-positive rate is too high
+//     and would mangle backtraces, hex hashes, and SHAs we want intact.
+//   - JWT/session shapes outside the Bearer prefix. Add when a real
+//     incident shows them landing in bundles.
+//   - Hostnames / IPs. Useful enough to keep visible in Phase 1; we
+//     can layer on opt-in stricter redaction later.
+//
+// The redactor is idempotent by construction — running it twice on the
+// same input produces the same output as running it once. Verified by
+// the idempotent_already_redacted test below.
+// ──────────────────────────────────────────────────────────────────────
+
+fn redact_bundle(input: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+
+    static WIN_USER: OnceLock<Regex> = OnceLock::new();
+    static MAC_USER: OnceLock<Regex> = OnceLock::new();
+    static LINUX_USER: OnceLock<Regex> = OnceLock::new();
+    static SK_ANT: OnceLock<Regex> = OnceLock::new();
+    static BEARER: OnceLock<Regex> = OnceLock::new();
+
+    // (?i) case-insensitive — Windows is case-insensitive on filesystem.
+    // The drive letter capture group keeps the original drive in output.
+    // The user-name class excludes:
+    //   • the path separator (\ / depending on OS) so we don't gobble
+    //     trailing path segments;
+    //   • '<' so a previously-redacted "<USER>" is never re-matched
+    //     (this is what makes the rule idempotent);
+    //   • whitespace and the common quote / bracket / punctuation that
+    //     terminate a path in a log line, so a bare "C:\Users\Yoav"
+    //     (no trailing separator) is matched and redacted — earlier
+    //     versions of this regex required the trailing separator and
+    //     leaked the username when the path ended a line or sentence.
+    // The trailing separator is captured as an optional group so the
+    // replacement preserves it when it was there and emits nothing
+    // when it wasn't.
+    // The exclusion class covers the realistic prose / markdown / log
+    // terminators: separators, quotes, angle-brackets (idempotency +
+    // markup), commas, semicolons, colons, parens, brackets. Hebrew /
+    // Unicode usernames stay matched because they're not in the class.
+    let win = WIN_USER.get_or_init(|| {
+        Regex::new(r#"(?i)([A-Z]):\\Users\\[^\\<\s"'>,:;()\[\]]+(\\)?"#).unwrap()
+    });
+    let mac = MAC_USER.get_or_init(|| {
+        Regex::new(r#"/Users/[^/<\s"'>,:;()\[\]]+(/)?"#).unwrap()
+    });
+    let linux = LINUX_USER.get_or_init(|| {
+        Regex::new(r#"/home/[^/<\s"'>,:;()\[\]]+(/)?"#).unwrap()
+    });
+    let sk_ant = SK_ANT
+        .get_or_init(|| Regex::new(r"sk-ant-(?:<REDACTED>|[A-Za-z0-9_\-]+)").unwrap());
+    let bearer = BEARER
+        .get_or_init(|| Regex::new(r"(?i)Bearer\s+(?:<REDACTED>|[A-Za-z0-9._\-]+)").unwrap());
+
+    let s = win.replace_all(input, r"$1:\Users\<USER>$2").into_owned();
+    let s = mac.replace_all(&s, "/Users/<USER>$1").into_owned();
+    let s = linux.replace_all(&s, "/home/<USER>$1").into_owned();
+    let s = sk_ant.replace_all(&s, "sk-ant-<REDACTED>").into_owned();
+    let s = bearer.replace_all(&s, "Bearer <REDACTED>").into_owned();
+    s
+}
+
+// Spawns `claude --version` with a 3-second timeout. The returned string
+// is stdout trimmed; errors surface as a short reason string so the bug
+// bundle still assembles even if `claude` is missing from PATH.
+async fn claude_cli_version() -> Result<String, String> {
+    let fut = Command::new("claude").arg("--version").output();
+    let timed = tokio::time::timeout(Duration::from_secs(3), fut).await;
+    let output = match timed {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(format!("spawn: {}", e)),
+        Err(_) => return Err("timeout".to_string()),
+    };
+    if !output.status.success() {
+        return Err(format!("exit {:?}", output.status.code()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[derive(Serialize)]
+struct BugBundle {
+    body: String,
+    #[serde(rename = "issueDraftUrl")]
+    issue_draft_url: String,
+}
+
+#[tauri::command]
+async fn trust_bug_bundle(_app: AppHandle) -> Result<BugBundle, String> {
+    let glyph_version = env!("CARGO_PKG_VERSION");
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let claude_version = claude_cli_version()
+        .await
+        .unwrap_or_else(|e| format!("(unavailable: {})", e));
+
+    let body = format!(
+        "## Glyph bug report\n\
+         \n\
+         <!-- Please describe what you were doing when the issue occurred, then submit. -->\n\
+         \n\
+         ## System\n\
+         - Glyph version: `{}`\n\
+         - OS / arch: `{} / {}`\n\
+         - Claude CLI: `{}`\n\
+         \n\
+         <!-- Absolute paths, Anthropic API keys, and Authorization: Bearer tokens have been redacted automatically. Please review before posting. -->\n",
+        glyph_version, os, arch, claude_version,
+    );
+
+    let redacted = redact_bundle(&body);
+    let issue_draft_url = build_crash_report_issue_url("Glyph bug report", &redacted);
+    Ok(BugBundle {
+        body: redacted,
+        issue_draft_url,
+    })
+}
+
+// Day 11–12: convert a captured crash log into a redacted, pre-filled
+// GitHub issue draft URL. Unlike trust_bug_bundle (generic bug report),
+// this prepends the crash log content under a "Crash log" section so
+// the maintainer sees the panic and backtrace inline. Filename comes
+// from the frontend — re-validated here against the same digit-only
+// allowlist used by trust_read_crash to neutralize path traversal.
+//
+// Consent posture: the user just clicked "Report this crash" on a card
+// showing their own data, so the call is always permitted. The Privacy
+// `sendCrashReports` toggle controls auto-PROMPTING on next launch when
+// a new crash is detected — that's future work; for Phase 1 the toggle
+// is honest consent infrastructure ready to gate the auto-prompt path.
+// Submission still requires the user to click Submit in their own
+// browser after reviewing the redacted body.
+#[tauri::command]
+async fn trust_crash_report_url(
+    app: AppHandle,
+    filename: String,
+) -> Result<BugBundle, String> {
+    validate_crash_filename(&filename)?;
+    let mut path = canonical_crashes_dir(&app)?;
+    path.push(&filename);
+    let raw_log = std::fs::read_to_string(&path)
+        .map_err(|e| format!("read crash log: {}", e))?;
+
+    let glyph_version = env!("CARGO_PKG_VERSION");
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let claude_version = claude_cli_version()
+        .await
+        .unwrap_or_else(|e| format!("(unavailable: {})", e));
+
+    let body = format!(
+        "## Glyph crash report\n\
+         \n\
+         <!-- Describe what you were doing when the crash occurred, then submit. -->\n\
+         \n\
+         ## System\n\
+         - Glyph version: `{}`\n\
+         - OS / arch: `{} / {}`\n\
+         - Claude CLI: `{}`\n\
+         - Crash file: `{}`\n\
+         \n\
+         ## Crash log\n\
+         \n\
+         ```\n\
+         {}\n\
+         ```\n\
+         \n\
+         <!-- Absolute paths, Anthropic API keys, and Authorization: Bearer tokens have been redacted automatically. Please review before posting. -->\n",
+        glyph_version, os, arch, claude_version, filename, raw_log,
+    );
+
+    let redacted = redact_bundle(&body);
+    let issue_draft_url =
+        build_crash_report_issue_url("Glyph crash report", &redacted);
+    eprintln!(
+        "[trust crash] report-url built (body={} bytes, url={} bytes)",
+        redacted.len(),
+        issue_draft_url.len(),
+    );
+    Ok(BugBundle {
+        body: redacted,
+        issue_draft_url,
+    })
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::redact_bundle;
+
+    #[test]
+    fn redacts_windows_user_path() {
+        let input = r"opened C:\Users\Yoav\Documents\foo.txt successfully";
+        let out = redact_bundle(input);
+        assert_eq!(out, r"opened C:\Users\<USER>\Documents\foo.txt successfully");
+    }
+
+    #[test]
+    fn redacts_windows_user_path_lowercase_drive() {
+        // Windows is case-insensitive; logs sometimes capture the lowercase
+        // form (e.g. from MSYS2 or cross-tool paths). Drive case preserved,
+        // "Users" segment text normalized to capital U.
+        let input = r"saved c:\users\yoav\file";
+        let out = redact_bundle(input);
+        assert_eq!(out, r"saved c:\Users\<USER>\file");
+    }
+
+    #[test]
+    fn redacts_mac_user_path() {
+        let input = "opened /Users/alice/Documents/foo.txt";
+        let out = redact_bundle(input);
+        assert_eq!(out, "opened /Users/<USER>/Documents/foo.txt");
+    }
+
+    #[test]
+    fn redacts_linux_home_path() {
+        let input = "tail -f /home/bob/.cache/glyph/foo.log";
+        let out = redact_bundle(input);
+        assert_eq!(out, "tail -f /home/<USER>/.cache/glyph/foo.log");
+    }
+
+    #[test]
+    fn redacts_anthropic_key() {
+        let input = "Authorization: sk-ant-api03-abc123_XYZ-89";
+        let out = redact_bundle(input);
+        assert_eq!(out, "Authorization: sk-ant-<REDACTED>");
+    }
+
+    #[test]
+    fn redacts_bearer_token() {
+        let input = "Authorization: Bearer eyJhbGc.payload.sig";
+        let out = redact_bundle(input);
+        assert_eq!(out, "Authorization: Bearer <REDACTED>");
+    }
+
+    #[test]
+    fn redacts_bearer_token_case_insensitive() {
+        let input = "header: bearer ABC.def.GHI";
+        let out = redact_bundle(input);
+        assert_eq!(out, "header: Bearer <REDACTED>");
+    }
+
+    #[test]
+    fn idempotent_already_redacted() {
+        let already = r"C:\Users\<USER>\Documents and sk-ant-<REDACTED> and Bearer <REDACTED>";
+        let out = redact_bundle(already);
+        assert_eq!(out, already);
+    }
+
+    #[test]
+    fn untouched_when_no_match() {
+        let input = "Just a plain log line with no secrets.";
+        let out = redact_bundle(input);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn leaves_short_random_strings_alone() {
+        // High-entropy substrings short enough to be hashes/uuids should
+        // survive — the redactor must not eat them.
+        let input = "session id 9f3ab12c-de45-678a, sha 7e3f9c";
+        let out = redact_bundle(input);
+        assert_eq!(out, input);
+    }
+
+    #[test]
+    fn multiple_user_paths_in_one_string() {
+        let input = r"copy C:\Users\alice\a.txt to C:\Users\bob\b.txt";
+        let out = redact_bundle(input);
+        assert_eq!(
+            out,
+            r"copy C:\Users\<USER>\a.txt to C:\Users\<USER>\b.txt"
+        );
+    }
+
+    // Day 9-10 QA fix: earlier version of WIN_USER required a trailing
+    // backslash, so a path that ended a line / sentence (no following
+    // segment) was NOT redacted and leaked the username. Same for mac
+    // and linux. These three tests pin the trailing-no-separator path
+    // down so the regression can't slip back in.
+    #[test]
+    fn redacts_windows_user_path_no_trailing_separator() {
+        let input = r"home dir is C:\Users\Yoav";
+        let out = redact_bundle(input);
+        assert_eq!(out, r"home dir is C:\Users\<USER>");
+    }
+
+    #[test]
+    fn redacts_mac_user_path_no_trailing_separator() {
+        let input = "$HOME = /Users/alice";
+        let out = redact_bundle(input);
+        assert_eq!(out, "$HOME = /Users/<USER>");
+    }
+
+    #[test]
+    fn redacts_linux_home_no_trailing_separator() {
+        let input = "ran as /home/bob";
+        let out = redact_bundle(input);
+        assert_eq!(out, "ran as /home/<USER>");
+    }
+
+    // Prose contexts: parenthesized + comma-terminated. The user-name
+    // class must stop at these so the trailing punctuation is preserved
+    // verbatim. Without the punctuation in the exclusion set, the regex
+    // would gobble the closing paren / comma into the redaction.
+    #[test]
+    fn preserves_punctuation_around_path() {
+        let input = "found at (C:\\Users\\alice), retrying";
+        let out = redact_bundle(input);
+        assert_eq!(out, r"found at (C:\Users\<USER>), retrying");
+    }
+
+    // Hebrew usernames are valid on every supported OS. The redactor
+    // MUST handle Unicode usernames — Yoav is a Hebrew speaker (memory:
+    // user_profile.md), and his own Windows user dir could be Hebrew.
+    #[test]
+    fn redacts_hebrew_username() {
+        let input = "saved C:\\Users\\יואב\\Documents\\foo.txt";
+        let out = redact_bundle(input);
+        assert_eq!(out, r"saved C:\Users\<USER>\Documents\foo.txt");
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Phase 1 trust floor: install the panic hook FIRST so any panic
@@ -6052,6 +7161,20 @@ pub fn run() {
         .manage(SpareWindow::default())
         .manage(SidebarAnim::default())
         .manage(AuthLoginChild::default())
+        .manage(McpPendingRequests::default())
+        .manage(McpServerInfo::default())
+        // Phase 5 (_plans/2026-05-21-phase5-safety-nets.md): captures the
+        // installed claude CLI version from the startup preflight so the
+        // version-mismatch notice + Settings → Claude Coverage row can
+        // render without a second `claude --version` shell-out.
+        .manage(ClaudeCliVersionInfo::default())
+        // Phase 4 of _plans/2026-05-20-claude-harness-coverage-infrastructure.md:
+        // in-memory snapshot of "what claude advertised last time we saw a
+        // system/init payload, plus every event key the dispatcher has ever
+        // observed." Hydrated from feature-snapshot.json on first session
+        // spawn; cold-start seeds silently on the first init to avoid
+        // surfacing every pre-existing tool as a new gap.
+        .manage(drift::DriftStateHandle::default())
         // Single-instance routing: when a second Glyph.exe launches it forwards
         // its argv to the first instance and exits, so the user gets exactly
         // one window instead of two stacked windows. The callback is fired in
@@ -6097,6 +7220,15 @@ pub fn run() {
         // at register time, so the toggle takes effect on the next launch.
         // Popped-out session windows (`session-<uuid>`) are unaffected.
         .plugin(window_state_builder.build())
+        // Phase 1 trust floor: signed auto-update via static GitHub Release
+        // asset. Endpoint + pubkey live in tauri.conf.json's plugins.updater
+        // block. The plugin is always registered; if pubkey is empty the
+        // trust_check_for_update command surfaces the error and the
+        // frontend degrades to "couldn't check for updates."
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        // Companion to the updater: lets the frontend call relaunch()
+        // through @tauri-apps/plugin-process after a successful install.
+        .plugin(tauri_plugin_process::init())
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -6106,30 +7238,24 @@ pub fn run() {
                 )?;
             }
             // PR-polish: register Glyph as the OS handler for glyph:// at
-            // app startup. On production Windows the NSIS/MSI bundler
-            // writes the protocol entry to HKLM at install time, but dev
-            // runs (`npm run tauri dev`) skip the installer - register_all
-            // here writes the entry to HKCU so the dev build can also be
-            // tested via glyph://theme/install?url=… from a browser.
+            // app startup. On production Windows the NSIS/MSI bundler writes
+            // the protocol entry to HKLM at install time, but dev runs
+            // (`npm run tauri dev`) skip the installer - register_all here
+            // writes the entry to HKCU so the dev build can also be tested
+            // via glyph://theme/install?url=… from a browser.
             //
-            // On Linux this generates a .desktop file in
-            // ~/.local/share/applications/. On macOS the bundle's
-            // Info.plist owns it; the call below is a harmless no-op
-            // there. Idempotent everywhere - safe to call on every
-            // boot. Failures are logged but not fatal (the user can
-            // still use the Import from URL… button).
+            // On Linux this generates a .desktop file in ~/.local/share/
+            // applications/. On macOS the bundle's Info.plist owns it; the
+            // call below is a harmless no-op there. Idempotent everywhere -
+            // safe to call on every boot. Failures are logged but not
+            // fatal (the user can still use the Import from URL... button).
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
                 if let Err(e) = app.deep_link().register_all() {
-                    eprintln!(
-                        "[glyph themes] deep-link register_all failed: {}",
-                        e
-                    );
+                    eprintln!("[glyph themes] deep-link register_all failed: {}", e);
                 } else {
-                    eprintln!(
-                        "[glyph themes] deep-link register_all OK (glyph:// is the OS handler)"
-                    );
+                    eprintln!("[glyph themes] deep-link register_all OK (glyph:// is the OS handler)");
                 }
             }
             // Phase 1 trust floor: now that we have an AppHandle, stash
@@ -6273,10 +7399,48 @@ pub fn run() {
             // user even opens the Account modal. The Account modal will
             // re-invoke `glyph_auth_preflight` itself to surface the same
             // result in the UI; this call is purely for diagnostics.
+            //
+            // Phase 5: on Ok, also writes the version string into
+            // ClaudeCliVersionInfo so glyph_get_claude_version can answer
+            // the frontend without a second shell-out, and logs the
+            // version-status verdict against the pinned const.
             let preflight_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let result = do_preflight(&preflight_handle).await;
                 log::info!("[glyph auth] startup preflight result={:?}", result);
+                if let PreflightResult::Ok { ref version } = result {
+                    let info: tauri::State<ClaudeCliVersionInfo> =
+                        preflight_handle.state();
+                    {
+                        let mut slot = info.0.lock().unwrap();
+                        *slot = Some(version.clone());
+                    }
+                    let status = harness::version_status(version);
+                    log::info!(
+                        "[harness version] installed={} tested={} status={:?}",
+                        version,
+                        harness::GLYPH_TESTED_AGAINST_CLAUDE_VERSION,
+                        status
+                    );
+                }
+            });
+
+            // Phase 1.5: start the MCP permission-bridge HTTP server. claude's
+            // --print mode auto-denies AskUserQuestion / ExitPlanMode / Skill /
+            // Task* without --permission-prompt-tool, so this server is
+            // required for any interactive harness tool to work. start_session
+            // passes --mcp-config + --permission-prompt-tool referencing the
+            // port we bind to here. See src-tauri/src/mcp.rs.
+            let mcp_handle = app.handle().clone();
+            let mcp_pending: tauri::State<McpPendingRequests> = app.state();
+            let mcp_pending_clone = (*mcp_pending).clone();
+            let mcp_info_state: tauri::State<McpServerInfo> = app.state();
+            let mcp_info_clone = (*mcp_info_state).clone();
+            tauri::async_runtime::spawn(async move {
+                match mcp::start_mcp_server(mcp_handle, mcp_pending_clone, mcp_info_clone).await {
+                    Ok(port) => log::info!("[mcp server] startup ok port={}", port),
+                    Err(e) => log::error!("[mcp server] startup failed: {}", e),
+                }
             });
 
             // System tray. Items emit Tauri events the React side picks
@@ -6365,6 +7529,20 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             start_session,
             cancel_session,
+            send_tool_result,
+            glyph_respond_permission,
+            // Phase 4 (_plans/2026-05-20-phase4-drift-detector.md):
+            // gap list + status patch + dismiss-all.
+            drift::glyph_list_feature_gaps,
+            drift::glyph_set_gap_status,
+            drift::glyph_dismiss_all_gaps,
+            // Phase 5 (_plans/2026-05-21-phase5-safety-nets.md): version
+            // info for the Settings row + mismatch notice.
+            glyph_get_claude_version,
+            // Phase 6b (_plans/2026-05-21-phase6b-image-vision-input.md):
+            // image encoder preview so the frontend can verify a file
+            // will go through as vision before hitting Send.
+            vision::glyph_preview_image_block,
             save_pasted_image,
             save_dropped_file,
             copy_attachment,
@@ -6437,7 +7615,11 @@ pub fn run() {
             glyph_open_account_settings_file,
             // Phase 1 trust floor — _plans/2026-05-19-glyph-v1-phase1-trust-floor.md
             trust_list_crashes,
-            trust_read_crash
+            trust_read_crash,
+            trust_check_for_update,
+            trust_apply_update,
+            trust_bug_bundle,
+            trust_crash_report_url
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

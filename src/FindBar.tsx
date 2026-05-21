@@ -12,6 +12,7 @@
 // Plan: _plans/2026-05-16-in-session-search.md.
 
 import { useEffect, useMemo, useRef } from 'react'
+import { useTranslation } from 'react-i18next'
 import type { Match, ScanStatus, SearchOpts, SearchField } from './searchEngine'
 import { buildSnippet } from './searchEngine'
 
@@ -56,71 +57,59 @@ interface FindBarProps {
 // accent text. The /40 alpha lets the dark surface beneath show through
 // just enough that adjacent badges of different colors stay visually
 // distinct without screaming.
-const FIELD_BADGE: Record<SearchField, { label: string; classes: string }> = {
-  user: {
-    label: 'אתה',
-    classes:
-      'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-200',
-  },
-  assistant: {
-    label: 'Claude',
-    // PR1b codemod: bg-gray-100/text-gray-700 + dark variants -> the
-    // semantic class layer auto-flips per theme so the dark: override
-    // becomes redundant.
-    classes: 'bg-surface-2 text-fg-1',
-  },
-  thinking: {
-    label: 'חשיבה',
-    classes:
-      'bg-violet-100 text-violet-700 dark:bg-violet-900/40 dark:text-violet-200',
-  },
-  notice: {
-    label: 'הודעה',
-    classes: 'bg-surface-2 text-fg-2',
-  },
-  'tool.name': {
-    label: 'כלי',
-    classes:
-      'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-200',
-  },
-  'tool.input': {
-    label: 'כלי·קלט',
-    classes:
-      'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-200',
-  },
-  'tool.output': {
-    label: 'כלי·פלט',
-    classes:
-      'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-200',
-  },
-  'diff.command': {
-    label: 'diff·פקודה',
-    classes:
-      'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-200',
-  },
-  'diff.output': {
-    label: 'diff',
-    classes:
-      'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-200',
-  },
-  'shell.command': {
-    label: 'shell·פקודה',
-    classes:
-      'bg-slate-100 text-slate-700 dark:bg-slate-700/60 dark:text-slate-100',
-  },
-  'shell.stdout': {
-    label: 'shell·stdout',
-    classes:
-      'bg-slate-100 text-slate-700 dark:bg-slate-700/60 dark:text-slate-100',
-  },
-  'shell.stderr': {
-    label: 'shell·stderr',
-    classes: 'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-200',
-  },
-  'attachment.name': {
-    label: 'קובץ',
-    classes: 'bg-sky-100 text-sky-700 dark:bg-sky-900/40 dark:text-sky-200',
-  },
+// Visual classes for each search-field badge. Label text is resolved
+// via i18n at render time (see fieldBadgeLabel below) so the bar can
+// flip languages without rebuilding this table.
+const FIELD_BADGE_CLASSES: Record<SearchField, string> = {
+  user: 'bg-blue-100 text-blue-700 dark:bg-blue-900/40 dark:text-blue-200',
+  // PR1b codemod: bg-gray-100/text-gray-700 + dark variants -> the
+  // semantic class layer auto-flips per theme so the dark: override
+  // becomes redundant.
+  assistant: 'bg-surface-2 text-fg-1',
+  thinking:
+    'bg-violet-100 text-violet-700 dark:bg-violet-900/40 dark:text-violet-200',
+  notice: 'bg-surface-2 text-fg-2',
+  'tool.name':
+    'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-200',
+  'tool.input':
+    'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-200',
+  'tool.output':
+    'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-200',
+  'diff.command':
+    'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-200',
+  'diff.output':
+    'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-200',
+  'shell.command':
+    'bg-slate-100 text-slate-700 dark:bg-slate-700/60 dark:text-slate-100',
+  'shell.stdout':
+    'bg-slate-100 text-slate-700 dark:bg-slate-700/60 dark:text-slate-100',
+  'shell.stderr':
+    'bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-200',
+  'attachment.name': 'bg-sky-100 text-sky-700 dark:bg-sky-900/40 dark:text-sky-200',
+}
+
+// Map a SearchField to its localized badge label. 'Claude' / 'diff' /
+// 'shell·stdout' / 'shell·stderr' are technical labels with no Hebrew
+// translation and stay literal in both locales. `t` is the find-
+// namespace useTranslation hook — typed permissively so this helper
+// stays a pure function.
+type TFind = (key: string) => string
+function fieldBadgeLabel(field: SearchField, t: TFind): string {
+  switch (field) {
+    case 'user': return t('badges.user')
+    case 'assistant': return 'Claude'
+    case 'thinking': return t('badges.thinking')
+    case 'notice': return t('badges.notice')
+    case 'tool.name': return t('badges.tool')
+    case 'tool.input': return t('badges.toolInput')
+    case 'tool.output': return t('badges.toolOutput')
+    case 'diff.command': return t('badges.diffCommand')
+    case 'diff.output': return 'diff'
+    case 'shell.command': return t('badges.shellCommand')
+    case 'shell.stdout': return 'shell·stdout'
+    case 'shell.stderr': return 'shell·stderr'
+    case 'attachment.name': return t('badges.attachmentName')
+  }
 }
 
 // Toggle-pill colors. Off state uses pure neutrals so the CSS-variable
@@ -149,6 +138,7 @@ export function FindBar({
   onJumpTo,
   onClose,
 }: FindBarProps) {
+  const { t, i18n: bari18n } = useTranslation('find')
   const inputRef = useRef<HTMLInputElement>(null)
 
   // Auto-focus the input when the bar mounts. Selecting the existing
@@ -163,12 +153,15 @@ export function FindBar({
   const totalCount = matches.length
   const counterText = useMemo(() => {
     if (!query) return ''
-    if (status === 'invalid') return 'ביטוי לא תקין'
-    if (status === 'too-slow') return 'החיפוש איטי מדי - נסה ביטוי אחר'
-    if (status === 'too-many') return `יותר מ‑${totalCount.toLocaleString('he-IL')} תוצאות - צמצם את החיפוש`
-    if (totalCount === 0) return 'אין תוצאות'
+    if (status === 'invalid') return t('counter.invalid')
+    if (status === 'too-slow') return t('counter.tooSlow')
+    if (status === 'too-many')
+      return t('counter.tooMany', {
+        count: totalCount.toLocaleString(bari18n.language === 'he' ? 'he-IL' : 'en-US'),
+      })
+    if (totalCount === 0) return t('counter.empty')
     return `${activeIndex + 1} / ${totalCount}`
-  }, [query, status, totalCount, activeIndex])
+  }, [query, status, totalCount, activeIndex, t, bari18n.language])
 
   // The amber warning ("no results" / "invalid regex" / "too slow")
   // is an accent color that doesn't auto-flip in dark mode - amber-600
@@ -241,7 +234,7 @@ export function FindBar({
     // (detectDir) regardless of the bar's chrome direction.
     <div
       role="search"
-      aria-label="חיפוש בשיחה"
+      aria-label={t('ariaBar')}
       className="border-b border-default bg-surface-0 shadow-sm"
     >
       {/* Main bar row. RTL: input on the right (start), arrows + toggles +
@@ -253,7 +246,7 @@ export function FindBar({
           value={query}
           onChange={(e) => onQueryChange(e.target.value)}
           onKeyDown={handleKeyDown}
-          placeholder="חיפוש בשיחה…  (Ctrl+F)"
+          placeholder={t('placeholder')}
           dir="auto"
           spellCheck={false}
           // Focus ring is sky-200 in light (soft tint on white) and a
@@ -268,8 +261,8 @@ export function FindBar({
           onClick={onPeekToggle}
           disabled={totalCount === 0}
           className={`shrink-0 w-7 h-7 inline-flex items-center justify-center rounded-md text-fg-2 hover:bg-surface-2 disabled:opacity-30 disabled:hover:bg-transparent transition-colors`}
-          title={peekOpen ? 'הסתר את רשימת התוצאות' : 'הצג את כל התוצאות'}
-          aria-label="הצג את כל התוצאות"
+          title={peekOpen ? t('peekHide') : t('peekShow')}
+          aria-label={t('peekAria')}
           aria-expanded={peekOpen}
         >
           <span className="text-xs">{peekOpen ? '▴' : '▾'}</span>
@@ -283,7 +276,7 @@ export function FindBar({
             status === 'invalid' && error
               ? error
               : status === 'ok' && totalCount > 0
-              ? `נסרק תוך ${durationMs.toFixed(0)} ms`
+              ? t('scannedIn', { ms: durationMs.toFixed(0) })
               : undefined
           }
         >
@@ -296,8 +289,8 @@ export function FindBar({
             onClick={() => onAdvance('prev')}
             disabled={totalCount === 0}
             className="w-7 h-7 inline-flex items-center justify-center rounded-md text-fg-2 hover:bg-surface-2 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
-            title="תוצאה קודמת (Shift+Enter)"
-            aria-label="תוצאה קודמת"
+            title={t('prevTitle')}
+            aria-label={t('prevAria')}
           >
             <span className="text-xs">▲</span>
           </button>
@@ -306,8 +299,8 @@ export function FindBar({
             onClick={() => onAdvance('next')}
             disabled={totalCount === 0}
             className="w-7 h-7 inline-flex items-center justify-center rounded-md text-fg-2 hover:bg-surface-2 disabled:opacity-30 disabled:hover:bg-transparent transition-colors"
-            title="תוצאה הבאה (Enter)"
-            aria-label="תוצאה הבאה"
+            title={t('nextTitle')}
+            aria-label={t('nextAria')}
           >
             <span className="text-xs">▼</span>
           </button>
@@ -320,7 +313,7 @@ export function FindBar({
             className={`px-1.5 py-0.5 text-[11px] rounded border font-semibold transition-colors ${togglePillClass(
               opts.caseSensitive
             )}`}
-            title="התאם רישיות (Alt+C)"
+            title={t('caseSensitive')}
             aria-pressed={opts.caseSensitive}
           >
             Aa
@@ -331,7 +324,7 @@ export function FindBar({
             className={`px-1.5 py-0.5 text-[11px] rounded border font-semibold transition-colors ${togglePillClass(
               opts.wholeWord
             )}`}
-            title="התאם מילה שלמה (Alt+W)"
+            title={t('wholeWord')}
             aria-pressed={opts.wholeWord}
           >
             אב·
@@ -342,7 +335,7 @@ export function FindBar({
             className={`px-1.5 py-0.5 text-[11px] rounded border font-mono transition-colors ${togglePillClass(
               opts.regex
             )}`}
-            title="ביטוי רגולרי (Alt+R)"
+            title={t('regex')}
             aria-pressed={opts.regex}
           >
             .*
@@ -353,7 +346,7 @@ export function FindBar({
             className={`px-1.5 py-0.5 text-[11px] rounded border font-semibold transition-colors ${togglePillClass(
               opts.nikudInsensitive
             )}`}
-            title="התעלם מניקוד (Alt+N)"
+            title={t('nikud')}
             aria-pressed={opts.nikudInsensitive}
           >
             נ
@@ -364,8 +357,8 @@ export function FindBar({
           type="button"
           onClick={onClose}
           className="shrink-0 w-7 h-7 inline-flex items-center justify-center rounded-md text-fg-2 hover:bg-surface-2 hover:text-fg-1 transition-colors"
-          title="סגור (Esc)"
-          aria-label="סגור חיפוש"
+          title={t('closeTitle')}
+          aria-label={t('closeAria')}
         >
           <span className="text-base leading-none">×</span>
         </button>
@@ -377,11 +370,12 @@ export function FindBar({
           ref={peekListRef}
           className="max-h-[40vh] overflow-y-auto border-t border-default bg-surface-1"
           role="listbox"
-          aria-label="כל התוצאות"
+          aria-label={t('peekListAria')}
         >
           {matches.map((match) => {
             const isActive = match.globalIndex === activeIndex
-            const badge = FIELD_BADGE[match.field]
+            const badgeLabel = fieldBadgeLabel(match.field, t as TFind)
+            const badgeClasses = FIELD_BADGE_CLASSES[match.field]
             const snippet = buildSnippet(match.sourceText, match.start, match.end, 40)
             const snippetLine =
               (snippet.truncatedStart ? '…' : '') +
@@ -415,10 +409,10 @@ export function FindBar({
                 aria-selected={isActive}
               >
                 <span
-                  className={`shrink-0 inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none ${badge.classes}`}
+                  className={`shrink-0 inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none ${badgeClasses}`}
                   dir="rtl"
                 >
-                  {badge.label}
+                  {badgeLabel}
                 </span>
                 <span
                   className={`flex-1 min-w-0 truncate font-mono ${snippetTextClass}`}

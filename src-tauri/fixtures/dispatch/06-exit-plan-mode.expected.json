@@ -1,0 +1,10 @@
+[
+  {
+    "event_key": "assistant/-/tool_use/ExitPlanMode",
+    "route": "handle_assistant"
+  },
+  {
+    "event_key": "user/-/-/-",
+    "route": "handle_user"
+  }
+]

@@ -44,7 +44,6 @@ import {
   FALLBACK_THEME_ID,
   resolveThemeFamilyLabel,
   resolveThemeLabel,
-  type ThemeMeta,
 } from './themes/registry'
 
 // Re-declared here to keep SettingsView self-contained - the App.tsx
@@ -159,6 +158,83 @@ export interface GlyphSettingsShape {
   privacy?: PrivacySettingsShape
   keybindings?: KeybindingsShape
   language?: LanguageChoiceShape
+  // Phase 3 of _plans/2026-05-20-claude-harness-coverage-infrastructure.md.
+  // Mirrors the App-side HarnessSettings shape — the SettingsView is
+  // decoupled from App.tsx's interface declarations, so the shape gets
+  // re-declared minimally here. New keys land alongside the existing one
+  // when Phase 4 ships the drift detector.
+  harness?: HarnessSettingsShape
+}
+
+export interface HarnessSettingsShape {
+  useNewPipeline?: boolean
+  drift?: HarnessDriftSettingsShape
+  versionMismatch?: HarnessVersionMismatchShape
+  // v0.2 #3 (2026-05-21): observe user-configured hook events. Default off.
+  includeHookEvents?: boolean
+  // v0.2 #6 (2026-05-21): expose char-by-char message deltas. Default off.
+  includePartialMessages?: boolean
+  // Phase 6b: send attached images as base64 vision blocks. Default on.
+  imageVision?: HarnessImageVisionShape
+  fixtureCapture?: HarnessFixtureCaptureShape
+}
+
+export interface HarnessImageVisionShape {
+  enabled?: boolean
+}
+
+export interface HarnessFixtureCaptureShape {
+  enabled?: boolean
+}
+
+export interface HarnessDriftSettingsShape {
+  enabled?: boolean
+  banner?: boolean
+}
+
+// Phase 5: re-declaration of the App-side
+// HarnessVersionMismatchSettings shape (SettingsView stays decoupled
+// from App.tsx). Default warn=true; user can suppress.
+export interface HarnessVersionMismatchShape {
+  warn?: boolean
+}
+
+// Phase 5: claude version info shape returned by glyph_get_claude_version.
+// Re-declared from App.tsx for the same decoupling reason.
+export type SettingsClaudeVersionStatus =
+  | 'match'
+  | 'newer'
+  | 'older'
+  | 'unknown'
+
+export interface SettingsClaudeVersionInfo {
+  installed: string | null
+  testedAgainst: string
+  status: SettingsClaudeVersionStatus
+}
+
+// Phase 4 (_plans/2026-05-20-phase4-drift-detector.md). Mirrors the
+// FeatureGap shape from src-tauri/src/drift.rs (and App.tsx's FeatureGap
+// interface). Re-declared here so SettingsView stays decoupled from
+// App.tsx.
+export type SettingsGapKind =
+  | 'tool'
+  | 'slashCommand'
+  | 'skill'
+  | 'plugin'
+  | 'mcpServer'
+  | 'agent'
+  | 'cliVersion'
+  | 'streamEventKey'
+
+export type SettingsGapStatus = 'new' | 'acknowledged' | 'wontDo'
+
+export interface SettingsFeatureGap {
+  id: string
+  detectedAtMs: number
+  kind: SettingsGapKind
+  name: string
+  status: SettingsGapStatus
 }
 
 // Preset shape mirrors the App-side GlyphPreset but stays light - the
@@ -186,6 +262,11 @@ export type SettingsCategoryId =
   // next to diagnostics (both app-level not preference-level) and before
   // accounts (which is the most app-level pane).
   | 'privacy'
+  // Phase 3 of _plans/2026-05-20-claude-harness-coverage-infrastructure.md.
+  // Single toggle today (harness.useNewPipeline); Phase 4 adds drift
+  // detector keys (drift.enabled, drift.banner, drift.changelogFetch,
+  // recovery.defaultAction, versionMismatch.warn) to the same group.
+  | 'claudeCoverage'
   | 'accounts'
 
 interface CategoryDef {
@@ -233,6 +314,14 @@ function useCategories(t: (key: string) => string): ReadonlyArray<CategoryDef> {
         id: 'privacy',
         label: t('categories.privacy.label'),
         hint: t('categories.privacy.hint'),
+      },
+      {
+        // Phase 3 of _plans/2026-05-20-claude-harness-coverage-infrastructure.md.
+        // Sits between privacy and accounts because it's a Claude-platform
+        // setting (not a Glyph preference) but not an account-level one.
+        id: 'claudeCoverage',
+        label: t('categories.claudeCoverage.label'),
+        hint: t('categories.claudeCoverage.hint'),
       },
       {
         // Phase 0.5: multi-account. Listed last because it's the most
@@ -319,6 +408,18 @@ interface SettingsViewProps {
   // same parse + save pipeline as the file-import path. Errors
   // surface via alert() on the host side.
   onImportUserThemeFromUrl: () => void
+  // Phase 4 (_plans/2026-05-20-phase4-drift-detector.md): drift gap
+  // list + mutation callbacks. App.tsx owns the gap state (hydrated
+  // from disk on mount, kept current via sdk:feature_gap_added). The
+  // section invokes glyph_set_gap_status / glyph_dismiss_all_gaps via
+  // these callbacks instead of importing @tauri-apps/api directly —
+  // SettingsView stays IPC-agnostic.
+  featureGaps: ReadonlyArray<SettingsFeatureGap>
+  onSetGapStatus: (gapId: string, status: SettingsGapStatus) => Promise<void>
+  onDismissAllGaps: () => Promise<void>
+  // Phase 5: read-only version info populated by glyph_get_claude_version.
+  // Null while the startup preflight is still in flight (typically <2s).
+  claudeVersionInfo: SettingsClaudeVersionInfo | null
 }
 
 // Shape mirror for the ThemeMeta passed in from App.tsx via userThemes.
@@ -408,6 +509,10 @@ export function SettingsView({
   onDeleteUserTheme,
   onImportUserTheme,
   onImportUserThemeFromUrl,
+  featureGaps,
+  onSetGapStatus,
+  onDismissAllGaps,
+  claudeVersionInfo,
 }: SettingsViewProps) {
   const { t } = useTranslation(['settings', 'common', 'chrome'])
   const categories = useCategories(t as (key: string) => string)
@@ -446,7 +551,14 @@ export function SettingsView({
     return () => window.removeEventListener('keydown', onKey)
   }, [onClose])
 
-  console.info('[glyph settings] render category', { category: activeCategory })
+  // Originally a top-level console.info that fired on every render — App
+  // re-renders constantly while Settings is open (streaming ticks, drift
+  // state updates, etc.), so this drowned the console in identical lines.
+  // Yoav flagged the spam 2026-05-21. Now it only logs when the user
+  // actually navigates to a different category.
+  useEffect(() => {
+    console.info('[glyph settings] render category', { category: activeCategory })
+  }, [activeCategory])
 
   return (
     <div
@@ -634,6 +746,16 @@ export function SettingsView({
                 settings={settings}
                 onPatch={onPatch}
                 defaultPrivacy={defaultPrivacy}
+              />
+            )}
+            {activeCategory === 'claudeCoverage' && (
+              <ClaudeCoverageSection
+                settings={settings}
+                onPatch={onPatch}
+                featureGaps={featureGaps}
+                onSetGapStatus={onSetGapStatus}
+                onDismissAllGaps={onDismissAllGaps}
+                claudeVersionInfo={claudeVersionInfo}
               />
             )}
             {activeCategory === 'accounts' && <AccountsSection />}
@@ -848,6 +970,7 @@ function AppearanceSection({
     settings.appearance?.accentColor ?? defaultAppearance.accentColor
   const [draftHex, setDraftHex] = useState<string>(currentAccent)
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: mirrors persisted accent into the local color-picker draft when settings change externally (e.g. reset to default).
     setDraftHex(currentAccent)
   }, [currentAccent])
 
@@ -977,8 +1100,16 @@ function AppearanceSection({
           {BUNDLED_THEMES.map((theme) => {
             const isActive =
               !isFollowingSystem && theme.id === currentThemeId
-            const familyLabel = resolveThemeFamilyLabel(theme.family, t)
-            const displayLabel = resolveThemeLabel(theme, t)
+            // Mirror of App.tsx's pattern: TFunction's narrow key union
+            // can't satisfy resolveThemeLabel's (string, opts) parameter
+            // by contravariance, so we widen via unknown. Runtime is
+            // identical — t resolves the runtime string regardless.
+            const tLookup = t as unknown as (
+              key: string,
+              options?: { defaultValue?: string }
+            ) => string
+            const familyLabel = resolveThemeFamilyLabel(theme.family, tLookup)
+            const displayLabel = resolveThemeLabel(theme, tLookup)
             return (
               <button
                 key={theme.id}
@@ -1139,14 +1270,14 @@ function AppearanceSection({
          *  current OS-pref sibling). Saving the result clears the
          *  auto-pair via App-side updateGlyphSettings so the click
          *  doesn't fight the toggle. */}
-        <div className="px-4 py-3 border-t border-default flex items-center justify-between gap-3">
-          <div className="min-w-0 flex-1 text-xs text-fg-2">
+        <div className="px-4 py-3 border-t border-default flex flex-col gap-3">
+          <div className="text-xs text-fg-2">
             {t('appearanceSection.customizeHint', {
               defaultValue:
                 'Forks the active theme as a starting point. Your changes save to a new theme — bundled themes stay untouched. Import to load a theme JSON shared by someone else.',
             })}
           </div>
-          <div className="shrink-0 flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap justify-end">
             {/* PR3: Import button. Triggers the host file-dialog flow
              *  (read -> parseUserTheme -> save via existing CRUD). The
              *  host opens the dialog, surfaces errors via alert(), and
@@ -1599,6 +1730,7 @@ function NumberStepper({
   const { t } = useTranslation('settings')
   const [draft, setDraft] = useState<string>(value.toFixed(decimals))
   useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: mirrors numeric prop into the editable text buffer; the .toFixed string is stable when value/decimals don't change so React bails out.
     setDraft(value.toFixed(decimals))
   }, [value, decimals])
 
@@ -2346,6 +2478,7 @@ function PrivacySection({
   }, [])
   useEffect(() => {
     if (!current.autoUpdateCheck) return
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: mount-time background update check; runUpdateCheck stages state from a Tauri RPC response, which is exactly the external-system sync effects are for.
     runUpdateCheck()
     // Intentionally only runs when this section first mounts. Re-checks
     // happen via the manual "Check now" button.
@@ -2360,6 +2493,7 @@ function PrivacySection({
     if (current.autoUpdateApply !== 'auto') return
     if (updateApplying) return
     console.info('[trust updater] auto-apply branch')
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: auto-apply path triggered by an updateInfo arrival; runUpdateApply stages state from a Tauri RPC, gated above so it only fires when a real update appears.
     runUpdateApply()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [updateInfo])
@@ -2376,6 +2510,7 @@ function PrivacySection({
   const [expandedError, setExpandedError] = useState<string | null>(null)
   useEffect(() => {
     let cancelled = false
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: mount-time crash-log fetch; flips the spinner on before the async RPC and back off in .finally().
     setCrashLoading(true)
     invoke<ReadonlyArray<CrashEntryShape>>('trust_list_crashes')
       .then((list) => {
@@ -2768,6 +2903,653 @@ function PrivacySection({
   )
 }
 
+// Phase 3 of _plans/2026-05-20-claude-harness-coverage-infrastructure.md
+// (single toggle); Phase 4 added the drift toggles + "מה חדש ב-Claude"
+// gap list. Sections nest under one header so the user has a single
+// "Claude platform stuff" pane rather than three settings categories.
+interface ClaudeCoverageSectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+  featureGaps: ReadonlyArray<SettingsFeatureGap>
+  onSetGapStatus: (gapId: string, status: SettingsGapStatus) => Promise<void>
+  onDismissAllGaps: () => Promise<void>
+  // Phase 5: version info displayed at the top of this section.
+  claudeVersionInfo: SettingsClaudeVersionInfo | null
+}
+
+// User-facing label per kind. Order matters for the grouped render
+// (most-impactful first: tools, then commands, then everything else).
+const GAP_KIND_ORDER: ReadonlyArray<SettingsGapKind> = [
+  'tool',
+  'slashCommand',
+  'skill',
+  'plugin',
+  'mcpServer',
+  'agent',
+  'cliVersion',
+  'streamEventKey',
+]
+
+function ClaudeCoverageSection({
+  settings,
+  onPatch,
+  featureGaps,
+  onSetGapStatus,
+  onDismissAllGaps,
+  claudeVersionInfo: claudeVersionInfoProp,
+}: ClaudeCoverageSectionProps) {
+  const { t } = useTranslation('settings')
+  const useNewPipeline = Boolean(settings.harness?.useNewPipeline)
+  // Defaults: undefined → true. Both `drift.enabled` and `drift.banner`
+  // default-on; the user only sets `false` to opt out.
+  const driftEnabled = settings.harness?.drift?.enabled !== false
+  const driftBanner = settings.harness?.drift?.banner !== false
+  // Phase 5: same default-on pattern for the version-mismatch warning.
+  const versionMismatchWarn =
+    settings.harness?.versionMismatch?.warn !== false
+
+  // Phase 5 final fix (2026-05-21): the App-level claudeVersionInfo
+  // hydration kept getting stuck on "Loading…" across restarts because
+  // HMR doesn't re-run effects with [] deps and the initial mount
+  // sometimes raced the startup preflight. Rather than keep debugging
+  // upstream wiring, the section now fetches its own copy every time
+  // it mounts. The prop is used as the initial value (so we render
+  // something immediately when App did succeed), and the local fetch
+  // overwrites it when complete. Polling continues until installed is
+  // non-null OR we hit the timeout.
+  const [localVersion, setLocalVersion] =
+    useState<SettingsClaudeVersionInfo | null>(claudeVersionInfoProp)
+  useEffect(() => {
+    console.info('[settings claude-coverage] mounted — fetching version')
+    let cancelled = false
+    let attempts = 0
+    const MAX_ATTEMPTS = 10
+    const POLL_MS = 1000
+    const FALLBACK: SettingsClaudeVersionInfo = {
+      installed: null,
+      testedAgainst: '?',
+      status: 'unknown',
+    }
+    const tryFetch = async (): Promise<boolean> => {
+      attempts += 1
+      try {
+        const info = await invoke<SettingsClaudeVersionInfo>(
+          'glyph_get_claude_version'
+        )
+        if (cancelled) return true
+        setLocalVersion(info)
+        if (info.installed == null) {
+          console.info('[settings claude-coverage] version pending', {
+            attempt: attempts,
+            info,
+          })
+          return false
+        }
+        console.info('[settings claude-coverage] version ready', {
+          attempt: attempts,
+          info,
+        })
+        return true
+      } catch (e) {
+        console.warn('[settings claude-coverage] version fetch failed', {
+          attempt: attempts,
+          error: e,
+        })
+        return false
+      }
+    }
+    void tryFetch().then((done) => {
+      if (cancelled || done) return
+      const id = setInterval(() => {
+        if (cancelled) {
+          clearInterval(id)
+          return
+        }
+        if (attempts >= MAX_ATTEMPTS) {
+          console.warn(
+            '[settings claude-coverage] version fetch gave up — using fallback',
+            { attempts }
+          )
+          clearInterval(id)
+          setLocalVersion(FALLBACK)
+          return
+        }
+        void tryFetch().then((d) => {
+          if (d) clearInterval(id)
+        })
+      }, POLL_MS)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+  // Effective value: local fetch wins (always populated within ~10s);
+  // falls back to the prop if for some reason local hasn't landed yet.
+  const claudeVersionInfo = localVersion ?? claudeVersionInfoProp
+
+  // v0.2 #4 (2026-05-21): manual changelog probe. Opt-in only — the user
+  // clicks the button. Best-effort HTML scrape against code.claude.com;
+  // explicitly flagged as fragile in the UI copy because the page shape
+  // is not contract-stable. The Phase 4 plan deferred this; revisiting
+  // now with a frontend-side fetch (avoids adding reqwest to Cargo just
+  // for this one button — the WebView already has fetch() available).
+  type ChangelogState =
+    | { kind: 'idle' }
+    | { kind: 'fetching' }
+    | { kind: 'error'; error: string }
+    | { kind: 'success'; headlines: string[] }
+  const [changelogState, setChangelogState] = useState<ChangelogState>({
+    kind: 'idle',
+  })
+  const fetchChangelog = useCallback(async () => {
+    console.info('[drift changelog] probe begin')
+    setChangelogState({ kind: 'fetching' })
+    try {
+      const resp = await fetch('https://code.claude.com/changelog', {
+        method: 'GET',
+        redirect: 'follow',
+      })
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`)
+      }
+      const body = await resp.text()
+      if (body.length > 256 * 1024) {
+        throw new Error(
+          `body too large (${body.length} bytes) — refusing to parse`
+        )
+      }
+      // Naïve extraction. Looks for markdown ##/### headers AND HTML
+      // <h2>/<h3> tags. The page shape is documented to be fragile —
+      // we cap output at 20 entries and trim weird characters.
+      const headlines: string[] = []
+      const lines = body.split(/\r?\n/)
+      for (const raw of lines) {
+        if (headlines.length >= 20) break
+        const line = raw.trim()
+        if (!line) continue
+        let h: string | null = null
+        if (line.startsWith('## ')) h = line.slice(3)
+        else if (line.startsWith('### ')) h = line.slice(4)
+        else {
+          const m = line.match(/<h[23][^>]*>(.*?)<\/h[23]>/i)
+          if (m) h = m[1]
+        }
+        if (h) {
+          const cleaned = h
+            .replace(/<[^>]+>/g, '')
+            .replace(/\p{Cc}/gu, '')
+            .trim()
+          if (cleaned && cleaned.length < 200) {
+            headlines.push(cleaned)
+          }
+        }
+      }
+      console.info('[drift changelog] probe ok', {
+        bytes: body.length,
+        headlines: headlines.length,
+      })
+      setChangelogState({ kind: 'success', headlines })
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+      console.warn('[drift changelog] probe failed', { error: message })
+      setChangelogState({ kind: 'error', error: message })
+    }
+  }, [])
+
+  const gapKindLabel = (kind: SettingsGapKind) =>
+    t(
+      `claudeCoverageSection.gapKind${kind.charAt(0).toUpperCase()}${kind.slice(1)}`,
+      kind
+    )
+
+  // Phase 5: pill style + label per version status. Match=neutral green,
+  // others=amber so the user's eye lands on the mismatch row.
+  const versionStatusStyles: Record<
+    SettingsClaudeVersionStatus,
+    { pillBg: string; pillText: string; iconBg: string }
+  > = {
+    match: {
+      pillBg: 'bg-emerald-50 border-emerald-200',
+      pillText: 'text-emerald-800',
+      iconBg: 'bg-emerald-500',
+    },
+    newer: {
+      pillBg: 'bg-amber-50 border-amber-200',
+      pillText: 'text-amber-800',
+      iconBg: 'bg-amber-500',
+    },
+    older: {
+      pillBg: 'bg-amber-50 border-amber-200',
+      pillText: 'text-amber-800',
+      iconBg: 'bg-amber-500',
+    },
+    unknown: {
+      pillBg: 'bg-amber-50 border-amber-200',
+      pillText: 'text-amber-800',
+      iconBg: 'bg-amber-500',
+    },
+  }
+  const versionStatusLabel = (s: SettingsClaudeVersionStatus) =>
+    t(
+      `claudeCoverageSection.versionStatus${s.charAt(0).toUpperCase()}${s.slice(1)}`,
+      s
+    )
+
+  const newCount = featureGaps.filter((g) => g.status === 'new').length
+
+  return (
+    <section
+      aria-labelledby="settings-claude-coverage"
+      className="space-y-6"
+    >
+      <header className="space-y-1">
+        <h2
+          id="settings-claude-coverage"
+          className="text-base font-semibold text-fg-1"
+        >
+          {t('claudeCoverageSection.title')}
+        </h2>
+        <p className="text-xs text-fg-2 leading-relaxed">
+          {t('claudeCoverageSection.subtitle')}
+        </p>
+      </header>
+      <div className="space-y-4">
+        <h3 className="text-sm font-semibold text-fg-1">
+          {t('claudeCoverageSection.versionHeading')}
+        </h3>
+        {claudeVersionInfo ? (
+          <div
+            className={
+              'rounded-lg border px-3 py-2.5 flex items-center gap-3 ' +
+              versionStatusStyles[claudeVersionInfo.status].pillBg
+            }
+          >
+            <span
+              aria-hidden
+              className={
+                'w-2 h-2 rounded-full shrink-0 ' +
+                versionStatusStyles[claudeVersionInfo.status].iconBg
+              }
+            />
+            <div className="flex-1 min-w-0 text-[12.5px] leading-snug space-y-0.5">
+              <div className={versionStatusStyles[claudeVersionInfo.status].pillText}>
+                {versionStatusLabel(claudeVersionInfo.status)}
+              </div>
+              <div className="text-fg-2 font-mono" dir="ltr">
+                {t('claudeCoverageSection.versionInstalled')}:{' '}
+                {claudeVersionInfo.installed ??
+                  t('claudeCoverageSection.versionUnknown')}
+                {' · '}
+                {t('claudeCoverageSection.versionTestedAgainst')}:{' '}
+                {claudeVersionInfo.testedAgainst}
+              </div>
+            </div>
+          </div>
+        ) : (
+          <p className="text-xs text-fg-3">{t('common.loading')}</p>
+        )}
+        <SettingRow
+          label={t('claudeCoverageSection.versionMismatchWarn')}
+          hint={t('claudeCoverageSection.versionMismatchWarnHint')}
+        >
+          <ToggleSwitch
+            checked={versionMismatchWarn}
+            onChange={(next) => {
+              console.info(
+                '[settings claude-coverage] toggle versionMismatch.warn',
+                { next }
+              )
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  versionMismatch: {
+                    ...(settings.harness?.versionMismatch ?? {}),
+                    warn: next,
+                  },
+                },
+              })
+            }}
+            label={
+              versionMismatchWarn
+                ? t('common.enabled')
+                : t('common.disabled')
+            }
+          />
+        </SettingRow>
+      </div>
+      <div className="space-y-4">
+        <h3 className="text-sm font-semibold text-fg-1">
+          {t('claudeCoverageSection.controlsHeading')}
+        </h3>
+        <SettingRow
+          label={t('claudeCoverageSection.includeHookEvents')}
+          hint={t('claudeCoverageSection.includeHookEventsHint')}
+        >
+          <ToggleSwitch
+            checked={Boolean(settings.harness?.includeHookEvents)}
+            onChange={(next) => {
+              console.info(
+                '[settings claude-coverage] toggle includeHookEvents',
+                { next }
+              )
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  includeHookEvents: next,
+                },
+              })
+            }}
+            label={
+              settings.harness?.includeHookEvents
+                ? t('common.enabled')
+                : t('common.disabled')
+            }
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('claudeCoverageSection.includePartialMessages')}
+          hint={t('claudeCoverageSection.includePartialMessagesHint')}
+        >
+          <ToggleSwitch
+            checked={Boolean(settings.harness?.includePartialMessages)}
+            onChange={(next) => {
+              console.info(
+                '[settings claude-coverage] toggle includePartialMessages',
+                { next }
+              )
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  includePartialMessages: next,
+                },
+              })
+            }}
+            label={
+              settings.harness?.includePartialMessages
+                ? t('common.enabled')
+                : t('common.disabled')
+            }
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('claudeCoverageSection.imageVisionEnabled')}
+          hint={t('claudeCoverageSection.imageVisionEnabledHint')}
+        >
+          <ToggleSwitch
+            checked={settings.harness?.imageVision?.enabled !== false}
+            onChange={(next) => {
+              console.info(
+                '[settings claude-coverage] toggle imageVision.enabled',
+                { next }
+              )
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  imageVision: {
+                    ...(settings.harness?.imageVision ?? {}),
+                    enabled: next,
+                  },
+                },
+              })
+            }}
+            label={
+              settings.harness?.imageVision?.enabled !== false
+                ? t('common.enabled')
+                : t('common.disabled')
+            }
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('claudeCoverageSection.fixtureCaptureEnabled')}
+          hint={t('claudeCoverageSection.fixtureCaptureEnabledHint')}
+        >
+          <ToggleSwitch
+            checked={Boolean(settings.harness?.fixtureCapture?.enabled)}
+            onChange={(next) => {
+              console.info(
+                '[settings claude-coverage] toggle fixtureCapture.enabled',
+                { next }
+              )
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  fixtureCapture: {
+                    ...(settings.harness?.fixtureCapture ?? {}),
+                    enabled: next,
+                  },
+                },
+              })
+            }}
+            label={
+              settings.harness?.fixtureCapture?.enabled
+                ? t('common.enabled')
+                : t('common.disabled')
+            }
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('claudeCoverageSection.useNewPipeline')}
+          hint={t('claudeCoverageSection.useNewPipelineHint')}
+        >
+          <ToggleSwitch
+            checked={useNewPipeline}
+            onChange={(next) => {
+              console.info('[settings claude-coverage] toggle useNewPipeline', {
+                next,
+              })
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  useNewPipeline: next,
+                },
+              })
+            }}
+            label={
+              useNewPipeline ? t('common.enabled') : t('common.disabled')
+            }
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('claudeCoverageSection.driftEnabled')}
+          hint={t('claudeCoverageSection.driftEnabledHint')}
+        >
+          <ToggleSwitch
+            checked={driftEnabled}
+            onChange={(next) => {
+              console.info('[settings claude-coverage] toggle drift.enabled', {
+                next,
+              })
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  drift: {
+                    ...(settings.harness?.drift ?? {}),
+                    enabled: next,
+                  },
+                },
+              })
+            }}
+            label={driftEnabled ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('claudeCoverageSection.driftBanner')}
+          hint={t('claudeCoverageSection.driftBannerHint')}
+        >
+          <ToggleSwitch
+            checked={driftBanner}
+            onChange={(next) => {
+              console.info('[settings claude-coverage] toggle drift.banner', {
+                next,
+              })
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  drift: {
+                    ...(settings.harness?.drift ?? {}),
+                    banner: next,
+                  },
+                },
+              })
+            }}
+            label={driftBanner ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        <p className="text-xs text-fg-2 leading-relaxed">
+          {t('claudeCoverageSection.restartNote')}
+        </p>
+      </div>
+      <div className="space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="text-sm font-semibold text-fg-1">
+            {t('claudeCoverageSection.whatsNewHeading')}
+          </h3>
+          {newCount > 0 && (
+            <button
+              type="button"
+              onClick={async () => {
+                console.info('[settings claude-coverage] dismiss_all', {
+                  newCount,
+                })
+                try {
+                  await onDismissAllGaps()
+                } catch (e) {
+                  console.error('[settings claude-coverage] dismiss_all failed', e)
+                }
+              }}
+              className="text-xs rounded-full border border-strong px-3 py-1 text-fg-1 hover:bg-surface-1 transition-colors"
+            >
+              {t('claudeCoverageSection.whatsNewDismissAll')}
+            </button>
+          )}
+        </div>
+        {featureGaps.length === 0 ? (
+          <p className="text-xs text-fg-2 leading-relaxed">
+            {t('claudeCoverageSection.whatsNewEmpty')}
+          </p>
+        ) : (
+          <div className="space-y-4">
+            {GAP_KIND_ORDER.map((kind) => {
+              const rows = featureGaps.filter((g) => g.kind === kind)
+              if (rows.length === 0) return null
+              return (
+                <div key={kind} className="space-y-2">
+                  <div className="text-[11px] font-medium text-fg-2 uppercase tracking-wide">
+                    {gapKindLabel(kind)}
+                    <span className="ms-2 text-fg-3 normal-case font-normal">
+                      ({rows.length})
+                    </span>
+                  </div>
+                  <ul className="space-y-1.5">
+                    {rows.map((gap) => (
+                      <li
+                        key={gap.id}
+                        className="flex items-center gap-3 rounded-md border border-default bg-surface-0 px-3 py-2"
+                      >
+                        <span
+                          dir="auto"
+                          className="flex-1 text-sm font-mono text-fg-1 truncate"
+                          title={gap.name}
+                        >
+                          {gap.name}
+                        </span>
+                        <select
+                          value={gap.status}
+                          onChange={(e) => {
+                            const next = e.target.value as SettingsGapStatus
+                            console.info(
+                              '[settings claude-coverage] set_status',
+                              { id: gap.id, status: next }
+                            )
+                            void onSetGapStatus(gap.id, next)
+                          }}
+                          className="text-xs rounded-md border border-strong bg-surface-0 px-2 py-1 text-fg-1"
+                        >
+                          <option value="new">
+                            {t('claudeCoverageSection.gapStatusNew')}
+                          </option>
+                          <option value="acknowledged">
+                            {t('claudeCoverageSection.gapStatusAcknowledged')}
+                          </option>
+                          <option value="wontDo">
+                            {t('claudeCoverageSection.gapStatusWontDo')}
+                          </option>
+                        </select>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )
+            })}
+          </div>
+        )}
+      </div>
+      {/* v0.2 #4: manual changelog probe. Sits below the auto-detected
+          gap list as a fallback / sanity check. Explicitly fragile in
+          the copy so the user doesn't take headlines as gospel. */}
+      <div className="space-y-3">
+        <h3 className="text-sm font-semibold text-fg-1">
+          {t('claudeCoverageSection.changelogHeading')}
+        </h3>
+        <p className="text-xs text-fg-2 leading-relaxed">
+          {t('claudeCoverageSection.changelogIntro')}
+        </p>
+        <button
+          type="button"
+          onClick={() => void fetchChangelog()}
+          disabled={changelogState.kind === 'fetching'}
+          className={
+            'text-xs rounded-full border border-strong px-3 py-1 transition-colors ' +
+            (changelogState.kind === 'fetching'
+              ? 'text-fg-3 cursor-not-allowed'
+              : 'text-fg-1 hover:bg-surface-1 cursor-pointer')
+          }
+        >
+          {changelogState.kind === 'fetching'
+            ? t('claudeCoverageSection.changelogFetching')
+            : t('claudeCoverageSection.changelogCheck')}
+        </button>
+        {changelogState.kind === 'error' && (
+          <p
+            dir="ltr"
+            className="text-xs text-amber-700 dark:text-amber-300 font-mono"
+          >
+            {t('claudeCoverageSection.changelogError', {
+              error: changelogState.error,
+            })}
+          </p>
+        )}
+        {changelogState.kind === 'success' && (
+          changelogState.headlines.length === 0 ? (
+            <p className="text-xs text-fg-3">
+              {t('claudeCoverageSection.changelogEmpty')}
+            </p>
+          ) : (
+            <div className="space-y-2">
+              <div className="text-[11px] font-medium text-fg-2 uppercase tracking-wide">
+                {t('claudeCoverageSection.changelogResultsHeading', {
+                  count: changelogState.headlines.length,
+                })}
+              </div>
+              <ul className="space-y-1.5">
+                {changelogState.headlines.map((h, i) => (
+                  <li
+                    key={i}
+                    className="rounded-md border border-default bg-surface-0 px-3 py-1.5 text-sm text-fg-1"
+                    dir="auto"
+                  >
+                    {h}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )
+        )}
+      </div>
+    </section>
+  )
+}
+
 function AccountsSection() {
   const { t } = useTranslation('settings')
   const [file, setFile] = useState<AccountsFileShape | null>(null)
@@ -2819,7 +3601,9 @@ function AccountsSection() {
   // listeners (mounted once) always see fresh values without re-binding.
   // Same pattern RightSidebar uses for its drag-out closures.
   const loginRef = useRef<LoginInFlight | null>(null)
-  loginRef.current = login
+  useEffect(() => {
+    loginRef.current = login
+  })
 
   const reload = useCallback(async () => {
     try {

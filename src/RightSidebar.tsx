@@ -56,7 +56,12 @@ export interface ClaudeNativeRow {
   title: string
   firstTimestamp: string | null
   lastModified: number
-  searchPreview?: string
+  // The Rust side (ClaudeProjectSessionMeta::search_preview) always
+  // produces a string — possibly empty when the head window had no text,
+  // but never null. Marking this required keeps the App-side handler
+  // signatures assignable to the sidebar's onOpenClaudeNative /
+  // onContextMenuClaudeNative props without an unsafe cast.
+  searchPreview: string
 }
 
 interface RightSidebarProps {
@@ -254,8 +259,10 @@ export function RightSidebar({
   // without re-binding. Same pattern the TabStrip uses.
   const onDragOutArchiveRef = useRef(onDragOutArchive)
   const onDragOutClaudeRef = useRef(onDragOutClaude)
-  onDragOutArchiveRef.current = onDragOutArchive
-  onDragOutClaudeRef.current = onDragOutClaude
+  useEffect(() => {
+    onDragOutArchiveRef.current = onDragOutArchive
+    onDragOutClaudeRef.current = onDragOutClaude
+  })
   useEffect(() => {
     const onDragOver = (e: DragEvent) => {
       // Capture latest cursor coords during the drag - used as the

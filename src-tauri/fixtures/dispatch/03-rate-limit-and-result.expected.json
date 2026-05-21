@@ -1,0 +1,10 @@
+[
+  {
+    "event_key": "rate_limit_event/-/-/-",
+    "route": "handle_rate_limit_event"
+  },
+  {
+    "event_key": "result/success/-/-",
+    "route": "handle_result"
+  }
+]

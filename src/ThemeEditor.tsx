@@ -102,6 +102,11 @@ const SLOT_GROUPS: readonly SlotGroup[] = [
       'info',
       'info-fg',
     ],
+    // Status fg/bg pairs were missing from the gauntlet — a user could
+    // ship `warning-fg #ddd on warning #eee` (1.05:1) and pass schema
+    // validation. The meter surfaces the worst of the four pairs as
+    // the headline ratio; per-slot inspection lives in the visual swatch.
+    contrastPair: { fg: 'error-fg', bg: 'error', label: 'Error foreground over error' },
   },
   {
     id: 'code',
@@ -178,7 +183,10 @@ function SlotPicker({
   onChange: (next: string) => void
 }) {
   const [draft, setDraft] = useState(value)
-  useEffect(() => setDraft(value), [value])
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: mirrors external prop into a draft buffer for free-form text edits; React's bailout when value is unchanged is the natural guard.
+    setDraft(value)
+  }, [value])
   // Hex inputs only accept exact-format values. For rgba()/oklch() the
   // text field is the source of truth; the color picker shows the
   // closest hex approximation if the browser can parse it.
@@ -339,6 +347,7 @@ export function ThemeEditor({
   // Reactive so typing the label updates the slug in real time.
   useEffect(() => {
     if (slugEdited) return
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: derives slug from name when user hasn't manually edited; React's bailout on identical string prevents cascading renders.
     setSlug(slugifyThemeLabel(name))
   }, [name, slugEdited])
 
@@ -362,6 +371,7 @@ export function ThemeEditor({
 
   // Validation gauntlet for the save button's enabled/disabled state +
   // the error tooltip. Re-runs on every render but it's cheap.
+  // eslint-disable-next-line react-hooks/preserve-manual-memoization -- justified: deps include readonly prop arrays whose identity the Compiler can't track; the manual memo is intentional to gate re-validation on real changes.
   const validation = useMemo<{ valid: boolean; reason: string | null }>(() => {
     if (name.trim().length < 1 || name.length > 60) {
       return { valid: false, reason: 'Name must be 1-60 characters' }

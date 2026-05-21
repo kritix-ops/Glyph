@@ -1,0 +1,1 @@
+{"type":"system","subtype":"init","cwd":"C:\\Projects\\Glyph","session_id":"abc","tools":["Bash","Read","AskUserQuestion"],"slash_commands":["/clear","/init"],"skills":[],"plugins":[],"mcp_servers":[],"agents":[],"model":"claude-opus-4-7","claude_code_version":"2.1.142"}

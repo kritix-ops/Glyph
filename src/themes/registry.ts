@@ -172,6 +172,11 @@ export type ThemeFamily =
   | 'tokyo-night'
   | 'gruvbox'
   | 'rose-pine'
+  // User-defined themes (parseUserTheme). Kept in the union so the
+  // resolveThemeLabel guard `theme.family === 'user'` typechecks
+  // without a cast, and so callers iterating ThemeFamily don't
+  // silently lose a runtime tag.
+  | 'user'
 
 export interface ThemeMeta {
   // Slug. Stable identity for settings + saved theme JSON. Hyphen-cased,
@@ -1424,7 +1429,7 @@ export function parseUserTheme(raw: string): ParseUserThemeResult {
     id: obj.id,
     labelKey: obj.label,
     descriptionKey: (obj.description as string | undefined) ?? '',
-    family: 'user' as ThemeFamily,
+    family: 'user',
     appearance: obj.appearance,
     swatches,
     codeMirrorThemeKey: cmKey,
@@ -1571,7 +1576,7 @@ export function resolveThemeFamilyLabel(
 function parseHexToRGBInternal(value: string): [number, number, number] | null {
   const m = value.trim().match(/^#([0-9a-fA-F]{3,8})$/)
   if (!m) return null
-  let hex = m[1]
+  let hex = m[1] ?? ''
   if (hex.length === 3) hex = hex.split('').map((c) => c + c).join('')
   if (hex.length !== 6 && hex.length !== 8) return null
   const r = parseInt(hex.slice(0, 2), 16)
@@ -1580,8 +1585,50 @@ function parseHexToRGBInternal(value: string): [number, number, number] | null {
   if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return null
   return [r, g, b]
 }
+// Browser-backed parser for non-hex formats (rgb, rgba, hsl, hsla, oklch,
+// named colors, system colors). The canvas 2D context normalizes any
+// valid CSS color to either `#rrggbb` or `rgba(r, g, b, a)` when read
+// back from fillStyle. Invalid values leave fillStyle at the sentinel
+// we set right before — that's how we detect parse failure.
+let cachedCanvasCtx: CanvasRenderingContext2D | null | undefined
+function getColorParseCtx(): CanvasRenderingContext2D | null {
+  if (cachedCanvasCtx !== undefined) return cachedCanvasCtx
+  if (typeof document === 'undefined') {
+    cachedCanvasCtx = null
+    return null
+  }
+  const canvas = document.createElement('canvas')
+  canvas.width = 1
+  canvas.height = 1
+  cachedCanvasCtx = canvas.getContext('2d')
+  return cachedCanvasCtx
+}
+function parseAnyColorToRGB(value: string): [number, number, number] | null {
+  // Fast path for hex — no canvas allocation needed.
+  const hex = parseHexToRGBInternal(value)
+  if (hex) return hex
+  const ctx = getColorParseCtx()
+  if (!ctx) return null
+  // Sentinel: a fully-transparent rgba the user is unlikely to type.
+  // After assignment, if fillStyle is still this exact string, the
+  // browser rejected the user's value as invalid.
+  const SENTINEL = 'rgba(0, 0, 0, 0)'
+  ctx.fillStyle = '#000000'
+  ctx.fillStyle = SENTINEL
+  ctx.fillStyle = value
+  const normalized = ctx.fillStyle as string
+  if (normalized === SENTINEL && value.trim().toLowerCase().replace(/\s+/g, '') !== 'rgba(0,0,0,0)') {
+    return null
+  }
+  // Normalized form is either '#rrggbb' or 'rgba(r, g, b, a)'.
+  const hexRedo = parseHexToRGBInternal(normalized)
+  if (hexRedo) return hexRedo
+  const m = normalized.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/)
+  if (!m) return null
+  return [parseInt(m[1] ?? '0', 10), parseInt(m[2] ?? '0', 10), parseInt(m[3] ?? '0', 10)]
+}
 function relativeLuminance(value: string): number | null {
-  const rgb = parseHexToRGBInternal(value)
+  const rgb = parseAnyColorToRGB(value)
   if (!rgb) return null
   const channel = (c: number): number => {
     const s = c / 255
