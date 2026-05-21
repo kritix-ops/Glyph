@@ -1,0 +1,24 @@
+# Force LF line endings for code + fixtures so a Windows checkout doesn't
+# rewrite CRLF and produce spurious diffs / break the fixture replay test.
+# Phase 6c requirement (_plans/2026-05-21-phase6c-fixture-replay-and-ci.md).
+* text=auto eol=lf
+
+# Windows script files keep CRLF — they're invoked by cmd.exe / nsis and
+# expect that line ending.
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+
+# Binary assets — never line-end-normalize.
+*.png   binary
+*.jpg   binary
+*.jpeg  binary
+*.gif   binary
+*.ico   binary
+*.icns  binary
+*.mp4   binary
+*.pdf   binary
+*.woff  binary
+*.woff2 binary
+*.ttf   binary
+*.otf   binary

@@ -24,10 +24,10 @@
       }
     ],
     "security": {
-      "csp": null,
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: https://asset.localhost; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https://api.anthropic.com http://127.0.0.1:* http://localhost:*; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'none'",
       "assetProtocol": {
         "enable": true,
-        "scope": ["**"]
+        "scope": ["$APPLOCALDATA/**", "$APPDATA/**", "$RESOURCE/**", "$TEMP/**"]
       }
     }
   },
@@ -41,7 +41,7 @@
       "endpoints": [
         "https://github.com/kritix-ops/Glyph/releases/latest/download/latest.json"
       ],
-      "pubkey": ""
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEM3Qzg1MkE0OTZCNDhCNTYKUldSV2k3U1dwRkxJeDZqbTYvckE3WlJqOFJGOWY0d29JTVo5cExyV3hrVmwxS0cwZTlCcWE5SzEK"
     }
   },
   "bundle": {
