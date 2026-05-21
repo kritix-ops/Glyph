@@ -97,6 +97,16 @@ import { ThemeEditor } from './ThemeEditor'
 // surface and gives less context.
 import { ThemeInstallConfirm } from './ThemeInstallConfirm'
 
+// C3 extraction: accounts.json mirror + reload listener.
+// useAccountSync owns the accountsFile state + the load/refresh
+// effect; App.tsx still owns the 3-line module-slot mirror so
+// newSession() picks up the current window's account without a
+// prop drill across 14 call sites.
+import {
+  useAccountSync,
+  type Account as AccountModalAccount,
+} from './useAccountSync'
+
 // PR1a polish: theme labels live in src/i18n/locales/{en,he}.ts under
 // settings.themeCatalog.<id>.label and are resolved at render time via
 // resolveThemeLabel(theme, t). The hardcoded English table that lived
@@ -9602,18 +9612,9 @@ function preflightCopy(
   }
 }
 
-interface AccountModalAccount {
-  id: string
-  label: string
-  color: string
-  lastKnown: {
-    email?: string | null
-    org?: string | null
-    subscription?: string | null
-    authMethod?: string | null
-    loggedIn?: boolean | null
-  }
-}
+// AccountModalAccount is now `Account` exported from useAccountSync;
+// re-aliased on import above so this site and AccountModalProps
+// below don't need to change.
 interface AccountModalProps {
   onClose: () => void
   // The account bound to the CURRENT chat session — what the user is
@@ -14474,76 +14475,24 @@ function App() {
   }, [])
 
   const [sessions, setSessions] = useState<Session[]>(() => [newSession(1)])
-  // Phase 0.5 PR4: full accounts.json shape held at App level so the
-  // per-tab indicator (chunk 2), window-chrome switcher (chunk 3), and
-  // per-empty-tab pill (chunk 4) all consume the same source of truth.
-  // Loaded once on mount via glyph_list_accounts and refreshed when the
-  // Settings > Accounts pane emits glyph:accounts-changed (after
-  // add/remove/recolor/set-default/set-window-account).
-  // Account shape kept in sync with AccountModalAccount (lastKnown
-  // required, inner fields optional) — the bell-icon modal consumes
-  // this array verbatim, so the local state must satisfy that prop
-  // contract without an unsafe cast at the call site.
-  const [accountsFile, setAccountsFile] = useState<{
-    accounts: AccountModalAccount[]
-    defaultAccountId: string | null
-    perWindowAccount: Record<string, string>
-  } | null>(null)
-  const accountColorById = useMemo(() => {
-    const m: Record<string, string> = {}
-    if (accountsFile) for (const a of accountsFile.accounts) m[a.id] = a.color
-    return m
-  }, [accountsFile])
-  // Which account this window has bound as its default (for new-tab
-  // inheritance + the window-chrome switcher chip). Derived in render
-  // from accountsFile + the current window's label; the actual mutator
-  // is glyph_set_window_account, called from the switcher.
-  const currentWindowLabel = useMemo(() => getCurrentWebviewWindow().label, [])
-  const currentWindowAccountId = useMemo(() => {
-    if (!accountsFile) return null
-    return (
-      accountsFile.perWindowAccount[currentWindowLabel] ??
-      accountsFile.defaultAccountId ??
-      null
-    )
-  }, [accountsFile, currentWindowLabel])
+  // C3 extraction: accounts.json mirror + reload listener live in
+  // useAccountSync. See src/useAccountSync.ts.
+  const {
+    accountsFile,
+    setAccountsFile,
+    accountColorById,
+    currentWindowLabel,
+    currentWindowAccountId,
+  } = useAccountSync()
   // Mirror into the module-level slot newSession() reads from so
   // freshly-created tabs immediately carry the correct accountId in
   // React state. Without this, the dot wouldn't appear on a brand-new
   // tab until the next app launch (when fromPersisted would pick up
-  // the disk-stamped value).
+  // the disk-stamped value). Stays in App because the slot is also
+  // in App.tsx and shared across the 14 newSession() call sites.
   useEffect(() => {
     __currentWindowAccountIdForNewSession = currentWindowAccountId ?? undefined
   }, [currentWindowAccountId])
-  useEffect(() => {
-    let cancelled = false
-    const load = async () => {
-      try {
-        const f = await invoke<typeof accountsFile>('glyph_list_accounts')
-        if (cancelled || !f) return
-        setAccountsFile(f)
-        console.info('[glyph account] accounts loaded', {
-          count: f.accounts.length,
-          windowDefault:
-            f.perWindowAccount[currentWindowLabel] ?? f.defaultAccountId,
-        })
-      } catch (e) {
-        console.warn('[glyph account] accounts load failed', e)
-      }
-    }
-    void load()
-    let un: UnlistenFn | null = null
-    void listen<unknown>('glyph:accounts-changed', () => {
-      void load()
-    }).then((u) => {
-      if (cancelled) u()
-      else un = u
-    })
-    return () => {
-      cancelled = true
-      un?.()
-    }
-  }, [currentWindowLabel])
   // Composer history per workspace. Loaded once on mount from history.json
   // (handled by the effect below), then mutated locally on every submit and
   // saved back debounced. Read by Composer's Up/Down nav and by
