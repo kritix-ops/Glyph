@@ -1,5 +1,38 @@
 # 2026-05-22 — C3: App.tsx Extraction
 
+## Status: SHIPPED (2026-05-22, commits 89f7f41..dc88987)
+
+All five proposed extractions landed, each as its own commit:
+1. `89f7f41 refactor(c3): extract useAccountSync from App.tsx`
+2. `5baeef2 refactor(c3): extract useFindBar from App.tsx`
+3. `79442d1 refactor(c3): extract useThemeHost from App.tsx`
+4. `312d9d9 refactor(c3): extract PermissionFlow + usePermission from App.tsx`
+5. `dc88987 refactor(c3): move KeybindingsModal + HooksModal to own files`
+
+**Result:** App.tsx 24,177 → 23,093 lines (-1,084 lines, -4.5%).
+Short of the aspirational <6,000-line target; the realistic ceiling
+for "five conceptually-isolated extractions" was lower than the plan
+expected because the hot zones (mega-effect session stream, render
+tree of the chat surface, modal soup) are still in App. Stretch goal
+**useSessionStream** is deferred to its own session and remains the
+obvious next target.
+
+**Deviations from plan:**
+- Files are flat at `src/` (not `src/hooks/`, `src/components/`)
+  per Yoav's call — matches the existing FindBar.tsx /
+  RightSidebar.tsx / SettingsView.tsx convention.
+- PermissionFlow split into two files (PermissionFlow.tsx +
+  usePermission.ts) because Fast Refresh requires component files
+  to export only components. The plan asked for one file but the
+  tooling refused.
+- The plan's third PermissionFlow target ("PermissionDialog
+  component") didn't exist; only BypassConfirmModal was defined.
+  Scope reduced accordingly.
+
+**Verification:** type-check (`tsc -b`) clean, lint clean
+(28 pre-existing warnings, 0 errors), all 50 backend tests + fixture
+replay pass.
+
 ## Origin
 Carried over from the comprehensive QA pass executed 2026-05-21
 (`_plans/2026-05-21-qa-pass-execution.md`). That pass shipped every

@@ -6,15 +6,18 @@ Three commits landed:
 2. `f761bbf fix(rtl,i18n): per-line direction on multi-line bubbles + extract hardcoded strings`
 3. `ba18a05 feat(qa): type-safety, observability, tests, CI, theme correctness, dep pinning`
 
-**C3 (App.tsx extraction) was the only Critical item deferred** — its own
-plan lives at `_plans/2026-05-22-c3-app-tsx-extraction.md` for the next
-session to pick up. Detailed completion checklist below.
+**C3 (App.tsx extraction) shipped 2026-05-22** in commits 89f7f41..dc88987.
+Five extractions landed (useAccountSync, useFindBar, useThemeHost,
+PermissionFlow + usePermission, KeybindingsModal + HooksModal), each as
+its own commit per the plan's bisect-friendly requirement. App.tsx is
+down from 24,177 to 23,093 lines (-1,084). Detailed completion
+checklist below.
 
 ## Goal
 Execute the comprehensive QA audit findings from most critical to lowest, in one session, with verification at each step.
 
 ## Out of scope (deferred to dedicated sessions)
-- **C3 — App.tsx extraction (24,103 lines → modules)**: requires its own multi-session effort. Will save a separate plan.
+- ~~**C3 — App.tsx extraction (24,103 lines → modules)**: requires its own multi-session effort. Will save a separate plan.~~ **SHIPPED 2026-05-22** in commits 89f7f41..dc88987. Five extractions landed. App.tsx down from 24,177 → 23,093 lines (-1,084). Stretch goal (useSessionStream) deferred — own session.
 - **noUncheckedIndexedAccess**: enabled briefly during Phase C, cascaded to 148 errors across hot paths. Reverted; `strict: true` alone landed cleanly. Migration belongs in its own session.
 - **M3 — MCP server readiness handshake**: requires careful refactor of start_mcp_server return path so callers wait for the first health check. Deferred — the current race is rare and the timeout in L3 bounds the worst case.
 - **M4 — Pre-spawn vision validation**: substantial refactor moving vision encode out of `tokio::spawn`. Deferred to its own PR.
@@ -66,8 +69,8 @@ Execute the comprehensive QA audit findings from most critical to lowest, in one
 - ✅ **L4**: `.gitattributes` with `* text=auto eol=lf` (Windows script files keep CRLF).
 - ✅ **L6**: `ErrorPayload` capped at 4 KiB via `cap_error_message` + `ErrorPayload::new` constructor with UTF-8 boundary safety.
 
-### Critical structural — DEFERRED to dedicated plan
-- ⏸ **C3** (App.tsx extraction): see `_plans/2026-05-22-c3-app-tsx-extraction.md`.
+### Critical structural — DONE 2026-05-22 in commits 89f7f41..dc88987
+- ✅ **C3** (App.tsx extraction): five hooks/components carved out per `_plans/2026-05-22-c3-app-tsx-extraction.md`. App.tsx 24,177 → 23,093 lines (-1,084). Each extraction landed as its own commit for bisect precision. Stretch goal (useSessionStream) deferred.
 
 ### Deferred items (own plans needed)
 - `noUncheckedIndexedAccess` migration
