@@ -80,9 +80,10 @@ import {
   SLOT_KEYS,
   findBundledTheme,
   findThemeInCatalog,
-  parseUserTheme,
+  // parseUserTheme + serializeUserTheme were used by the user-theme
+  // file ops that moved into useThemeHost (C3 extraction). The hook
+  // imports them directly from ./themes/registry.
   resolveThemeLabel,
-  serializeUserTheme,
   type SlotKey,
   type ThemeMeta,
 } from './themes/registry'
@@ -112,6 +113,14 @@ import {
 // refs that useFindBar exposes before flipping open) — every other
 // find concern lives in the hook.
 import { useFindBar } from './useFindBar'
+
+// C3 extraction: theme UX state (picker + user-themes catalog +
+// editor open/close + glyph:// install-confirm + resolvedTheme).
+// updateGlyphSettings + applyTheme stay in App because they're
+// the central settings updater and DOM-mutation pair that pair
+// with parseHexToRGB / shiftLightness / pickAccentFg. App passes
+// both into the hook so the hook stays UI-state-only.
+import { useThemeHost } from './useThemeHost'
 
 // PR1a polish: theme labels live in src/i18n/locales/{en,he}.ts under
 // settings.themeCatalog.<id>.label and are resolved at render time via
@@ -1378,9 +1387,9 @@ type KeybindingsSettings = Partial<Record<KeybindingActionId, string>>
 // the user keep a different favorite for light vs dark sessions while
 // the OS toggle still works. Cleared automatically when the user picks
 // a specific theme in the picker (see updateGlyphSettings).
-type ThemeAutoPair = { light: string; dark: string }
+export type ThemeAutoPair = { light: string; dark: string }
 
-interface GlyphSettings {
+export interface GlyphSettings {
   // Bumped on incompatible schema changes. Missing or older versions
   // trigger a migration backup (glyph-settings.backup-<iso>.json) before
   // the in-memory upgrade is persisted. See load effect below.
@@ -14809,42 +14818,11 @@ function App() {
   const [glyphSettings, setGlyphSettings] = useState<GlyphSettings>(
     DEFAULT_GLYPH_SETTINGS
   )
-  const [themePickerOpen, setThemePickerOpen] = useState(false)
-  // Resolved appearance ('light'|'dark') of the currently active theme. Used
-  // for the header sun/moon toggle and any other UI that needs a binary
-  // light/dark fact regardless of which sibling theme is picked. Updated
-  // by the effect below in response to both the user's themeId change AND
-  // OS prefers-color-scheme flips when themeAutoPair is set.
-  const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() => {
-    const resolved = resolveThemeId(
-      DEFAULT_GLYPH_SETTINGS.themeId,
-      DEFAULT_GLYPH_SETTINGS.themeAutoPair
-    )
-    return findBundledTheme(resolved)?.appearance ?? 'light'
-  })
-
-  // PR2: user-defined themes loaded from app_local_data_dir/themes/ at mount.
-  // Hydrated by the effect just below the settings-load effect. The picker
-  // grid in SettingsView and the /theme QuickPicker read from BUNDLED_THEMES
-  // PLUS this array so user themes appear alongside bundled. Empty until the
-  // first hydration completes (lazy-user safe: the picker just shows bundled).
-  const [userThemes, setUserThemes] = useState<ThemeMeta[]>([])
-  // Editor modal state. `null` = closed; otherwise carries the theme being
-  // edited (undefined `initialTheme` = creating a new one from a fork of the
-  // currently active theme).
-  const [themeEditorState, setThemeEditorState] = useState<{
-    initialTheme: ThemeMeta | undefined
-  } | null>(null)
-  // PR-polish: deep-link install confirmation state. Set by the
-  // onOpenUrl handler when a glyph://theme/install?url=… arrives;
-  // ThemeInstallConfirm reads it and renders the Glyph-styled confirm
-  // modal. null = no install pending. The state lives outside the
-  // handler closure so subsequent deep-link arrivals (while a prompt
-  // is already open) can replace the pending URL safely.
-  const [pendingThemeInstall, setPendingThemeInstall] = useState<{
-    fetchUrl: string
-    triggerUrl: string
-  } | null>(null)
+  // C3 extraction: theme picker / user themes / editor /
+  // install-confirm / resolvedTheme all live in useThemeHost. The
+  // hook call itself sits later in App() (after glyphSettings,
+  // settingsLoadedRef, and updateGlyphSettingsRef are declared).
+  // See src/useThemeHost.ts.
   const [keybindingsModalOpen, setKeybindingsModalOpen] = useState(false)
   const [statuslineModalOpen, setStatuslineModalOpen] = useState(false)
   const [renameModalOpen, setRenameModalOpen] = useState(false)
@@ -15341,469 +15319,36 @@ function App() {
     )
   }, [glyphSettings])
 
-  // PR2: hydrate user themes on mount. Each .json file in
-  // app_local_data_dir/themes/ becomes a ThemeMeta in userThemes, available
-  // in the picker grid + /theme QuickPicker alongside the bundled catalog.
-  // Per-theme parse failures are logged + skipped (rule 14: namespaced),
-  // not fatal - one bad file doesn't lock the user out of their others.
-  // If the active themeId happens to be a user theme, applyTheme re-fires
-  // here so the rendered output picks up the now-loaded palette (the
-  // earlier settings-load applyTheme ran before userThemes was populated
-  // and would have fallen through to FALLBACK_THEME_ID).
-  useEffect(() => {
-    let cancelled = false
-    ;(async () => {
-      try {
-        const slugs = await invoke<string[]>('glyph_list_user_themes')
-        if (cancelled) return
-        console.info('[glyph themes] hydrate start', { count: slugs.length })
-        const loaded: ThemeMeta[] = []
-        for (const slug of slugs) {
-          try {
-            const raw = await invoke<string>('glyph_load_user_theme', { slug })
-            const parsed = parseUserTheme(raw)
-            if (parsed.ok) {
-              loaded.push(parsed.theme)
-            } else {
-              console.warn('[glyph themes] reject user theme', {
-                slug,
-                reason: parsed.reason,
-              })
-            }
-          } catch (e) {
-            console.warn('[glyph themes] load failed', { slug, error: e })
-          }
-        }
-        if (cancelled) return
-        setUserThemes(loaded)
-        console.info('[glyph themes] hydrated', {
-          loaded: loaded.length,
-          skipped: slugs.length - loaded.length,
-        })
-        // Re-apply the theme if the active id is in the freshly-loaded
-        // user catalog. settingsLoadedRef gates the first re-apply so
-        // we don't fight the initial settings-load applyTheme.
-        if (settingsLoadedRef.current && loaded.some((t) => t.id === glyphSettings.themeId)) {
-          console.info('[glyph themes] re-apply with user catalog', {
-            themeId: glyphSettings.themeId,
-          })
-          applyTheme(
-            glyphSettings.themeId,
-            glyphSettings.themeAutoPair,
-            glyphSettings.themeLightnessOffset,
-            glyphSettings.appearance?.accentColor,
-            loaded
-          )
-        }
-      } catch (e) {
-        console.error('[glyph themes] hydrate failed:', e)
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  // PR2: save a user theme to disk. Mirrors the validation gauntlet in
-  // parseUserTheme (the editor's onSave passes us a fully-built ThemeMeta;
-  // we serialize + invoke the Rust command + update local state).
-  // Returns a promise the editor awaits so the modal can stay open while
-  // we persist and surface failures inline.
-  const saveUserTheme = useCallback(
-    async (theme: ThemeMeta): Promise<{ ok: true } | { ok: false; reason: string }> => {
-      try {
-        const json = serializeUserTheme(theme)
-        // Round-trip the JSON through the parser as a sanity check before
-        // touching disk - catches anything the editor missed that would
-        // make the saved file un-loadable on next launch.
-        const parsed = parseUserTheme(json)
-        if (!parsed.ok) {
-          console.warn('[glyph themes] save aborted (parse round-trip failed)', {
-            id: theme.id,
-            reason: parsed.reason,
-          })
-          return { ok: false, reason: parsed.reason }
-        }
-        await invoke('glyph_save_user_theme', { slug: theme.id, json })
-        setUserThemes((prev) => {
-          const filtered = prev.filter((t) => t.id !== theme.id)
-          return [...filtered, parsed.theme].sort((a, b) => a.id.localeCompare(b.id))
-        })
-        console.info('[glyph themes] saved', { id: theme.id })
-        return { ok: true }
-      } catch (e) {
-        console.error('[glyph themes] save failed', e)
-        return { ok: false, reason: String(e) }
-      }
-    },
-    []
-  )
-
   // Forward-ref to updateGlyphSettings (declared later). Same pattern as
   // fireSendRef / handleNewSessionRef - avoids the TDZ that direct
   // closure capture would hit inside deleteUserTheme below.
   const updateGlyphSettingsRef = useRef<((patch: Partial<GlyphSettings>) => void) | null>(null)
 
-  // PR2: delete a user theme. If the active themeId IS the one being
-  // deleted, fall back to the default before removing - otherwise the
-  // running app would render with a missing palette for one frame.
-  const deleteUserTheme = useCallback(
-    async (slug: string): Promise<void> => {
-      try {
-        if (glyphSettings.themeId === slug) {
-          console.info('[glyph themes] active theme deleted, falling back', {
-            from: slug,
-            to: FALLBACK_THEME_ID,
-          })
-          updateGlyphSettingsRef.current?.({
-            themeId: FALLBACK_THEME_ID,
-            themeAutoPair: { ...DEFAULT_THEME_AUTO_PAIR },
-          })
-        }
-        await invoke('glyph_delete_user_theme', { slug })
-        setUserThemes((prev) => prev.filter((t) => t.id !== slug))
-        console.info('[glyph themes] deleted', { slug })
-      } catch (e) {
-        console.error('[glyph themes] delete failed', e)
-      }
-    },
-    [glyphSettings.themeId]
-  )
-
-  // PR-polish: import a theme JSON file by URL (HTTPS only). Sibling
-  // to importUserTheme below - same validation + save pipeline, just
-  // with a fetch step in front instead of a file dialog. Security
-  // gauntlet (rule 13):
-  //   1. URL parse + https:// check (rejects http://, file://,
-  //      javascript:, data: and every other scheme)
-  //   2. fetch with Accept: application/json + cache:'no-store'
-  //   3. Content-Length cap (16 KiB) before reading body if the
-  //      server provides it
-  //   4. Length cap on the read body (some servers don't send
-  //      Content-Length)
-  //   5. parseUserTheme - same schema gate as file import
-  //   6. saveUserTheme - round-trip + Rust persistence
-  // Failures throw and the caller's onClick handler surfaces them
-  // via alert() (matches the existing import-from-file UX).
-  const importUserThemeFromUrl = useCallback(
-    async (rawUrl: string): Promise<void> => {
-      let parsed: URL
-      try {
-        parsed = new URL(rawUrl.trim())
-      } catch {
-        throw new Error('Invalid URL')
-      }
-      if (parsed.protocol !== 'https:') {
-        throw new Error(
-          'Only https:// URLs are allowed. http://, file://, javascript:, data:, and other schemes are blocked.'
-        )
-      }
-      console.info('[glyph themes] fetch theme URL', {
-        host: parsed.host,
-        path: parsed.pathname,
-      })
-      // QA finding (high): no timeout meant slow or hanging URLs left
-      // the user staring at silence. AbortSignal.timeout(10s) caps the
-      // pause; the throw surfaces as the "Import from URL failed: …"
-      // alert path. 10s is generous enough for slow Github CDN edges
-      // and short enough that a hung URL gets a clear failure.
-      const response = await fetch(parsed.toString(), {
-        headers: { Accept: 'application/json' },
-        cache: 'no-store',
-        signal: AbortSignal.timeout(10_000),
-      })
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status} ${response.statusText}`)
-      }
-      const contentLengthHeader = response.headers.get('content-length')
-      if (contentLengthHeader) {
-        const declared = parseInt(contentLengthHeader, 10)
-        if (Number.isFinite(declared) && declared > 16 * 1024) {
-          throw new Error(
-            `Theme file exceeds 16 KiB cap (server declared ${declared} bytes)`
-          )
-        }
-      }
-      const text = await response.text()
-      if (text.length > 16 * 1024) {
-        throw new Error(
-          `Theme file exceeds 16 KiB cap (${text.length} bytes after read)`
-        )
-      }
-      const parsedTheme = parseUserTheme(text)
-      if (!parsedTheme.ok) {
-        throw new Error(parsedTheme.reason)
-      }
-      const saveResult = await saveUserTheme(parsedTheme.theme)
-      if (!saveResult.ok) {
-        throw new Error(saveResult.reason)
-      }
-      updateGlyphSettingsRef.current?.({
-        themeId: parsedTheme.theme.id,
-        themeAutoPair: undefined,
-      })
-      console.info('[glyph themes] imported from URL', {
-        url: parsed.toString(),
-        slug: parsedTheme.theme.id,
-      })
-    },
-    [saveUserTheme]
-  )
-
-  // PR-polish: glyph:// custom URL handler. Registers a listener on
-  // mount for OS-routed deep-link URLs (single-instance + plugin-deep-link
-  // do the OS plumbing on the Rust side). Handles glyph://theme/install
-  // ?url=… by:
-  //   1. Parsing the URL with the WHATWG URL parser
-  //   2. Confirming protocol is glyph: + action is theme/install
-  //   3. Extracting the ?url= query param
-  //   4. Showing a NATIVE CONFIRMATION DIALOG with the full target URL
-  //      so drive-by clicks on glyph:// links in blog posts / Discord
-  //      can't auto-fetch (rule 13 - explicit user consent required
-  //      for any network read driven by an external URL)
-  //   5. On confirm, piping through the existing importUserThemeFromUrl
-  //      pipeline which already enforces HTTPS-only + 16 KiB cap +
-  //      parseUserTheme + save
-  //
-  // The handler is set up once at mount and stays for the app lifetime.
-  // The plugin's unlisten function is captured so a StrictMode double-
-  // invoke doesn't leak listeners.
-  useEffect(() => {
-    let unlisten: (() => void) | null = null
-    let cancelled = false
-    ;(async () => {
-      try {
-        const { onOpenUrl } = await import('@tauri-apps/plugin-deep-link')
-        const unsub = await onOpenUrl((urls) => {
-          if (cancelled) return
-          for (const url of urls) {
-            console.info('[glyph themes] deep-link received', { url })
-            let parsed: URL
-            try {
-              parsed = new URL(url)
-            } catch {
-              console.warn('[glyph themes] deep-link malformed', { url })
-              continue
-            }
-            if (parsed.protocol !== 'glyph:') {
-              console.warn('[glyph themes] deep-link wrong protocol', {
-                protocol: parsed.protocol,
-              })
-              continue
-            }
-            // glyph://theme/install -> host = 'theme', pathname = '/install'
-            if (parsed.host !== 'theme' || parsed.pathname !== '/install') {
-              console.warn('[glyph themes] deep-link unknown action', {
-                host: parsed.host,
-                pathname: parsed.pathname,
-              })
-              continue
-            }
-            const fetchUrl = parsed.searchParams.get('url')
-            if (!fetchUrl) {
-              console.warn('[glyph themes] deep-link missing url param', { url })
-              alert(
-                'Glyph theme install link is missing the ?url= parameter.'
-              )
-              continue
-            }
-            // QA finding (medium): validate the ?url= target IS HTTPS
-            // before showing the confirm modal. Without this, a
-            // glyph://theme/install?url=javascript:alert(1) link
-            // surfaces the confirm modal with "Full URL:
-            // javascript:alert(1)" and an empty origin - confusing UI
-            // even though the downstream importUserThemeFromUrl would
-            // block the network read. Better to reject at the boundary.
-            let validatedFetchUrl: URL
-            try {
-              validatedFetchUrl = new URL(fetchUrl)
-            } catch {
-              console.warn('[glyph themes] deep-link target is not a URL', {
-                fetchUrl,
-              })
-              alert(
-                `Glyph theme install link's ?url= isn't a valid URL: ${fetchUrl}`
-              )
-              continue
-            }
-            if (validatedFetchUrl.protocol !== 'https:') {
-              console.warn('[glyph themes] deep-link target is not https://', {
-                fetchUrl,
-                protocol: validatedFetchUrl.protocol,
-              })
-              alert(
-                `Glyph only installs themes from https:// URLs. Got: ${validatedFetchUrl.protocol}`
-              )
-              continue
-            }
-            // Explicit user consent gate (rule 13). Setting state
-            // pops the ThemeInstallConfirm modal which shows the origin
-            // domain in large text, the full URL in monospace, the
-            // triggering glyph:// URL as the "source", and an explicit
-            // Install button. Esc / Enter / backdrop click all cancel;
-            // Install requires an explicit click. Replaces the native
-            // window.confirm() that the first cut used - jarring visual
-            // surface + less context.
-            console.info('[glyph themes] deep-link prompting user', {
-              fetchUrl,
-              triggerUrl: url,
-            })
-            setPendingThemeInstall({ fetchUrl, triggerUrl: url })
-          }
-        })
-        if (cancelled) {
-          // Mount was cancelled before we got the unsubscribe handle;
-          // unsubscribe immediately to avoid a leaked listener.
-          unsub()
-        } else {
-          unlisten = unsub
-          console.info('[glyph themes] deep-link listener registered')
-        }
-      } catch (e) {
-        // Deep-link plugin not available (older Tauri build, dev env
-        // without registration, etc.). Logged but not fatal - the
-        // Import from URL... button is still available as the manual
-        // path so the user can still install themes.
-        console.warn('[glyph themes] deep-link init failed', e)
-      }
-    })()
-    return () => {
-      cancelled = true
-      if (unlisten) unlisten()
-    }
-    // importUserThemeFromUrl is stable via useCallback - intentionally
-    // not in the dep array so the listener doesn't re-register on every
-    // theme save.
-     
-  }, [])
-
-  // PR3: import a theme JSON file from arbitrary disk via the Tauri open
-  // dialog. Two-step pipeline:
-  //   1. open dialog -> Rust reads (with 16 KiB cap) -> raw JSON string
-  //   2. parseUserTheme validates schema + slot allowlist + per-value
-  //      deny regex; on success the parsed ThemeMeta saves through the
-  //      existing user-theme save flow so the new theme appears in the
-  //      picker grid immediately and survives restart.
-  // The whole flow logs at every step (rule 14) so a transcript shows
-  // exactly which file was picked, whether it parsed, and which slot
-  // failed if it didn't.
-  const importUserTheme = useCallback(async (): Promise<void> => {
-    try {
-      const picked = await open({
-        title: 'Import theme',
-        filters: [{ name: 'Glyph theme', extensions: ['json'] }],
-        multiple: false,
-      })
-      // open() returns string | string[] | null depending on the multiple
-      // flag. With multiple:false it's string | null; coerce defensively
-      // because the type union is wider in the declaration.
-      const path = typeof picked === 'string' ? picked : null
-      if (!path) {
-        console.info('[glyph themes] import cancelled by user')
-        return
-      }
-      console.info('[glyph themes] import path picked', { path })
-      const raw = await invoke<string>('glyph_import_user_theme', { path })
-      const parsed = parseUserTheme(raw)
-      if (!parsed.ok) {
-        console.warn('[glyph themes] import rejected', { path, reason: parsed.reason })
-        alert(`Couldn't import theme: ${parsed.reason}`)
-        return
-      }
-      // Save via the existing user-theme save flow so the file lands in
-      // app_local_data_dir/themes/<slug>.json and userThemes state picks
-      // it up. The original picked path stays untouched.
-      const result = await saveUserTheme(parsed.theme)
-      if (!result.ok) {
-        console.warn('[glyph themes] import save failed', {
-          slug: parsed.theme.id,
-          reason: result.reason,
-        })
-        alert(`Couldn't save imported theme: ${result.reason}`)
-        return
-      }
-      console.info('[glyph themes] imported and saved', {
-        path,
-        slug: parsed.theme.id,
-      })
-      // Switch to the imported theme so the user immediately sees what
-      // they just brought in. Matches the post-save behavior in the
-      // editor's onSave handler.
-      updateGlyphSettingsRef.current?.({
-        themeId: parsed.theme.id,
-        themeAutoPair: undefined,
-      })
-    } catch (e) {
-      console.error('[glyph themes] import failed', e)
-      alert(`Import failed: ${e}`)
-    }
-  }, [saveUserTheme])
-
-  // Reflect OS color-scheme changes when themeAutoPair is set. Re-applies
-  // the theme through the full pipeline so the new sibling's palette
-  // (different from `.dark` flipping alone) lands in one frame. No-op
-  // when themeAutoPair is undefined - the user picked a specific theme
-  // and OS pref is irrelevant.
-  useEffect(() => {
-    if (typeof window === 'undefined' || !window.matchMedia) return
-    if (!glyphSettings.themeAutoPair) return
-    const mq = window.matchMedia('(prefers-color-scheme: dark)')
-    const onChange = () => {
-      applyTheme(
-        glyphSettings.themeId,
-        glyphSettings.themeAutoPair,
-        glyphSettings.themeLightnessOffset,
-        glyphSettings.appearance?.accentColor,
-        userThemes
-      )
-    }
-    mq.addEventListener('change', onChange)
-    return () => mq.removeEventListener('change', onChange)
-  }, [
-    glyphSettings.themeId,
-    glyphSettings.themeAutoPair,
-    glyphSettings.themeLightnessOffset,
-    glyphSettings.appearance?.accentColor,
+  // C3 extraction: theme picker / user themes hydration + save /
+  // delete / import / install-confirm / resolvedTheme all live in
+  // useThemeHost. See src/useThemeHost.ts. The hook needs
+  // updateGlyphSettingsRef (declared just above) to forward
+  // post-save / post-delete settings patches without depending on
+  // the not-yet-declared updateGlyphSettings closure.
+  const {
+    themePickerOpen,
+    setThemePickerOpen,
     userThemes,
-  ])
-
-  // Mirror the resolved theme's appearance into local state so the header
-  // toggle's icon re-renders both when the user changes themeId AND when
-  // the OS pref flips while themeAutoPair is set. Kept separate from the
-  // effect above so the DOM application (applyTheme) and the React state
-  // mirror stay decoupled.
-  useEffect(() => {
-    const update = () => {
-      const resolvedId = resolveThemeId(
-        glyphSettings.themeId,
-        glyphSettings.themeAutoPair
-      )
-      const next: 'light' | 'dark' =
-        findThemeInCatalog(resolvedId, userThemes)?.appearance ?? 'light'
-      setResolvedTheme((prev) => {
-        if (prev !== next) {
-          console.info('[glyph theme] resolved changed', {
-            themeId: glyphSettings.themeId,
-            autoPair: glyphSettings.themeAutoPair,
-            resolvedId,
-            appearance: next,
-          })
-        }
-        return next
-      })
-    }
-    update()
-    if (
-      glyphSettings.themeAutoPair &&
-      typeof window !== 'undefined' &&
-      window.matchMedia
-    ) {
-      const mq = window.matchMedia('(prefers-color-scheme: dark)')
-      mq.addEventListener('change', update)
-      return () => mq.removeEventListener('change', update)
-    }
-  }, [glyphSettings.themeId, glyphSettings.themeAutoPair, userThemes])
+    themeEditorState,
+    setThemeEditorState,
+    pendingThemeInstall,
+    setPendingThemeInstall,
+    resolvedTheme,
+    saveUserTheme,
+    deleteUserTheme,
+    importUserTheme,
+    importUserThemeFromUrl,
+  } = useThemeHost({
+    glyphSettings,
+    settingsLoadedRef,
+    updateGlyphSettingsRef,
+    applyTheme,
+  })
 
   // Merge a partial patch into the current settings. Pure: persistence is
   // handled by the effect above that watches glyphSettings. applyTheme,
@@ -20141,6 +19686,10 @@ function App() {
       archivedSessions.length,
       claudeHome,
       toggleSidebar,
+      // C3 extraction: setter comes from useThemeHost. Identity is
+      // stable per React but ESLint can't prove that across the hook
+      // boundary; listing it is a no-op at runtime.
+      setThemePickerOpen,
     ]
   )
 
