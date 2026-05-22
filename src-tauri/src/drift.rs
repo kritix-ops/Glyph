@@ -51,7 +51,92 @@ fn gaps_file_lock() -> &'static Mutex<()> {
 // fall back to bootstrap mode (seed from current init), never to "treat
 // everything as new" — see load_snapshot_or_bootstrap.
 const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
-const GAPS_SCHEMA_VERSION: u32 = 1;
+// v2 (2026-05-22): added auto-acknowledge migration in load_gaps. Older
+// gaps files contain `New` rows for items that have always been
+// rendered (Bash, assistant text, result/success, system/init).
+// _plans/2026-05-22-claude-coverage-full-handling.md §2.4 flips those
+// rows to `Acknowledged` and re-saves at v2 the first time we read a
+// v1 file — the user's explicit decisions (WontDo) are preserved.
+const GAPS_SCHEMA_VERSION: u32 = 2;
+
+// ─── Known-handled registry ────────────────────────────────────────────
+//
+// _plans/2026-05-22-claude-coverage-full-handling.md §2.4: items in
+// these two lists have a working renderer or a working
+// dispatcher-side handler. Surfacing them as "New" in the Coverage
+// panel misleads the user into thinking they're broken (this is the
+// regression that prompted the plan). Both `record_event_key` and the
+// init-diff loop check these predicates and skip Gap creation when a
+// match fires. `load_gaps` runs the same predicate against existing
+// rows on first read, flipping `New` to `Acknowledged` so the panel
+// becomes a real inbox of *unhandled* events.
+//
+// Keep this list in sync with `harness::classify` and the React tool
+// renderer registry. The cost of forgetting is one false-alarm gap;
+// the cost of including too much is hiding a real regression. Prefer
+// erring on the side of inclusion only when a dedicated renderer
+// exists.
+
+const KNOWN_HANDLED_TOOLS: &[&str] = &[
+    // Built-in CLI tools — generic command pill renderer at
+    // App.tsx tool dispatch covers all of these.
+    "Bash",
+    "Read",
+    "Write",
+    "Edit",
+    "Glob",
+    "Grep",
+    "WebFetch",
+    "WebSearch",
+    "PowerShell",
+    "NotebookEdit",
+    // Harness tools with dedicated cards.
+    "AskUserQuestion",
+    "ExitPlanMode",
+    "TodoWrite",
+    // Task family — aggregator panel is the canonical UI.
+    "Task",
+    "TaskCreate",
+    "TaskOutput",
+    "TaskStop",
+    // Skill bridge.
+    "Skill",
+    // Plan-mode session control.
+    "EnterPlanMode",
+];
+
+const KNOWN_HANDLED_EVENT_KEYS: &[&str] = &[
+    // Already rendered as chat bubbles / cost pills.
+    "assistant/-/text/-",
+    "assistant/-/thinking/-",
+    "result/success/-/-",
+    "result/error/-/-",
+    "system/init/-/-",
+    "user/-/-/-",
+    // Renderer ships in _plans/2026-05-22 §2.3 (RateLimitBanner).
+    // Listed here so the gap stops surfacing once the listener lands.
+    "rate_limit_event/-/-/-",
+];
+
+// MCP-auth tools follow a pattern (`mcp__<server>__authenticate` /
+// `mcp__<server>__complete_authentication`). _plans/2026-05-22 §2.1
+// adds a generic renderer that handles every server matching this
+// pattern, so the pattern check covers future MCP servers too. Other
+// `mcp__*` tools (non-auth) still surface as gaps until a renderer
+// catches up.
+fn is_handled_tool(name: &str) -> bool {
+    if KNOWN_HANDLED_TOOLS.contains(&name) {
+        return true;
+    }
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        return rest.ends_with("__authenticate") || rest.ends_with("__complete_authentication");
+    }
+    false
+}
+
+fn is_handled_event_key(key: &str) -> bool {
+    KNOWN_HANDLED_EVENT_KEYS.contains(&key)
+}
 
 // The on-disk snapshot of "what claude advertised last time we saw a
 // system/init payload, plus every event key we've observed." BTreeSet
@@ -226,10 +311,43 @@ pub fn load_gaps(app: &AppHandle) -> FeatureGaps {
         Ok(s) => s,
         Err(_) => return FeatureGaps::default(),
     };
-    serde_json::from_str::<FeatureGaps>(&content).unwrap_or_else(|e| {
+    let mut gaps = serde_json::from_str::<FeatureGaps>(&content).unwrap_or_else(|e| {
         log::warn!("[drift gaps] parse failed: {} — starting with empty list", e);
         FeatureGaps::default()
-    })
+    });
+
+    // _plans/2026-05-22 §2.4 migration: a v1 file may contain `New` rows
+    // for items that have always had a renderer (Bash, assistant text,
+    // result/success, etc). Flip those to `Acknowledged` so the panel
+    // matches the new semantics, then bump the schema so the migration
+    // runs exactly once. Explicit `WontDo` choices are preserved.
+    if gaps.schema_version < 2 {
+        let mut flipped = 0u32;
+        for g in gaps.gaps.iter_mut() {
+            if g.status != GapStatus::New {
+                continue;
+            }
+            let handled = match g.kind {
+                GapKind::Tool => is_handled_tool(&g.name),
+                GapKind::StreamEventKey => is_handled_event_key(&g.name),
+                _ => false,
+            };
+            if handled {
+                g.status = GapStatus::Acknowledged;
+                flipped += 1;
+            }
+        }
+        gaps.schema_version = GAPS_SCHEMA_VERSION;
+        log::info!(
+            "[drift migration] gaps v1->v2 flipped={} total={}",
+            flipped,
+            gaps.gaps.len()
+        );
+        if let Err(e) = save_gaps(app, &gaps) {
+            log::warn!("[drift migration] save failed: {}", e);
+        }
+    }
+    gaps
 }
 
 pub fn save_gaps(app: &AppHandle, gaps: &FeatureGaps) -> Result<(), String> {
@@ -343,6 +461,12 @@ pub fn diff_init_payload(
     };
 
     for name in incoming.tools.difference(&snapshot.tools) {
+        // _plans/2026-05-22 §2.4: built-in tools and MCP-auth tools have
+        // dedicated renderers — they should not appear as gaps.
+        if is_handled_tool(name) {
+            log::info!("[drift handled-skip] kind=tool name={}", name);
+            continue;
+        }
         push(GapKind::Tool, name);
     }
     for name in incoming.slash_commands.difference(&snapshot.slash_commands) {
@@ -388,6 +512,14 @@ pub fn record_event_key(snapshot: &mut FeatureSnapshot, key: &str) -> Option<Gap
         return None;
     }
     snapshot.last_updated_ms = now_ms();
+    // _plans/2026-05-22 §2.4: still record into the snapshot so we don't
+    // re-fire the predicate on every line, but swallow the Gap so it
+    // never reaches the Coverage panel. The snapshot grows by one set
+    // entry either way; the user-visible inbox stays clean.
+    if is_handled_event_key(key) {
+        log::info!("[drift handled-skip] kind=event_key key={}", key);
+        return None;
+    }
     Some(Gap {
         id: make_gap_id(GapKind::StreamEventKey, key),
         detected_at_ms: snapshot.last_updated_ms,
@@ -808,11 +940,61 @@ mod tests {
     #[test]
     fn record_event_key_second_sight_returns_none() {
         let mut snap = FeatureSnapshot::default();
-        let first = record_event_key(&mut snap, "rate_limit_event/-/-/-");
-        let second = record_event_key(&mut snap, "rate_limit_event/-/-/-");
+        // Use compact_boundary (not in KNOWN_HANDLED_EVENT_KEYS) so the
+        // first sight returns Some — see handled_event_key_test below
+        // for the KNOWN_HANDLED case.
+        let first = record_event_key(&mut snap, "compact_boundary/-/-/-");
+        let second = record_event_key(&mut snap, "compact_boundary/-/-/-");
         assert!(first.is_some());
         assert!(second.is_none(), "second sight must be idempotent");
         assert_eq!(snap.stream_event_keys.len(), 1);
+    }
+
+    // _plans/2026-05-22-claude-coverage-full-handling.md §2.4 coverage:
+    // handled tools / event keys must record into the snapshot (so we
+    // don't re-fire on every line) but must NOT produce a Gap.
+
+    #[test]
+    fn record_event_key_handled_key_records_but_returns_none() {
+        let mut snap = FeatureSnapshot::default();
+        let gap = record_event_key(&mut snap, "rate_limit_event/-/-/-");
+        assert!(gap.is_none(), "handled key should not emit gap");
+        assert!(
+            snap.stream_event_keys.contains("rate_limit_event/-/-/-"),
+            "handled key still recorded so future sightings stay no-op"
+        );
+    }
+
+    #[test]
+    fn diff_skips_handled_tools() {
+        // Snapshot is empty; the next init brings in a built-in tool
+        // (Bash) and a genuinely-novel tool (FooBar). Only FooBar
+        // should produce a gap.
+        let snap = FeatureSnapshot::default();
+        let next = json!({
+            "tools": ["Bash", "FooBar"],
+            "slash_commands": [],
+            "skills": [],
+            "plugins": [],
+            "mcp_servers": [],
+            "agents": [],
+        });
+        let (gaps, _) = diff_init_payload(&snap, &next);
+        let tool_gaps: Vec<&Gap> = gaps.iter().filter(|g| g.kind == GapKind::Tool).collect();
+        assert_eq!(tool_gaps.len(), 1, "Bash must be filtered out");
+        assert_eq!(tool_gaps[0].name, "FooBar");
+    }
+
+    #[test]
+    fn is_handled_tool_matches_mcp_auth_pattern() {
+        assert!(is_handled_tool("Bash"));
+        assert!(is_handled_tool("AskUserQuestion"));
+        assert!(is_handled_tool("mcp__claude_ai_Gmail__authenticate"));
+        assert!(is_handled_tool(
+            "mcp__claude_ai_Google_Calendar__complete_authentication"
+        ));
+        assert!(!is_handled_tool("mcp__claude_ai_Gmail__send_email"));
+        assert!(!is_handled_tool("SomeNewTool"));
     }
 
     #[test]

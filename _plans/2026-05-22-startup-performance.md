@@ -5,7 +5,8 @@
 - **Status:** Approved by Yoav; LLM Council voted 4-1 against the splash + Rust-settings portions. Override accepted and risks captured below.
 - **Progress:**
   - Phase 1 (measurement) — **shipped 2026-05-22.** All six `glyph:*` perf marks emit on cold launch; `glyph_boot_elapsed_ms` Tauri command anchors process-start; `StartupTimelineModal` gated by `developer.showStartupTimeline` (default off). Lint + tsc + cargo + production build all green.
-  - Phases 2–6 — pending.
+  - Phase 2 (quick wins) — **shipped 2026-05-22.** `visible: false` + `show()` after first paint; inline boot script in `index.html` replays cached theme tokens / dir / lang / `.dark` class before any module JS runs (CSP-hashed via the `glyph-csp-hash-guard` Vite plugin, drift detection verified); Google Fonts `@import` replaced with self-hosted `@fontsource-variable/heebo` + `@fontsource/jetbrains-mono`; `glyph_list_workspace_files` + `glyph_git_current_branch` initial calls deferred 500ms. Lint + tsc + cargo + production build all green. Landed in the same commit as the parallel claude-coverage workstream because `App.tsx` hunks were interleaved beyond what non-interactive staging can split.
+  - Phases 3–6 — pending.
 
 ---
 

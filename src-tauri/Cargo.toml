@@ -100,6 +100,17 @@ regex = "=1.12.3"
 # Engine API (standard since 0.21) so the call sites stay explicit
 # about the encoding alphabet + padding choice.
 base64 = "0.22"
+# _plans/2026-05-22-claude-coverage-full-handling.md Phase 1: HTTPS
+# client for the opt-in changelog probe in Settings → Claude Coverage.
+# The renderer's `fetch()` is blocked by CSP `connect-src`, and adding
+# `code.claude.com` to CSP wouldn't help either since the upstream
+# doesn't return CORS headers for the `tauri://localhost` origin.
+# Rustls-only (no native-tls): keeps the trust store predictable across
+# Windows/macOS/Linux and avoids a libssl dependency. `default-features
+# = false` strips the system-proxy + gzip/brotli/zstd defaults — the
+# probe doesn't need them and shaving features keeps the cold build
+# faster.
+reqwest = { version = "=0.12.20", default-features = false, features = ["rustls-tls", "http2", "charset"] }
 
 # Raw Win32 API for the atomic window resize used by the sidebar toggle.
 # Tauri's set_position + set_size are two separate `SetWindowPos` calls;

@@ -446,6 +446,29 @@ const he = {
     // Notification body when streaming finishes while Glyph is unfocused.
     notifReply: 'התשובה הגיעה.',
     notifReplyWithCost: 'התשובה הגיעה. עלות מצטברת: ${{cost}}',
+    // _plans/2026-05-22-claude-coverage-full-handling.md §2.1.
+    // כרטיס אימות גנרי לשרתי MCP של Anthropic (Gmail, יומן, Drive).
+    mcpAuthCard: {
+      connecting: 'מתחבר אל {{service}}…',
+      completing: 'משלים התחברות אל {{service}}…',
+      connected: 'מחובר אל {{service}}',
+      error: 'לא ניתן להתחבר אל {{service}}',
+    },
+    // _plans/2026-05-22 §2.2: רצועת צ׳יפים מעל ה-Composer עם
+    // כל שרתי ה-MCP שדווחו ב-system/init.
+    mcpServerChips: {
+      connected: 'מחובר',
+    },
+    // _plans/2026-05-22 §2.3: באנר מעל ה-Composer כאשר claude
+    // פולט rate_limit_event. שני חלונות + נפילה גנרית.
+    rateLimitBanner: {
+      window: {
+        five_hour: 'חלון 5 שעות',
+        seven_day: 'חלון שבועי',
+        unknown: 'מגבלת שימוש',
+      },
+      message: '{{window}}{{usage}} — מתאפס בעוד {{countdown}}',
+    },
   },
 
   settings: {
@@ -583,6 +606,10 @@ const he = {
       driftBanner: 'הצג פס עליון על פיצ׳רים חדשים',
       driftBannerHint:
         'מציג גלולה צבעונית בראש המסך עם שם הפיצ׳ר החדש האחרון. כיבוי משאיר את הרשימה למטה פעילה אבל מסתיר את הגלולה.',
+      // _plans/2026-05-22-claude-coverage-full-handling.md §2.3.
+      rateLimitBanner: 'הצג באנר על מגבלת שימוש',
+      rateLimitBannerHint:
+        'כש-claude מדווח על מגבלת שימוש, מציג באנר קבוע מעל ה-Composer עם הזמן שנותר עד שהחלון מתאפס. כיבוי מסתיר את הבאנר אבל האירוע עדיין נכתב ל-console.',
       whatsNewHeading: 'מה חדש ב-Claude',
       whatsNewEmpty:
         'אין פיצ׳רים חדשים שלא ראית. Glyph יציג כאן כל כלי, פקודה, סקיל, פלאגין, שרת MCP, סוכן או אירוע stream-json חדש בפעם הראשונה שנתקלים בו.',

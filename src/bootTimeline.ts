@@ -63,6 +63,81 @@ export const BOOT_MARK_ORDER: ReadonlyArray<BootMarkName> = [
 // production waterfall.
 const written = new Set<string>()
 
+// Phase 2 one-shot side-effect flags. Same idea as the mark guard above
+// but for non-mark boot work (e.g. revealing the main window after first
+// paint, persisting the boot snapshot). Returns true the first time a
+// given key is queried and false on every subsequent call within the
+// same page load — survives React StrictMode's double-invoke and HMR
+// component re-renders, resets only on a full page refresh.
+const bootSideEffectsFired = new Set<string>()
+export function bootOnceFlag(key: string): boolean {
+  if (bootSideEffectsFired.has(key)) return false
+  bootSideEffectsFired.add(key)
+  return true
+}
+
+// Phase 2 startup-perf: boot snapshot — last-applied theme tokens +
+// direction + language, written to localStorage at the tail of every
+// applyTheme / applyLanguage call. Read by the inline boot script in
+// index.html BEFORE any module JS runs, so the first painted frame
+// already carries the user's actual colors and RTL/LTR direction
+// instead of the index.css fallback (eliminates the FOUC flash).
+//
+// SECURITY:
+// - localStorage in WebView2 is same-origin-only and Glyph's CSP only
+//   allows scripts from 'self' + a hashed inline boot script, so this
+//   store cannot be written by third-party code.
+// - The inline script applies values via setProperty / setAttribute,
+//   which the browser validates internally — invalid CSS or attribute
+//   values are silently rejected, falling back to index.css defaults.
+//
+// Bumping BOOT_SNAPSHOT_VERSION invalidates older saved snapshots; the
+// inline script falls back to defaults and the next applyTheme call
+// re-writes the snapshot in the new format.
+const BOOT_SNAPSHOT_KEY = 'glyph-boot-snapshot'
+const BOOT_SNAPSHOT_VERSION = 1
+
+export interface BootSnapshot {
+  version: number
+  themeTokens?: Record<string, string>
+  appearance?: 'light' | 'dark'
+  dir?: 'rtl' | 'ltr'
+  lang?: string
+}
+
+export function patchBootSnapshot(
+  patch: Partial<Omit<BootSnapshot, 'version'>>
+): void {
+  if (typeof localStorage === 'undefined') return
+  let existing: BootSnapshot = { version: BOOT_SNAPSHOT_VERSION }
+  try {
+    const raw = localStorage.getItem(BOOT_SNAPSHOT_KEY)
+    if (raw) {
+      const parsed = JSON.parse(raw) as BootSnapshot
+      if (parsed && parsed.version === BOOT_SNAPSHOT_VERSION) {
+        existing = parsed
+      }
+    }
+  } catch (e) {
+    // Corrupt snapshot — overwrite cleanly below. Log so a future bug
+    // report explains the FOUC flash on the affected launch.
+    console.warn('[boot snapshot] existing snapshot unreadable; overwriting', e)
+  }
+  const next: BootSnapshot = {
+    ...existing,
+    ...patch,
+    version: BOOT_SNAPSHOT_VERSION,
+  }
+  try {
+    localStorage.setItem(BOOT_SNAPSHOT_KEY, JSON.stringify(next))
+    console.info('[boot snapshot] patched', { keys: Object.keys(patch) })
+  } catch (e) {
+    // localStorage write can throw on quota exceeded; non-fatal — the
+    // user just sees the FOUC flash on next launch.
+    console.warn('[boot snapshot] persist failed', e)
+  }
+}
+
 export function bootMark(name: BootMarkName, startTime?: number): void {
   if (typeof performance === 'undefined') return
   if (written.has(name)) return

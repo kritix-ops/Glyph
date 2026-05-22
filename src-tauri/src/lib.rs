@@ -2,6 +2,7 @@
 // (tests/fixture_replay.rs) can reach EventKey + route_for_key. Other
 // modules stay crate-private — only the dispatch routing layer needs
 // external test access for now.
+mod changelog_probe;
 pub mod dispatch;
 mod drift;
 mod harness;
@@ -22,7 +23,7 @@ use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindowBuilder,
     WindowEvent,
 };
-use tauri_plugin_window_state::{AppHandleExt as _, StateFlags};
+use tauri_plugin_window_state::{AppHandleExt as _, StateFlags, WindowExt as _};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -2279,6 +2280,136 @@ fn read_remember_window_state_at_boot() -> bool {
         path.display()
     );
     value
+}
+
+// Post-restore sanity check for the main window's geometry. The
+// window-state plugin's monitor check is intersect-based - a single-pixel
+// overlap with any monitor counts as "valid", and the saved size is
+// applied unconditionally even when it exceeds the current primary
+// monitor. Both are silent failure modes that result in an invisible
+// or unreachable window after a monitor unplug, dock change, or
+// resolution drop (e.g. 4K → 1080p). Recover by:
+//   1. Requiring the window's top-center grab point to lie inside SOME
+//      monitor — that's the spot the user would drag to reposition.
+//   2. Requiring width AND height to fit within the primary monitor.
+// If either check fails we recenter on the primary monitor and clamp to
+// 90% of its size, then leave the (good) geometry to be saved by the
+// plugin on next close. No-op on the happy path (multi-monitor users
+// with the same layout as last session pay zero cost).
+fn ensure_main_window_reachable(win: &tauri::WebviewWindow) {
+    use tauri::PhysicalSize;
+
+    let monitors = match win.available_monitors() {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!(
+                "[glyph window-state] sanity check: available_monitors failed: {}",
+                e
+            );
+            return;
+        }
+    };
+    if monitors.is_empty() {
+        eprintln!("[glyph window-state] sanity check: no monitors reported - skipping");
+        return;
+    }
+    let primary = match win.primary_monitor() {
+        Ok(Some(m)) => m,
+        _ => {
+            eprintln!(
+                "[glyph window-state] sanity check: no primary monitor - skipping (cannot safely recenter)"
+            );
+            return;
+        }
+    };
+    let win_pos = match win.outer_position() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!(
+                "[glyph window-state] sanity check: outer_position failed: {}",
+                e
+            );
+            return;
+        }
+    };
+    let win_size = match win.outer_size() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "[glyph window-state] sanity check: outer_size failed: {}",
+                e
+            );
+            return;
+        }
+    };
+
+    // Grab point: ~16px below the top edge, horizontally centered. That's
+    // where a title-bar-style drag handle would sit. If it lands inside any
+    // monitor, the user can recover by dragging - otherwise the window is
+    // unreachable.
+    let grab_x = win_pos.x + (win_size.width as i32) / 2;
+    let grab_y = win_pos.y + 16;
+    let mut reachable = false;
+    for m in &monitors {
+        let mp = m.position();
+        let ms = m.size();
+        let right = mp.x + ms.width as i32;
+        let bottom = mp.y + ms.height as i32;
+        if grab_x >= mp.x && grab_x < right && grab_y >= mp.y && grab_y < bottom {
+            reachable = true;
+            break;
+        }
+    }
+
+    let pm_size = primary.size();
+    let pm_pos = primary.position();
+    let too_big = win_size.width > pm_size.width || win_size.height > pm_size.height;
+
+    if reachable && !too_big {
+        eprintln!(
+            "[glyph window-state] sanity check OK: {}x{} at ({},{}) - grab point reachable, fits primary {}x{}",
+            win_size.width, win_size.height, win_pos.x, win_pos.y, pm_size.width, pm_size.height
+        );
+        return;
+    }
+
+    // Clamp size to 90% of primary, floor at 800x600 so we never produce
+    // a useless postage-stamp window even if the user is on something
+    // tiny. Cast through f64 to avoid u32 overflow on the multiply.
+    let max_w = (pm_size.width as f64 * 0.9) as u32;
+    let max_h = (pm_size.height as f64 * 0.9) as u32;
+    let new_w = win_size.width.min(max_w).max(800);
+    let new_h = win_size.height.min(max_h).max(600);
+    let new_x = pm_pos.x + (pm_size.width as i32 - new_w as i32) / 2;
+    let new_y = pm_pos.y + (pm_size.height as i32 - new_h as i32) / 2;
+
+    if let Err(e) = win.set_size(PhysicalSize::new(new_w, new_h)) {
+        eprintln!(
+            "[glyph window-state] sanity recovery: set_size failed: {}",
+            e
+        );
+    }
+    if let Err(e) = win.set_position(PhysicalPosition::new(new_x, new_y)) {
+        eprintln!(
+            "[glyph window-state] sanity recovery: set_position failed: {}",
+            e
+        );
+    }
+    eprintln!(
+        "[glyph window-state] sanity recovery applied: saved {}x{} at ({},{}) was reachable={}, too_big={} - recentered to {}x{} at ({},{}) on primary {}x{}",
+        win_size.width,
+        win_size.height,
+        win_pos.x,
+        win_pos.y,
+        reachable,
+        too_big,
+        new_w,
+        new_h,
+        new_x,
+        new_y,
+        pm_size.width,
+        pm_size.height
+    );
 }
 
 // Glyph-level user settings (theme, focus mode, font size, etc.) persisted to
@@ -7184,14 +7315,40 @@ pub fn run() {
     // checked inside the window-creation hook (which fires before setup).
     // Honest semantic: toggling this in Settings takes effect on next launch.
     let remember_main_window_state = read_remember_window_state_at_boot();
-    let mut window_state_builder = tauri_plugin_window_state::Builder::default();
+    // Drop StateFlags::VISIBLE from the plugin's flag set: the plugin's
+    // restore_state would otherwise call `window.show()` itself when the
+    // saved state has `visible: true`. The reveal is owned by app.setup
+    // below (see `main.show()` after the sanity check) so the plugin
+    // calling show() too creates redundant work and the "small then big"
+    // jump if the plugin's queued on_window_ready fires after the
+    // setup-time show. Excluding VISIBLE here keeps size/position/
+    // maximized restore intact while leaving a single owner of the
+    // reveal.
+    let state_flags = StateFlags::SIZE
+        | StateFlags::POSITION
+        | StateFlags::MAXIMIZED
+        | StateFlags::FULLSCREEN
+        | StateFlags::DECORATIONS;
+    // The plugin's on_window_ready callback is queued via
+    // `run_on_main_thread`, so it fires from the event loop AFTER app.setup
+    // returns. Empirically that lands after React's useLayoutEffect .show()
+    // call - so the user sees the tauri.conf default (1280x860) briefly,
+    // then a resize jump when the queued callback finally applies the
+    // saved geometry. Skip the plugin's auto-restore for "main" here and
+    // restore explicitly + synchronously inside .setup() below; the plugin
+    // still installs its save listeners normally, so persistence is intact.
+    let mut window_state_builder = tauri_plugin_window_state::Builder::default()
+        .with_state_flags(state_flags)
+        .skip_initial_state("main");
     if !remember_main_window_state {
         window_state_builder = window_state_builder.with_denylist(&["main"]);
         eprintln!(
             "[glyph window-state] main denylisted - launch will use tauri.conf defaults"
         );
     } else {
-        eprintln!("[glyph window-state] main enabled - last size/position will restore");
+        eprintln!(
+            "[glyph window-state] main enabled - size/position/maximized restore (visibility owned by React)"
+        );
     }
     tauri::Builder::default()
         .manage(ChildRegistry::default())
@@ -7267,13 +7424,81 @@ pub fn run() {
         // Companion to the updater: lets the frontend call relaunch()
         // through @tauri-apps/plugin-process after a successful install.
         .plugin(tauri_plugin_process::init())
-        .setup(|app| {
+        .setup(move |app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
                     tauri_plugin_log::Builder::default()
                         .level(log::LevelFilter::Info)
                         .build(),
                 )?;
+            }
+            // Synchronously restore main window geometry BEFORE the event
+            // loop starts pumping. The plugin's auto-restore is queued via
+            // run_on_main_thread (skip_initial_state above disables it for
+            // "main") and would otherwise race React's useLayoutEffect
+            // .show() call, producing a visible "small then big" jump.
+            // Doing the restore inline here guarantees size/position land
+            // before WebView2 begins loading, so React's later .show()
+            // reveals the window at the final geometry in a single frame.
+            // Skipped entirely when rememberWindowState is off, so the
+            // user opted out and we honor the tauri.conf defaults.
+            if let Some(main) = app.get_webview_window("main") {
+                if remember_main_window_state {
+                    match main.restore_state(state_flags) {
+                        Ok(()) => eprintln!(
+                            "[glyph window-state] eager restore_state applied to main in setup"
+                        ),
+                        Err(e) => eprintln!(
+                            "[glyph window-state] eager restore_state failed: {} - falling back to tauri.conf defaults",
+                            e
+                        ),
+                    }
+                    // The plugin's own monitor check is intersect-based, so a
+                    // tiny corner overlap with any monitor counts as "valid"
+                    // and the saved position is applied verbatim. It also
+                    // applies the saved size unconditionally - so on a smaller
+                    // monitor layout (4K → 1080p, dock-undock, monitor unplug)
+                    // the window can end up off-screen or oversize and the
+                    // user just sees nothing. Recover by recentering on the
+                    // primary monitor and clamping size to what fits.
+                    ensure_main_window_reachable(&main);
+                } else {
+                    eprintln!(
+                        "[glyph window-state] rememberWindowState=false - using tauri.conf defaults"
+                    );
+                }
+                // Reveal the window from Rust, NOT from React. The Phase 2
+                // startup-perf plan moved the reveal to App.tsx's
+                // useLayoutEffect (visible:false in tauri.conf + IPC show()
+                // after first paint) to avoid the brief blank-frame flash
+                // before the WebView paints. The hidden cost: if the
+                // IPC-side show() ever fails silently - WebView2 quirk,
+                // dropped IPC message, etc. - the window stays invisible
+                // forever and the user has no recovery (the tray-icon Show
+                // works, but the user has to know to click it). Rule 14:
+                // observability over elegance. The brief blank frame is
+                // recoverable; an invisible-on-launch window is not.
+                // Both diagnostic logs land in the terminal so we can
+                // confirm visibility flipped if a user reports trouble.
+                let was_visible = main.is_visible().unwrap_or(false);
+                match main.show() {
+                    Ok(()) => {
+                        let now_visible = main.is_visible().unwrap_or(false);
+                        eprintln!(
+                            "[glyph window-state] main.show() applied - was_visible={} now_visible={}",
+                            was_visible, now_visible
+                        );
+                    }
+                    Err(e) => eprintln!(
+                        "[glyph window-state] main.show() failed: {} (was_visible={})",
+                        e, was_visible
+                    ),
+                }
+                let _ = main.set_focus();
+            } else {
+                eprintln!(
+                    "[glyph window-state] main window not found in setup - reveal skipped"
+                );
             }
             // PR-polish: register Glyph as the OS handler for glyph:// at
             // app startup. On production Windows the NSIS/MSI bundler writes
@@ -7365,9 +7590,19 @@ pub fn run() {
             // higher in this file) and don't need this.
             if let Some(main) = app.get_webview_window("main") {
                 let handle_for_close = app.handle().clone();
+                // Mirror the plugin's builder-time flag set: visibility is
+                // intentionally excluded (React owns the reveal), so this
+                // manual flush must not write a `visible` field back to disk
+                // either - keeps the on-disk shape consistent across the
+                // plugin's own save path and this hardening save.
+                let close_flush_flags = StateFlags::SIZE
+                    | StateFlags::POSITION
+                    | StateFlags::MAXIMIZED
+                    | StateFlags::FULLSCREEN
+                    | StateFlags::DECORATIONS;
                 main.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { .. } = event {
-                        match handle_for_close.save_window_state(StateFlags::all()) {
+                        match handle_for_close.save_window_state(close_flush_flags) {
                             Ok(()) => eprintln!(
                                 "[glyph window-state] flushed on close-requested"
                             ),
@@ -7581,6 +7816,9 @@ pub fn run() {
             // image encoder preview so the frontend can verify a file
             // will go through as vision before hitting Send.
             vision::glyph_preview_image_block,
+            // _plans/2026-05-22-claude-coverage-full-handling.md Phase 1:
+            // changelog probe (renderer-side fetch was blocked by CSP).
+            changelog_probe::glyph_probe_changelog,
             save_pasted_image,
             save_dropped_file,
             copy_attachment,

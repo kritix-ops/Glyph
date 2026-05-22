@@ -5,6 +5,17 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Glyph</title>
+    <!-- Phase 2 startup-perf (_plans/2026-05-22-startup-performance.md):
+         inline boot script that replays the last-applied theme tokens
+         onto :root BEFORE any module JS runs. Eliminates the cold-launch
+         FOUC flash where the first frame painted in index.css defaults
+         and then snapped to the user's theme ~200ms later.
+
+         CSP-HASHED: any byte change to the script element below changes
+         the SHA-256 and MUST be paired with an updated 'sha256-<base64>'
+         in tauri.conf.json's script-src. The glyph-csp-hash-guard Vite
+         plugin (vite.config.ts) fails the build if the hash drifts. -->
+    <script>(function(){try{performance.mark('glyph:webview-ready');}catch(e){}console.info('[boot timeline] glyph:webview-ready',{inline:true});var raw=null;try{raw=localStorage.getItem('glyph-boot-snapshot');}catch(e){}if(!raw){console.info('[boot inline-theme] no snapshot, using index.css defaults');return;}var snap=null;try{snap=JSON.parse(raw);}catch(e){console.warn('[boot inline-theme] snapshot parse failed',e);return;}if(!snap||snap.version!==1){console.info('[boot inline-theme] snapshot version mismatch, ignoring');return;}var root=document.documentElement;var tokens=snap.themeTokens||{};var applied=0;for(var k in tokens){if(Object.prototype.hasOwnProperty.call(tokens,k)&&typeof tokens[k]==='string'){root.style.setProperty(k,tokens[k]);applied++;}}if(snap.appearance==='dark')root.classList.add('dark');else if(snap.appearance==='light')root.classList.remove('dark');if(snap.dir==='rtl'||snap.dir==='ltr')root.setAttribute('dir',snap.dir);if(typeof snap.lang==='string'&&snap.lang)root.setAttribute('lang',snap.lang);console.info('[boot inline-theme] applied',{tokens:applied,appearance:snap.appearance,dir:snap.dir,lang:snap.lang});})();</script>
   </head>
   <body>
     <div id="root"></div>

@@ -1,3 +1,13 @@
+// Phase 2 startup-perf (_plans/2026-05-22-startup-performance.md):
+// self-hosted fonts. These imports must come BEFORE './index.css' so
+// the @font-face declarations are registered before Tailwind/app
+// styles consume "Heebo Variable" / "JetBrains Mono". Each file ships
+// proper unicode-range subsets + font-display: swap, so the fallback
+// chain shows readable text while the woff2 streams in.
+import '@fontsource-variable/heebo/wght.css'
+import '@fontsource/jetbrains-mono/400.css'
+import '@fontsource/jetbrains-mono/600.css'
+
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { invoke } from '@tauri-apps/api/core'
@@ -6,14 +16,11 @@ import './index.css'
 import './i18n'
 import App from './App.tsx'
 
-// Phase 1 startup-perf instrumentation (_plans/2026-05-22-startup-performance.md).
-// glyph:webview-ready lands as the first statement in the main-chunk body
-// — after ES-module imports are resolved but before any other module-level
-// side effect. Phase 2 moves this to an inline <script> in index.html
-// (gated by a CSP SHA-256 hash) for sub-ms accuracy; for Phase 1
-// measurement the slight offset is acceptable since the delta from "true
-// first JS" is bounded by parse-time of the main chunk.
-bootMark(BOOT_MARK.webviewReady)
+// Phase 2 startup-perf: glyph:webview-ready moved to the CSP-hashed
+// inline boot script in index.html, where it lands BEFORE this module
+// (and any of its imports) is evaluated. The mark is already on the
+// perf timeline by the time main.tsx body runs — bootTimeline's
+// `written` Set picks it up automatically if anyone tries to re-emit.
 
 // glyph:process-start: anchor the JS perf timeline to the moment Rust's
 // `pub fn run()` started. Fire-and-forget — the invoke resolves async

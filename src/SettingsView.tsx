@@ -180,6 +180,8 @@ export interface GlyphSettingsShape {
 export interface HarnessSettingsShape {
   useNewPipeline?: boolean
   drift?: HarnessDriftSettingsShape
+  // _plans/2026-05-22-claude-coverage-full-handling.md §2.3.
+  rateLimit?: HarnessRateLimitShape
   versionMismatch?: HarnessVersionMismatchShape
   // v0.2 #3 (2026-05-21): observe user-configured hook events. Default off.
   includeHookEvents?: boolean
@@ -200,6 +202,12 @@ export interface HarnessFixtureCaptureShape {
 
 export interface HarnessDriftSettingsShape {
   enabled?: boolean
+  banner?: boolean
+}
+
+// _plans/2026-05-22-claude-coverage-full-handling.md §2.3: above-
+// composer banner when claude emits rate_limit_event. Default ON.
+export interface HarnessRateLimitShape {
   banner?: boolean
 }
 
@@ -2982,6 +2990,9 @@ function ClaudeCoverageSection({
   // default-on; the user only sets `false` to opt out.
   const driftEnabled = settings.harness?.drift?.enabled !== false
   const driftBanner = settings.harness?.drift?.banner !== false
+  // _plans/2026-05-22-claude-coverage-full-handling.md §2.3: same
+  // default-on pattern as the drift banner.
+  const rateLimitBannerOn = settings.harness?.rateLimit?.banner !== false
   // Phase 5: same default-on pattern for the version-mismatch warning.
   const versionMismatchWarn =
     settings.harness?.versionMismatch?.warn !== false
@@ -3068,9 +3079,17 @@ function ClaudeCoverageSection({
   // v0.2 #4 (2026-05-21): manual changelog probe. Opt-in only — the user
   // clicks the button. Best-effort HTML scrape against code.claude.com;
   // explicitly flagged as fragile in the UI copy because the page shape
-  // is not contract-stable. The Phase 4 plan deferred this; revisiting
-  // now with a frontend-side fetch (avoids adding reqwest to Cargo just
-  // for this one button — the WebView already has fetch() available).
+  // is not contract-stable.
+  //
+  // _plans/2026-05-22-claude-coverage-full-handling.md Phase 1: the
+  // original implementation called `fetch()` directly from the renderer
+  // and surfaced "Failed to fetch" on every click. Two reasons it was
+  // broken: (1) CSP `connect-src` in tauri.conf.json doesn't list
+  // code.claude.com, (2) even with CSP loosened, the docs site doesn't
+  // return CORS headers for the `tauri://localhost` origin. Both walls
+  // are bypassed by moving the request to the Rust side
+  // (`glyph_probe_changelog`); body cap + timeout + redirect policy
+  // live there now.
   type ChangelogState =
     | { kind: 'idle' }
     | { kind: 'fetching' }
@@ -3083,19 +3102,7 @@ function ClaudeCoverageSection({
     console.info('[drift changelog] probe begin')
     setChangelogState({ kind: 'fetching' })
     try {
-      const resp = await fetch('https://code.claude.com/changelog', {
-        method: 'GET',
-        redirect: 'follow',
-      })
-      if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`)
-      }
-      const body = await resp.text()
-      if (body.length > 256 * 1024) {
-        throw new Error(
-          `body too large (${body.length} bytes) — refusing to parse`
-        )
-      }
+      const body = await invoke<string>('glyph_probe_changelog')
       // Naïve extraction. Looks for markdown ##/### headers AND HTML
       // <h2>/<h3> tags. The page shape is documented to be fragile —
       // we cap output at 20 entries and trim weird characters.
@@ -3431,6 +3438,32 @@ function ClaudeCoverageSection({
               })
             }}
             label={driftBanner ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        {/* _plans/2026-05-22-claude-coverage-full-handling.md §2.3:
+            rate-limit banner toggle. Default ON. Read with `!== false`
+            so legacy settings files keep the banner visible. */}
+        <SettingRow
+          label={t('claudeCoverageSection.rateLimitBanner')}
+          hint={t('claudeCoverageSection.rateLimitBannerHint')}
+        >
+          <ToggleSwitch
+            checked={rateLimitBannerOn}
+            onChange={(next) => {
+              console.info('[settings claude-coverage] toggle rateLimit.banner', {
+                next,
+              })
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  rateLimit: {
+                    ...(settings.harness?.rateLimit ?? {}),
+                    banner: next,
+                  },
+                },
+              })
+            }}
+            label={rateLimitBannerOn ? t('common.enabled') : t('common.disabled')}
           />
         </SettingRow>
         <p className="text-xs text-fg-2 leading-relaxed">

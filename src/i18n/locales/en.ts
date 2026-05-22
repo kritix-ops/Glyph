@@ -402,6 +402,31 @@ const en: HeResources = {
     promptAttachmentsHeader: 'Attached files:',
     notifReply: 'Response is in.',
     notifReplyWithCost: 'Response is in. Total cost so far: ${{cost}}',
+    // _plans/2026-05-22-claude-coverage-full-handling.md §2.1.
+    // First-party MCP servers (Gmail, Calendar, Drive) authenticate
+    // via tool calls claude routes through the permission bridge.
+    // Generic pattern card; service name is interpolated.
+    mcpAuthCard: {
+      connecting: 'Connecting to {{service}}…',
+      completing: 'Completing {{service}} sign-in…',
+      connected: 'Connected to {{service}}',
+      error: "Couldn't connect to {{service}}",
+    },
+    // _plans/2026-05-22 §2.2: chip row above the composer listing
+    // every MCP server reported in system/init.
+    mcpServerChips: {
+      connected: 'Connected',
+    },
+    // _plans/2026-05-22 §2.3: banner above the composer when claude
+    // emits rate_limit_event. Two windows + a generic fallback.
+    rateLimitBanner: {
+      window: {
+        five_hour: '5-hour window',
+        seven_day: 'Weekly window',
+        unknown: 'Rate limit',
+      },
+      message: '{{window}}{{usage}} — resets in {{countdown}}',
+    },
   },
 
   settings: {
@@ -536,6 +561,12 @@ const en: HeResources = {
       driftBanner: 'Show top-bar pill for new features',
       driftBannerHint:
         "Displays a colored chip at the top of the screen naming the most recent new feature. Turning it off leaves the list below populating but hides the chip.",
+      // _plans/2026-05-22-claude-coverage-full-handling.md §2.3.
+      // Persistent amber band above the composer when claude emits
+      // rate_limit_event. Default ON.
+      rateLimitBanner: 'Show rate-limit banner',
+      rateLimitBannerHint:
+        "When claude reports a rate limit, shows a persistent banner above the composer with the time remaining until the window resets. Off hides the banner but still logs the event to the console.",
       whatsNewHeading: "What's new in Claude",
       whatsNewEmpty:
         "Nothing new to surface. Glyph will show every tool, slash command, skill, plugin, MCP server, agent, or stream-json event here the first time it sees one.",

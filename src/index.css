@@ -1,4 +1,14 @@
-@import url('https://fonts.googleapis.com/css2?family=Heebo:wght@300..900&family=JetBrains+Mono:wght@400;600&display=swap');
+/* Phase 2 startup-perf (_plans/2026-05-22-startup-performance.md):
+ * fonts are now self-hosted via @fontsource packages imported from
+ * src/main.tsx (BEFORE this CSS), so the @font-face declarations are
+ * registered before Tailwind/app styles consume them.
+ *
+ * Previously this file started with an @import to fonts.googleapis.com,
+ * which the Tauri CSP (style-src 'self' 'unsafe-inline') was silently
+ * blocking — users without Heebo installed locally were quietly
+ * rendering in fallback. Self-hosting fixes that AND removes the
+ * external network request from cold start.
+ */
 @import "tailwindcss";
 
 /* Bind Tailwind v4's `dark:` variant to our `.dark` class on <html> instead
@@ -33,7 +43,11 @@
  *      active theme.
  */
 @theme {
-  --font-sans: "Heebo", system-ui, -apple-system, "Segoe UI", sans-serif;
+  /* Phase 2 startup-perf: @fontsource ships Heebo under the family name
+   * "Heebo Variable" (the woff2 carries a variable weight axis). We keep
+   * "Heebo" in the chain as a second fallback so a system-installed
+   * Heebo can take over if the bundled woff2 ever fails to load. */
+  --font-sans: "Heebo Variable", "Heebo", system-ui, -apple-system, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
 
   /* Surfaces - bg-surface-0 (window) through bg-surface-3 (active row) */

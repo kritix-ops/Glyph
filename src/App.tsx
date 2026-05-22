@@ -140,7 +140,16 @@ import { HooksModal } from './HooksModal'
 // modal that surfaces the boot waterfall — gated by
 // developer.showStartupTimeline (default off).
 import { StartupTimelineModal } from './StartupTimelineModal'
-import { bootMark, BOOT_MARK } from './bootTimeline'
+import {
+  parseRateLimitPayload,
+  RateLimitBanner,
+} from './components/RateLimitBanner'
+import {
+  McpAuthCard,
+  parseMcpAuthTool,
+} from './components/tools/McpAuthCard'
+import { McpServerChips } from './components/McpServerChips'
+import { bootMark, bootOnceFlag, patchBootSnapshot, BOOT_MARK } from './bootTimeline'
 
 // PR1a polish: theme labels live in src/i18n/locales/{en,he}.ts under
 // settings.themeCatalog.<id>.label and are resolved at render time via
@@ -479,6 +488,19 @@ export interface Session {
     fiveHour?: { usedPercentage: number; resetsAt: number | null }
     sevenDay?: { usedPercentage: number; resetsAt: number | null }
   }
+  // _plans/2026-05-22-claude-coverage-full-handling.md §2.3:
+  // separate slot fed by the `sdk:rate_limit_event` listener (the
+  // explicit "you just hit a limit" event claude emits, which used to
+  // be a silent fall-through). Drives the RateLimitBanner above the
+  // composer. Distinct from `rateLimits` above, which is a per-turn
+  // snapshot of usage% — the banner only shows when claude tells us
+  // a window is actually closed. Cleared by the banner's onExpired
+  // callback when the reset time passes.
+  activeRateLimit?: {
+    resetsAtMs: number
+    windowKind: 'five_hour' | 'seven_day' | 'unknown'
+    usedPercentage?: number
+  } | null
   // Phase 6a (2026-05-21): in-progress assistant text accumulated from
   // sdk:assistant_delta events when --include-partial-messages is on.
   // Rendered as a ghost bubble at the bottom of the chat while claude
@@ -1512,6 +1534,9 @@ interface HarnessSettings {
   // populating in the background. See
   // _plans/2026-05-20-phase4-drift-detector.md.
   drift?: HarnessDriftSettings
+  // _plans/2026-05-22-claude-coverage-full-handling.md §2.3.
+  // Above-composer banner when claude emits a rate_limit_event.
+  rateLimit?: HarnessRateLimitSettings
   // Phase 5. `warn` defaults: ON (read with `!== false`). Fires a
   // one-time-per-launch notice when the installed Claude CLI doesn't
   // match Glyph's pinned tested-against version. See
@@ -1551,6 +1576,15 @@ interface HarnessFixtureCaptureSettings {
 
 interface HarnessDriftSettings {
   enabled?: boolean
+  banner?: boolean
+}
+
+// _plans/2026-05-22-claude-coverage-full-handling.md §2.3.
+// `banner` defaults: ON (read with `!== false`). When OFF, the
+// RateLimitBanner unmounts even if a rate_limit_event fires — the
+// raw event still hits the console log so a power user can still
+// diagnose, but the UI band stays out of the way.
+interface HarnessRateLimitSettings {
   banner?: boolean
 }
 
@@ -1859,12 +1893,15 @@ function resolveAction(
 // were superseded when conflict detection moved into the editor.)
 
 // PR-2: font stacks. The key choices map to a small set of curated
-// stacks. Heebo + JetBrains Mono are imported in index.css; "system"
+// stacks. Heebo + JetBrains Mono are self-hosted via @fontsource
+// packages imported from src/main.tsx (Phase 2 startup-perf); "system"
 // and "consolas-system" rely on built-in OS fonts and require no
-// network at runtime. Future additions (Inter, Rubik, Fira Code) need
-// matching @import lines in index.css before they earn their key.
+// network at runtime. Heebo's family name from @fontsource is "Heebo
+// Variable" (variable-weight woff2); a system-installed "Heebo" sits
+// in the chain as a second fallback. Future additions (Inter, Rubik,
+// Fira Code) install via @fontsource and import in main.tsx.
 const SANS_FONT_STACKS: Record<SansFontChoice, string> = {
-  heebo: '"Heebo", system-ui, -apple-system, "Segoe UI", sans-serif',
+  heebo: '"Heebo Variable", "Heebo", system-ui, -apple-system, "Segoe UI", sans-serif',
   system: 'system-ui, -apple-system, "Segoe UI", "Roboto", sans-serif',
 }
 const MONO_FONT_STACKS: Record<MonoFontChoice, string> = {
@@ -2499,6 +2536,13 @@ function applyTheme(
   // override (3 slots), surface lightness shift, text lightness shift,
   // or passthrough. focus-ring follows the effective accent when
   // overridden so the keyboard-focus outline stays consistent.
+  //
+  // Phase 2 startup-perf: tokens that pass the CSS.supports gate are
+  // also collected into `capturedTokens` so the BootSnapshot persisted
+  // at the tail of this function carries the exact map applied to
+  // :root. The inline boot script in index.html replays this map
+  // before React mounts on the next launch.
+  const capturedTokens: Record<string, string> = {}
   for (const slot of SLOT_KEYS) {
     let value: string
     if (slot === 'accent') value = effectiveAccent
@@ -2518,7 +2562,9 @@ function applyTheme(
     // refuses. Without this check those values land as inline-style
     // and the slot silently goes invalid.
     if (typeof CSS === 'undefined' || CSS.supports('color', value)) {
-      root.style.setProperty(`--glyph-${slot}`, value)
+      const cssVarName = `--glyph-${slot}`
+      root.style.setProperty(cssVarName, value)
+      capturedTokens[cssVarName] = value
     } else {
       console.warn('[glyph theme] CSS.supports rejected value', {
         slot,
@@ -2581,6 +2627,17 @@ function applyTheme(
   // what we want, since subsequent theme changes (user picks a new
   // theme later) shouldn't pollute the boot waterfall.
   bootMark(BOOT_MARK.themeApplied)
+
+  // Phase 2 startup-perf: persist the resolved theme tokens so the
+  // inline boot script in index.html can replay them on the next cold
+  // launch BEFORE React mounts. Fires on every applyTheme call (theme
+  // change, accent override edit, lightness slider drag, etc.) so the
+  // snapshot is always the user's most recent state. localStorage
+  // write is sync but fast (~sub-ms).
+  patchBootSnapshot({
+    themeTokens: capturedTokens,
+    appearance: theme.appearance,
+  })
 }
 
 // Apply a language choice. Resolves 'system' to the navigator locale,
@@ -2615,6 +2672,14 @@ function applyLanguage(choice: LanguageChoice | undefined): void {
     previousDirection,
     previousLang,
   })
+
+  // Phase 2 startup-perf: persist dir + lang so the inline boot script
+  // in index.html sets <html dir>/<html lang> BEFORE React renders.
+  // Critical for Hebrew users — without this, the first painted frame
+  // is LTR by index.html's default (`<html dir="rtl">` is the static
+  // default, but a user who switched UI language to English would see
+  // an RTL flash on every launch without the snapshot).
+  patchBootSnapshot({ dir: direction, lang: resolved })
 }
 
 // First-strong-character rule (Unicode Bidirectional Algorithm). Walks
@@ -4790,6 +4855,10 @@ function ToolBubble({
   findHighlights?: FindMatch[]
   findActiveMatch?: FindMatch | null
 }) {
+  // _plans/2026-05-22 §2.1: McpAuthCard takes a `t` prop so the auth-flow
+  // copy lives in the locale files rather than the component. The chat
+  // namespace is where the other in-bubble tool-rendering copy lives.
+  const { t: tr } = useTranslation('chat')
   const tool = message.tool
   if (!tool) return null
   // Registry lookup first — covers the four dedicated cards
@@ -4802,6 +4871,23 @@ function ToolBubble({
       requiresResponse: handler.requiresResponse,
     })
     return handler.render(message, sessionUid)
+  }
+  // _plans/2026-05-22-claude-coverage-full-handling.md §2.1:
+  // pattern-match `mcp__<server>__authenticate` /
+  // `__complete_authentication` so first-party MCP servers
+  // (Gmail / Calendar / Drive — and any future addition under the
+  // same convention) render as a real auth card instead of a
+  // generic pill. The pattern lives outside TOOL_HANDLERS because
+  // it intentionally matches by shape, not by exact tool name.
+  const mcpAuth = parseMcpAuthTool(tool.name)
+  if (mcpAuth) {
+    console.info('[mcp auth render]', {
+      tool: tool.name,
+      server: mcpAuth.server,
+      verb: mcpAuth.verb,
+      status: tool.status,
+    })
+    return <McpAuthCard match={mcpAuth} status={tool.status} t={tr} />
   }
   // Phase 5b: catch-all for ANY tool that arrived via the MCP permission
   // bridge but doesn't have a dedicated handler above. Without this branch
@@ -7906,7 +7992,7 @@ function TabStrip({
                   'background: rgba(15, 23, 42, 0.92)',
                   'color: white',
                   'font: 600 13px/1.2 ' +
-                    '"Heebo", system-ui, -apple-system, "Segoe UI", sans-serif',
+                    '"Heebo Variable", "Heebo", system-ui, -apple-system, "Segoe UI", sans-serif',
                   'box-shadow: 0 8px 24px rgba(0,0,0,0.35), 0 0 0 1px rgba(255,255,255,0.08)',
                   'pointer-events: none',
                   'white-space: nowrap',
@@ -13739,6 +13825,35 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
           )
         }}
       />
+      {/* _plans/2026-05-22-claude-coverage-full-handling.md §2.2:
+          connected MCP servers chip row. Sits ABOVE the rate-limit
+          banner because the chip row is a steady-state indicator
+          (always-on when servers are connected) while the banner is
+          transient (only when a limit fires). Both auto-hide when
+          empty — no layout shift on the common path. */}
+      <McpServerChips servers={pane?.mcpServers ?? []} t={host.tr} />
+      {/* _plans/2026-05-22-claude-coverage-full-handling.md §2.3:
+          rate-limit banner sits above the composer so users hitting
+          the wall see why the next prompt isn't going through. The
+          component returns null when there's no active limit, when
+          the window has expired, or when the setting is off — no
+          layout shift on the common path. */}
+      <RateLimitBanner
+        state={pane?.activeRateLimit ?? null}
+        enabled={host.glyphSettings.harness?.rateLimit?.banner !== false}
+        t={host.tr}
+        onExpired={() => {
+          if (!pane) return
+          const targetUid = pane.uid
+          host.setSessions((prev) =>
+            prev.map((s) =>
+              s.uid === targetUid && s.activeRateLimit
+                ? { ...s, activeRateLimit: null }
+                : s,
+            ),
+          )
+        }}
+      />
       <Composer
         onSend={host.handleSend}
         onInterruptSend={host.handleInterruptSend}
@@ -14096,8 +14211,27 @@ function App() {
   // "React first paint" available to a component. The bootMark guard
   // makes this idempotent across re-renders and across StrictMode's
   // dev-mode double invocation.
+  //
+  // Phase 2 also pairs the mark with the window reveal: the main window
+  // is born with `visible: false` (tauri.conf.json) and we show() it
+  // here, after React's first commit, so the user never sees a blank
+  // white frame. The inline boot script in index.html has already
+  // applied the cached theme tokens to :root, so the first frame is
+  // styled correctly. bootOnceFlag guards against StrictMode + HMR
+  // double-fire.
   useLayoutEffect(() => {
     bootMark(BOOT_MARK.reactFirstPaint)
+    if (bootOnceFlag('window-show')) {
+      console.info('[boot window] show requested')
+      getCurrentWebviewWindow()
+        .show()
+        .then(() => {
+          console.info('[boot window] shown')
+        })
+        .catch((e) => {
+          console.warn('[boot window] show failed', e)
+        })
+    }
   }, [])
 
   // Mirror the active language into the OS tray menu. Runs on mount
@@ -16721,17 +16855,26 @@ function App() {
       try {
         const branch = await invoke<string | null>('glyph_git_current_branch', { cwd })
         if (cancelled) return
-         
+
         console.info('[glyph git-branch] refreshed', { cwd, branch })
         setGitBranch(branch ?? null)
       } catch (e) {
         if (cancelled) return
-         
+
         console.error('[glyph git-branch] refresh failed:', e)
         setGitBranch(null)
       }
     }
-    void refresh()
+    // Phase 2 startup-perf (_plans/2026-05-22-startup-performance.md):
+    // defer the first git_current_branch call by 500ms so it doesn't
+    // compete with the cold-launch render. The statusline segment hides
+    // until the first refresh resolves anyway, so a 500ms delay is
+    // invisible in practice. Focus listener + 15s interval still install
+    // immediately — those are cheap (no IPC until they fire).
+    const initialDelayId = window.setTimeout(() => {
+      console.info('[git branch] deferred refresh firing', { cwd, delayMs: 500 })
+      void refresh()
+    }, 500)
     const onFocus = () => void refresh()
     window.addEventListener('focus', onFocus)
     const intervalId = window.setInterval(() => {
@@ -16739,6 +16882,7 @@ function App() {
     }, 15_000)
     return () => {
       cancelled = true
+      window.clearTimeout(initialDelayId)
       window.removeEventListener('focus', onFocus)
       window.clearInterval(intervalId)
     }
@@ -16756,9 +16900,8 @@ function App() {
       return
     }
     let cancelled = false
-    ;(async () => {
+    const scan = async () => {
       try {
-         
         console.info('[glyph @palette] invoke glyph_list_workspace_files', {
           cwd,
           extra: active?.addedDirs ?? [],
@@ -16772,7 +16915,7 @@ function App() {
           extraDirs: active?.addedDirs ?? [],
         })
         if (cancelled) return
-         
+
         console.info('[glyph @palette] loaded', {
           count: result.files.length,
           truncated: result.truncated,
@@ -16781,13 +16924,28 @@ function App() {
         setWorkspaceFiles(result)
       } catch (e) {
         if (cancelled) return
-         
+
         console.error('[glyph @palette] load failed:', e)
         setWorkspaceFiles({ files: [], truncated: false, total: 0 })
       }
-    })()
+    }
+    // Phase 2 startup-perf (_plans/2026-05-22-startup-performance.md):
+    // defer the workspace scan by 500ms. Recursive directory walks on
+    // large repos can take 1-3s and were blocking first-paint perception
+    // when paired with the load_glyph_settings IPC roundtrip. The @-
+    // palette typeahead is empty for the first ~500ms after a cwd
+    // change — invisible in practice because users don't reach for
+    // @-completion that fast after launch.
+    const scanDelayId = window.setTimeout(() => {
+      console.info('[workspace scan] deferred scan firing', {
+        cwd,
+        delayMs: 500,
+      })
+      void scan()
+    }, 500)
     return () => {
       cancelled = true
+      window.clearTimeout(scanDelayId)
     }
     // active?.addedDirs is referenced via .join because React's shallow
     // compare on an array would re-run this effect on every render that
@@ -17805,6 +17963,36 @@ function App() {
                     },
                   ],
                 }
+          )
+        )
+      }
+    )
+
+    // _plans/2026-05-22-claude-coverage-full-handling.md §2.3:
+    // claude's explicit `rate_limit_event` was a silent fall-through
+    // before Phase 3. The Rust dispatcher now emits `sdk:rate_limit_event`
+    // with the raw payload; this listener parses it into a normalized
+    // shape and stores it on the session so the RateLimitBanner above
+    // the composer can render a countdown.
+    register<{ session_uid: string; raw: unknown }>(
+      'sdk:rate_limit_event',
+      (payload) => {
+        const parsed = parseRateLimitPayload(payload.raw)
+        console.info('[rate limit banner] event received', {
+          sessionUid: payload.session_uid,
+          parsed,
+        })
+        if (!parsed) {
+          // Payload couldn't be decoded into a useful countdown.
+          // Don't blank the banner if one was already up — the
+          // earlier event is still authoritative.
+          return
+        }
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.uid !== payload.session_uid
+              ? s
+              : { ...s, activeRateLimit: parsed }
           )
         )
       }
