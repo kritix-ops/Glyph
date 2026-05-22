@@ -2512,6 +2512,19 @@ function applyTheme(
 ): void {
   if (typeof document === 'undefined') return
   const root = document.documentElement
+  // Phase 4 startup-perf: log when applyTheme runs after the inline
+  // boot script has already pre-applied tokens via window.__GLYPH_BOOT__
+  // or the localStorage snapshot. Browser-level CSS dedup makes the
+  // per-slot writes below cheap when values match; lightness-offset
+  // tokens may differ between manifest and applyTheme — flash on
+  // first paint is documented in _plans/2026-05-22-startup-performance.md
+  // Phase 4 as a known minimum-scope limitation.
+  const preApplied = root.dataset.glyphBoot
+  if (preApplied) {
+    console.info('[boot manifest] applyTheme found pre-applied state', {
+      source: preApplied,
+    })
+  }
   const inputThemeId = themeId
   const fromAutoPair = !!autoPair
   const resolved = resolveThemeId(themeId, autoPair)

@@ -3,6 +3,7 @@
 // modules stay crate-private — only the dispatch routing layer needs
 // external test access for now.
 mod boot;
+mod boot_manifest;
 mod changelog_probe;
 pub mod dispatch;
 mod drift;
@@ -7322,6 +7323,13 @@ pub fn run() {
     // listener is always installed (it's the main-window reveal trigger
     // regardless of splash state).
     let show_splash = boot::read_show_splash_on_launch_at_boot();
+    // Phase 4 startup-perf: read the full settings JSON value here so the
+    // setup closure can build a boot manifest (themeId → resolved tokens)
+    // and inject it into the main webview via webview.eval before the
+    // page loads. Falls through to None when no settings file exists yet
+    // (first-ever launch) — the inline boot script then takes the
+    // localStorage path it would have taken in Phase 2.
+    let boot_manifest_settings = boot_manifest::read_settings_value();
     // Drop StateFlags::VISIBLE from the plugin's flag set: the plugin's
     // restore_state would otherwise call `window.show()` itself when the
     // saved state has `visible: true`. The reveal is owned by app.setup
@@ -7486,6 +7494,38 @@ pub fn run() {
                 // pre-Phase-3 Rust-side reveal, just gated behind the splash
                 // animation. The window is hidden via `visible: false` in
                 // tauri.conf.json; nothing here calls main.show() directly.
+
+                // Phase 4 startup-perf: inject window.__GLYPH_BOOT__ into the
+                // main webview as early as possible. The inline boot script
+                // in index.html reads __GLYPH_BOOT__ first and falls back to
+                // localStorage if it's not yet defined, so first-ever launch
+                // (no localStorage snapshot) still paints in the user's
+                // theme. eval() queues the script to run in the page's JS
+                // context — if it lands after the inline boot script, the
+                // late-listener guard in the inline script re-applies tokens
+                // on the next microtask.
+                if let Some(manifest) = boot_manifest::build_manifest(
+                    boot_manifest_settings.as_ref(),
+                ) {
+                    let script = boot_manifest::manifest_to_init_script(&manifest);
+                    match main.eval(&script) {
+                        Ok(()) => eprintln!(
+                            "[boot manifest] injected (appearance={}, dir={}, lang={}, tokens={})",
+                            manifest.appearance,
+                            manifest.dir,
+                            manifest.lang,
+                            manifest.theme_tokens.len(),
+                        ),
+                        Err(e) => eprintln!(
+                            "[boot manifest] eval failed: {} - JS falls through to localStorage",
+                            e
+                        ),
+                    }
+                } else {
+                    eprintln!(
+                        "[boot manifest] skipped (no settings, unknown theme, or autoPair without OS pref on non-Windows)"
+                    );
+                }
                 let _ = main; // silence unused-binding lint after removing show().
             } else {
                 eprintln!(
