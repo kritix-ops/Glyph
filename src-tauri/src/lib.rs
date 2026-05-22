@@ -6995,6 +6995,36 @@ async fn trust_crash_report_url(
     })
 }
 
+// ──────────────────────────────────────────────────────────────────────
+// Phase 1 boot-timing instrumentation (_plans/2026-05-22-startup-performance.md).
+//
+// Captures the moment `pub fn run()` is first invoked so the JS side can
+// reconstruct the full launch waterfall with `performance.mark()`. The
+// process spawn, Tauri builder setup, and WebView2 cold-start all happen
+// before any frontend script runs, so the JS timeline has no native way
+// to know how much wall-clock has already elapsed when the first inline
+// script executes. `main.tsx` calls glyph_boot_elapsed_ms early and emits
+// `glyph:process-start` at `performance.now() - elapsed` so the timeline
+// modal can render a faithful waterfall.
+//
+// Always-captured, opt-in surfacing: the elapsed value is cheap to read
+// on every launch, but the `Glyph: Show startup timeline` debug modal is
+// gated by `developer.showStartupTimeline` (default false) so non-devs
+// never see it.
+// ──────────────────────────────────────────────────────────────────────
+
+static BOOT_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+#[tauri::command]
+fn glyph_boot_elapsed_ms() -> u64 {
+    let ms = BOOT_START
+        .get()
+        .map(|t| t.elapsed().as_millis() as u64)
+        .unwrap_or(0);
+    eprintln!("[boot timeline] glyph_boot_elapsed_ms returned {}ms", ms);
+    ms
+}
+
 #[cfg(test)]
 mod redact_tests {
     use super::redact_bundle;
@@ -7134,6 +7164,14 @@ mod redact_tests {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md):
+    // capture the wall-clock origin BEFORE anything else — including the
+    // panic hook — so the JS side can anchor `glyph:process-start` with
+    // millisecond accuracy. set() is fallible only if BOOT_START was
+    // already initialised (impossible here on the cold-launch path), so
+    // we discard the Result to avoid noise.
+    let _ = BOOT_START.set(Instant::now());
+
     // Phase 1 trust floor: install the panic hook FIRST so any panic
     // after this point — including during Tauri builder setup — lands
     // in a crash log. Until .setup() resolves the canonical
@@ -7619,7 +7657,9 @@ pub fn run() {
             trust_check_for_update,
             trust_apply_update,
             trust_bug_bundle,
-            trust_crash_report_url
+            trust_crash_report_url,
+            // Phase 1 startup-perf instrumentation — _plans/2026-05-22-startup-performance.md
+            glyph_boot_elapsed_ms
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

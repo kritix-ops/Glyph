@@ -117,6 +117,14 @@ export interface PrivacySettingsShape {
   sendCrashReports: boolean
   sendAnonymousUsage: boolean
 }
+
+// Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md).
+// Developer-only toggles. Single field today (showStartupTimeline);
+// future debug surfaces (IPC verbose log, drift detector overlay,
+// boot-manifest inspector) land in this same shape.
+export interface DeveloperSettingsShape {
+  showStartupTimeline?: boolean
+}
 export interface WindowShape {
   alwaysOnTop: boolean
   rememberWindowState: boolean
@@ -164,6 +172,9 @@ export interface GlyphSettingsShape {
   // re-declared minimally here. New keys land alongside the existing one
   // when Phase 4 ships the drift detector.
   harness?: HarnessSettingsShape
+  // Phase 1 startup-perf. Mirror of the App-side DeveloperSettings;
+  // single field today. Optional so older saved files merge forward.
+  developer?: DeveloperSettingsShape
 }
 
 export interface HarnessSettingsShape {
@@ -268,6 +279,9 @@ export type SettingsCategoryId =
   // recovery.defaultAction, versionMismatch.warn) to the same group.
   | 'claudeCoverage'
   | 'accounts'
+  // Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md).
+  // Sits last because it's debug-only and intentionally low-traffic.
+  | 'developer'
 
 interface CategoryDef {
   id: SettingsCategoryId
@@ -331,6 +345,13 @@ function useCategories(t: (key: string) => string): ReadonlyArray<CategoryDef> {
         id: 'accounts',
         label: t('categories.accounts.label'),
         hint: t('categories.accounts.hint'),
+      },
+      {
+        // Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md).
+        // Debug surface, intentionally last in the list.
+        id: 'developer',
+        label: t('categories.developer.label'),
+        hint: t('categories.developer.hint'),
       },
     ],
     [t]
@@ -420,6 +441,13 @@ interface SettingsViewProps {
   // Phase 5: read-only version info populated by glyph_get_claude_version.
   // Null while the startup preflight is still in flight (typically <2s).
   claudeVersionInfo: SettingsClaudeVersionInfo | null
+  // Phase 1 startup-perf. defaultDeveloper is passed in (same pattern as
+  // every other defaultX prop) so SettingsView stays decoupled from
+  // App.tsx's DEFAULT_DEVELOPER. onShowStartupTimeline opens the modal
+  // owned by App.tsx; the button rendered in DeveloperSection just
+  // dispatches the intent.
+  defaultDeveloper: DeveloperSettingsShape
+  onShowStartupTimeline: () => void
 }
 
 // Shape mirror for the ThemeMeta passed in from App.tsx via userThemes.
@@ -513,6 +541,8 @@ export function SettingsView({
   onSetGapStatus,
   onDismissAllGaps,
   claudeVersionInfo,
+  defaultDeveloper,
+  onShowStartupTimeline,
 }: SettingsViewProps) {
   const { t } = useTranslation(['settings', 'common', 'chrome'])
   const categories = useCategories(t as (key: string) => string)
@@ -759,6 +789,14 @@ export function SettingsView({
               />
             )}
             {activeCategory === 'accounts' && <AccountsSection />}
+            {activeCategory === 'developer' && (
+              <DeveloperSection
+                settings={settings}
+                onPatch={onPatch}
+                defaultDeveloper={defaultDeveloper}
+                onShowStartupTimeline={onShowStartupTimeline}
+              />
+            )}
           </div>
         </main>
       </div>
@@ -5143,3 +5181,92 @@ function KeybindingsSection({
 // `fixedGroups` const so the action labels can be translated via t() at
 // render time. Source of truth for each chord: see the matching handler
 // in App.tsx / Composer / FindBar.)
+
+// Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md).
+// Developer-only section. Single toggle today (showStartupTimeline) +
+// the button that opens the timeline modal when the toggle is on. The
+// button is rendered inline with the toggle row rather than as a
+// separate row so the dependency (toggle gates button) is visually
+// obvious — turning the toggle off hides the button.
+//
+// Why a section instead of a single inline toggle elsewhere: the plan's
+// rule 15 audit. Future debug surfaces (verbose IPC log, drift overlay,
+// boot-manifest inspector) need a home that's discoverable but does not
+// pollute the main settings groups. Keeping them grouped under
+// "Developer" matches how VS Code, Slack, and other apps surface dev
+// affordances — opt-in, isolated, off by default.
+interface DeveloperSectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+  defaultDeveloper: DeveloperSettingsShape
+  onShowStartupTimeline: () => void
+}
+function DeveloperSection({
+  settings,
+  onPatch,
+  defaultDeveloper,
+  onShowStartupTimeline,
+}: DeveloperSectionProps) {
+  const { t } = useTranslation('settings')
+  const current = settings.developer ?? defaultDeveloper
+  const patchDeveloper = useCallback(
+    (patch: Partial<DeveloperSettingsShape>) => {
+      console.info('[glyph developer] changed', { patch })
+      onPatch({ developer: { ...current, ...patch } })
+    },
+    [current, onPatch]
+  )
+  const showTimelineOn = current.showStartupTimeline === true
+  return (
+    <section aria-labelledby="settings-developer-heading">
+      <header className="mb-5">
+        <h2
+          id="settings-developer-heading"
+          className="text-lg font-semibold text-fg-1"
+        >
+          {t('developerSection.title')}
+        </h2>
+        <p className="text-sm text-fg-2 mt-1">
+          {t('developerSection.subtitle')}
+        </p>
+      </header>
+      <div className="rounded-lg border border-default bg-surface-0">
+        <SettingRow
+          label={t('developerSection.showStartupTimeline.label')}
+          hint={t('developerSection.showStartupTimeline.hint')}
+          resetDisabled={
+            (current.showStartupTimeline ?? false) ===
+            (defaultDeveloper.showStartupTimeline ?? false)
+          }
+          onReset={() =>
+            patchDeveloper({
+              showStartupTimeline: defaultDeveloper.showStartupTimeline,
+            })
+          }
+        >
+          <div className="flex items-center gap-3">
+            {showTimelineOn && (
+              <button
+                type="button"
+                onClick={() => {
+                  console.info('[glyph developer] open startup timeline')
+                  onShowStartupTimeline()
+                }}
+                className="text-xs px-2.5 py-1 rounded border border-default text-fg-1 hover:bg-surface-2"
+              >
+                {t('developerSection.showStartupTimeline.action')}
+              </button>
+            )}
+            <ToggleSwitch
+              checked={showTimelineOn}
+              onChange={(v) =>
+                patchDeveloper({ showStartupTimeline: v })
+              }
+              label={showTimelineOn ? t('common.enabled') : t('common.disabled')}
+            />
+          </div>
+        </SettingRow>
+      </div>
+    </section>
+  )
+}

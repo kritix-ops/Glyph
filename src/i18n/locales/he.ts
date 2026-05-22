@@ -359,11 +359,11 @@ const he = {
       labelRedacted: 'חשיבה (מקוצרת)',
       redactedPreview: '(תוכן החשיבה אינו חשוף במצב זה)',
       matchesTitle: '{{count}} תוצאות חיפוש בתוך החשיבה',
-      redactedPlain: 'Claude ביצע חשיבה מורחבת לפני שענה על שאלה זו, אבל Glyph מריץ את Claude במצב סקריפט שבו תוכן החשיבה אינו נחשף. רק חתימה מוצפנת הגיעה ל-Glyph, ולכן לא ניתן להציג כאן את החשיבה עצמה.',
+      redactedPlain: 'Claude ביצע חשיבה מורחבת לפני שענה על שאלה זו, אך Glyph מריץ את Claude במצב סקריפט שבו תוכן החשיבה אינו נחשף. רק חתימה מוצפנת מגיעה ל-Glyph, ולכן לא ניתן להציג כאן את החשיבה עצמה.',
       redactedWhyToggle: 'הסבר טכני',
-      redactedBody1Prefix: 'ה-CLI של Claude מוחק את בלוק תוכן החשיבה בהרצה עם',
+      redactedBody1Prefix: 'ה-CLI של Claude מוחק את בלוק תוכן החשיבה בעת הרצה עם',
       redactedBody1Suffix: '. גם --include-partial-messages לא חושף את התוכן (אומת אמפירית). המחיקה נאכפת בצד ה-CLI, לא ב-Glyph.',
-      redactedBody2: 'חשיבה גלויה זמינה רק במצב טרמינל אינטראקטיבי, ש-Glyph במכוון לא משתמש בו עבור צ׳אט. בקשה לפיצ׳ר לחשיפת חשיבה גלויה ב-stream-json נפתחה מול Anthropic.',
+      redactedBody2: 'חשיבה גלויה זמינה רק במצב טרמינל אינטראקטיבי, ש-Glyph במכוון לא משתמש בו עבור צ׳אט. בקשת פיצ׳ר לחשיפת תוכן החשיבה ב-stream-json נפתחה מול Anthropic.',
     },
     // ToolBubble: hidden match indicator on tool input/output search hits.
     tool: {
@@ -468,6 +468,7 @@ const he = {
       privacy: { label: 'פרטיות ועדכונים', hint: 'עדכונים אוטומטיים, דיווחי קריסה, שימוש אנונימי' },
       claudeCoverage: { label: 'כיסוי Claude', hint: 'תכונות ניסיוניות של פענוח אירועי stream-json' },
       accounts: { label: 'חשבונות', hint: 'ניהול כמה חשבונות Claude בו-זמנית' },
+      developer: { label: 'כלי מפתח', hint: 'ממשקי אבחון. כבויים כברירת מחדל.' },
     },
     language: {
       title: 'שפה',
@@ -634,6 +635,17 @@ const he = {
       changelogError: 'הבדיקה נכשלה: {{error}}',
       changelogEmpty: 'לא נמצאו כותרות. המבנה של הדף אולי השתנה.',
       changelogResultsHeading: 'כותרות שנמצאו ({{count}})',
+    },
+    developerSection: {
+      title: 'כלי מפתח',
+      subtitle:
+        'כלים פנימיים לאיתור באגים ב-Glyph עצמו. כבויים כברירת מחדל; הפעל מתג כדי לחשוף את ממשק האבחון המתאים.',
+      showStartupTimeline: {
+        label: 'הצג ציר זמן של ההפעלה',
+        hint:
+          'מוסיף כפתור "הצג ציר זמן" שפותח חלון עם נקודות המדידה של ההפעלה הקרה (תחילת תהליך, ציור ראשון, ערכת נושא הוחלה, מוכן לאינטראקציה). הנקודות נמדדות בכל הפעלה; המתג שולט רק על נגישות החלון.',
+        action: 'הצג ציר זמן',
+      },
     },
     accounts: {
       title: 'חשבונות Claude',

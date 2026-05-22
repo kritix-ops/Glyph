@@ -136,6 +136,12 @@ import { usePermission } from './usePermission'
 import { KeybindingsModal } from './KeybindingsModal'
 import { HooksModal } from './HooksModal'
 
+// Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md). Debug
+// modal that surfaces the boot waterfall — gated by
+// developer.showStartupTimeline (default off).
+import { StartupTimelineModal } from './StartupTimelineModal'
+import { bootMark, BOOT_MARK } from './bootTimeline'
+
 // PR1a polish: theme labels live in src/i18n/locales/{en,he}.ts under
 // settings.themeCatalog.<id>.label and are resolved at render time via
 // resolveThemeLabel(theme, t). The hardcoded English table that lived
@@ -1346,6 +1352,24 @@ interface PrivacySettings {
   sendAnonymousUsage: boolean
 }
 
+// Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md).
+// Developer-only toggles. Default OFF for everything — non-developers
+// should never see these surfaces. Each field is optional so older
+// settings files load forward-compatibly and pick up the defaults
+// through the deep-merge in the settings load effect.
+//
+// Currently single-field; future developer tools (IPC verbose logging,
+// harness drift detector debug overlay, etc.) land here too so the
+// settings UI groups them under one Developer section.
+interface DeveloperSettings {
+  // Shows a "Show startup timeline" button next to this toggle in
+  // Settings → Developer. The button opens StartupTimelineModal which
+  // reads the glyph:* perf marks emitted during cold launch. Marks are
+  // captured on every launch regardless of this toggle — the toggle
+  // only gates the UI surface that exposes them.
+  showStartupTimeline?: boolean
+}
+
 // PR-3.5: editable keybindings. Scope is intentionally the actions
 // routed through App's central global keydown handler - rebinding
 // those is a single-site refactor. Three categories stay hard-coded
@@ -1471,6 +1495,10 @@ export interface GlyphSettings {
   // Restart required (the Rust side reads this at session-spawn time).
   // See _plans/2026-05-20-phase3-registry-and-l1-dispatcher.md.
   harness?: HarnessSettings
+  // Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md).
+  // Optional so older settings files merge forward. Currently only
+  // gates the StartupTimelineModal; future dev surfaces land here.
+  developer?: DeveloperSettings
 }
 
 interface HarnessSettings {
@@ -1707,6 +1735,13 @@ const DEFAULT_PRIVACY: PrivacySettings = {
   sendAnonymousUsage: false,
 }
 
+// Phase 1 startup-perf defaults. All developer toggles default OFF so
+// the Developer settings section is empty surface for non-devs. Power
+// users opt in explicitly.
+const DEFAULT_DEVELOPER: DeveloperSettings = {
+  showStartupTimeline: false,
+}
+
 // PR-3.5: defaults + utilities for editable keybindings.
 //
 // The "default" map is the canonical chord per action. The user's
@@ -1867,6 +1902,7 @@ const DEFAULT_GLYPH_SETTINGS: GlyphSettings = {
   window: DEFAULT_WINDOW,
   language: 'system',
   harness: { useNewPipeline: false },
+  developer: DEFAULT_DEVELOPER,
 }
 
 // PR-2: preset catalog. Each preset is a typed JSON object describing
@@ -2539,6 +2575,12 @@ function applyTheme(
     lightnessOffset: clampedOffset,
     accentOverride: overrideValid ? accentOverride : null,
   })
+
+  // Phase 1 startup-perf: this fires every applyTheme call, but the
+  // bootMark guard makes only the FIRST emit count — which is exactly
+  // what we want, since subsequent theme changes (user picks a new
+  // theme later) shouldn't pollute the boot waterfall.
+  bootMark(BOOT_MARK.themeApplied)
 }
 
 // Apply a language choice. Resolves 'system' to the navigator locale,
@@ -14048,6 +14090,16 @@ function App() {
     'chrome',
   ])
 
+  // Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md).
+  // useLayoutEffect fires synchronously after React commits the first
+  // DOM mutation but BEFORE the browser paints — the closest signal to
+  // "React first paint" available to a component. The bootMark guard
+  // makes this idempotent across re-renders and across StrictMode's
+  // dev-mode double invocation.
+  useLayoutEffect(() => {
+    bootMark(BOOT_MARK.reactFirstPaint)
+  }, [])
+
   // Mirror the active language into the OS tray menu. Runs on mount
   // and on every language change. Fire-and-forget; failures degrade
   // gracefully (the tray keeps its previous labels). The labels come
@@ -14452,6 +14504,10 @@ function App() {
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false)
   const [sessionSwitcherOpen, setSessionSwitcherOpen] = useState(false)
   const [hooksModalOpen, setHooksModalOpen] = useState(false)
+  // Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md). Debug
+  // modal opened from Settings → Developer when developer.showStartupTimeline
+  // is on; gated by that toggle in DeveloperSection itself.
+  const [startupTimelineOpen, setStartupTimelineOpen] = useState(false)
   // Glyph Settings (PR-1 spine - see _plans/2026-05-16-glyph-settings.md).
   // The view is mounted as a fixed-position overlay (z-30) when this is
   // true. Opened via the header gear icon or Ctrl+, ; closed via Esc,
@@ -14661,6 +14717,7 @@ function App() {
             applyTypography(DEFAULT_GLYPH_SETTINGS.typography)
             applyLayout(DEFAULT_GLYPH_SETTINGS.layout)
             settingsLoadedRef.current = true
+            bootMark(BOOT_MARK.interactive)
             return
           }
           const incomingVersion =
@@ -14803,6 +14860,15 @@ function App() {
             keybindings: {
               ...(parsed.keybindings ?? {}),
             },
+            // Phase 1 startup-perf: developer toggles. Deep-merged so a
+            // settings file written before this section landed picks up
+            // the safe OFF defaults instead of dropping the developer
+            // field entirely (which would cause `settings.developer?.x`
+            // reads to be undefined and bypass our default fallback).
+            developer: {
+              ...DEFAULT_DEVELOPER,
+              ...(parsed.developer ?? {}),
+            },
           }
           setGlyphSettings(merged)
           applyTheme(
@@ -14849,6 +14915,7 @@ function App() {
           console.info('[glyph settings] no saved file - using defaults')
         }
         settingsLoadedRef.current = true
+        bootMark(BOOT_MARK.interactive)
       })
       .catch((e) => {
         console.error('[glyph settings] load_glyph_settings failed', e)
@@ -14862,6 +14929,7 @@ function App() {
         applyTypography(DEFAULT_GLYPH_SETTINGS.typography)
         applyLayout(DEFAULT_GLYPH_SETTINGS.layout)
         settingsLoadedRef.current = true
+        bootMark(BOOT_MARK.interactive)
       })
     return () => {
       cancelled = true
@@ -22483,6 +22551,11 @@ function App() {
             }
           }}
           claudeVersionInfo={claudeVersionInfo}
+          defaultDeveloper={DEFAULT_DEVELOPER}
+          onShowStartupTimeline={() => {
+            console.info('[boot timeline] show timeline requested')
+            setStartupTimelineOpen(true)
+          }}
         />
       )}
       {themeEditorState && (
@@ -22626,6 +22699,11 @@ function App() {
       )}
       {keybindingsModalOpen && (
         <KeybindingsModal onClose={() => setKeybindingsModalOpen(false)} />
+      )}
+      {startupTimelineOpen && (
+        <StartupTimelineModal
+          onClose={() => setStartupTimelineOpen(false)}
+        />
       )}
       {statuslineModalOpen && (
         <StatuslineModal

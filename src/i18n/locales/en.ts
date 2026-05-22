@@ -424,6 +424,7 @@ const en: HeResources = {
       privacy: { label: 'Privacy & updates', hint: 'Auto-update, crash reports, anonymous usage' },
       claudeCoverage: { label: 'Claude Coverage', hint: 'Experimental stream-json event handling' },
       accounts: { label: 'Accounts', hint: 'Manage multiple Claude accounts side-by-side' },
+      developer: { label: 'Developer', hint: 'Debug surfaces. Off by default.' },
     },
     language: {
       title: 'Language',
@@ -582,6 +583,17 @@ const en: HeResources = {
       changelogError: 'Check failed: {{error}}',
       changelogEmpty: 'No headlines found. Page shape may have changed.',
       changelogResultsHeading: 'Headlines found ({{count}})',
+    },
+    developerSection: {
+      title: 'Developer',
+      subtitle:
+        'Internal tools for debugging Glyph itself. Off by default; flip a toggle to surface the matching debug UI.',
+      showStartupTimeline: {
+        label: 'Show startup timeline',
+        hint:
+          'Adds a "Show timeline" button that opens a modal listing the cold-launch perf marks (process start, first paint, theme applied, interactive). Marks are captured every launch; this toggle only controls whether the modal is reachable.',
+        action: 'Show timeline',
+      },
     },
     accounts: {
       title: 'Claude accounts',
