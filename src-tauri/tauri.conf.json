@@ -22,6 +22,26 @@
         "fullscreen": false,
         "dragDropEnabled": false,
         "visible": false
+      },
+      {
+        "label": "splash",
+        "url": "splash.html",
+        "width": 320,
+        "height": 320,
+        "center": true,
+        "resizable": false,
+        "fullscreen": false,
+        "maximizable": false,
+        "minimizable": false,
+        "closable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "focus": false,
+        "shadow": false,
+        "visible": true,
+        "create": false
       }
     ],
     "security": {

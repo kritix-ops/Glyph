@@ -94,6 +94,7 @@ export interface McpAuthMatch {
  * Parse a tool name. Returns null when the name doesn't match either
  * MCP-auth verb. Caller uses null to fall back to the generic pill.
  */
+// eslint-disable-next-line react-refresh/only-export-components -- coverage helper colocated with the component that consumes it; cross-file extraction queued as follow-up to _plans/2026-05-22-claude-coverage-full-handling.md.
 export function parseMcpAuthTool(name: string): McpAuthMatch | null {
   if (!name.startsWith('mcp__')) return null
   const rest = name.slice('mcp__'.length)
@@ -122,6 +123,7 @@ export function parseMcpAuthTool(name: string): McpAuthMatch | null {
  *   claude_ai_Google_Calendar  → "Google Calendar"
  *   custom_server              → "custom server"
  */
+// eslint-disable-next-line react-refresh/only-export-components -- same colocation justification as parseMcpAuthTool above.
 export function humanizeMcpServer(server: string): string {
   const stripped = server.startsWith('claude_ai_')
     ? server.slice('claude_ai_'.length)
@@ -146,8 +148,13 @@ function iconForServer(server: string): ReactNode {
 interface Props {
   match: McpAuthMatch
   status: 'running' | 'done' | 'error'
-  /** Same i18next-shape translator the rest of App.tsx uses. */
-  t: (key: string, opts?: Record<string, unknown>) => string
+  /** Same i18next-shape translator the rest of App.tsx uses. Typed
+   * loosely so both the bare `(key, opts) => string` shape and the
+   * narrower TFunction<"chat"> returned by useTranslation(['chat'])
+   * are accepted — only this component decides which keys to look
+   * up, and the keys it uses are not in any namespace catalog yet. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  t: (key: any, opts?: any) => string
 }
 
 export function McpAuthCard({ match, status, t }: Props) {

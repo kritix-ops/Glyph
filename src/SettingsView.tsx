@@ -51,6 +51,10 @@ import {
 // are intentionally narrow: SettingsView only reads what it renders.
 export interface AppearanceSettingsShape {
   accentColor: string
+  // Phase 3 startup-perf (_plans/2026-05-22-startup-performance.md).
+  // Optional so older settings files load forward and pick up the
+  // default (true) via DEFAULT_APPEARANCE.
+  showSplashOnLaunch?: boolean
 }
 export type SansFontShape = 'heebo' | 'system'
 export type MonoFontShape = 'jetbrains-mono' | 'consolas-system'
@@ -1081,6 +1085,31 @@ function AppearanceSection({
     [onPatch]
   )
 
+  // Phase 3 startup-perf (_plans/2026-05-22-startup-performance.md):
+  // splash-on-launch toggle. Read in Rust at next boot via
+  // boot::read_show_splash_on_launch_at_boot, so flipping this takes
+  // effect on the next launch — same semantic as rememberWindowState.
+  const showSplash =
+    settings.appearance?.showSplashOnLaunch ??
+    defaultAppearance.showSplashOnLaunch ??
+    true
+  const setShowSplash = useCallback(
+    (next: boolean) => {
+      console.info('[glyph settings] showSplashOnLaunch', { value: next })
+      // accentColor is required on AppearanceSettingsShape so the patch
+      // type-checks; the App-side deep-merge would preserve it anyway
+      // (see "next.appearance = { ...prev.appearance, ...patch }"),
+      // but TypeScript needs the field present in the patch object.
+      onPatch({
+        appearance: {
+          accentColor: currentAccent,
+          showSplashOnLaunch: next,
+        },
+      })
+    },
+    [currentAccent, onPatch]
+  )
+
   return (
     <section aria-labelledby="settings-appearance-heading">
       <header className="mb-5">
@@ -1565,6 +1594,29 @@ function AppearanceSection({
               title={t('appearanceSection.livePreviewTitle')}
             />
           </div>
+        </SettingRow>
+      </div>
+
+      {/* Phase 3 startup-perf: splash-on-launch toggle. Lives at the
+       *  bottom of Appearance because it's a launch-time visual choice,
+       *  same conceptual category as theme + accent. Restart required —
+       *  read in Rust at process start. */}
+      <div className="rounded-lg border border-default bg-surface-0 mt-6">
+        <SettingRow
+          label={t('appearanceSection.showSplashOnLaunch.label')}
+          hint={t('appearanceSection.showSplashOnLaunch.hint')}
+          resetDisabled={
+            showSplash === (defaultAppearance.showSplashOnLaunch ?? true)
+          }
+          onReset={() =>
+            setShowSplash(defaultAppearance.showSplashOnLaunch ?? true)
+          }
+        >
+          <ToggleSwitch
+            checked={showSplash}
+            onChange={setShowSplash}
+            label={showSplash ? t('common.enabled') : t('common.disabled')}
+          />
         </SettingRow>
       </div>
 

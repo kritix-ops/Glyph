@@ -1,0 +1,105 @@
+<!doctype html>
+<!--
+  Phase 3 startup-perf (_plans/2026-05-22-startup-performance.md).
+  Tiny native splash window that appears within ~100ms of process spawn
+  while the main WebView2 + JS bundle warms up. Dismissed by Rust on
+  `glyph-ready` (emitted from React's react-first-paint useLayoutEffect)
+  or by a 4-second watchdog timer, whichever fires first.
+
+  Design rules:
+  - No external assets except `splash-bg.js` (loaded async, served from
+    the same origin so the existing CSP `'self'` directive covers it).
+  - No webfonts — splash is visible for <500ms, font loading would
+    never complete in time. The glyph mark is inline SVG.
+  - Pure inline CSS, no module scripts. The splash is intentionally
+    boring to keep boot time stable.
+  - Transparent body so the card has rounded corners against the
+    underlying desktop. Card itself uses --splash-bg, defaulting to a
+    neutral dark gray; splash-bg.js overrides with the user's actual
+    theme bg from the BootSnapshot for a continuous handoff.
+  - body[data-closing="true"] triggers a 200ms opacity fade. Rust sets
+    the attribute via webview.eval() before calling close(), so the
+    fade is purely CSS — no JS in this file.
+-->
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <title>Glyph</title>
+    <style>
+      :root {
+        --splash-bg: #1a1a1d;
+        --splash-fg: #863bff;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: transparent;
+        overflow: hidden;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-app-region: drag;
+      }
+      body {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        opacity: 1;
+        transition: opacity 200ms ease-out;
+      }
+      body[data-closing="true"] {
+        opacity: 0;
+      }
+      .card {
+        width: 280px;
+        height: 280px;
+        border-radius: 28px;
+        background: var(--splash-bg);
+        box-shadow:
+          0 24px 64px rgba(0, 0, 0, 0.45),
+          0 0 0 1px rgba(255, 255, 255, 0.06) inset;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        animation: glyph-splash-pop 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+      @keyframes glyph-splash-pop {
+        from {
+          transform: scale(0.94);
+          opacity: 0;
+        }
+        to {
+          transform: scale(1);
+          opacity: 1;
+        }
+      }
+      .mark {
+        width: 96px;
+        height: 96px;
+        filter: drop-shadow(0 6px 24px rgba(134, 59, 255, 0.45));
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card">
+      <!-- Inline SVG copy of public/favicon.svg, simplified — the
+           favicon ships with a stack of gaussian-blur filters that are
+           heavy to rasterize on the splash. Strip them so the splash
+           renders instantly at the cost of some gradient detail. -->
+      <svg
+        class="mark"
+        xmlns="http://www.w3.org/2000/svg"
+        viewBox="0 0 48 46"
+        fill="none"
+        aria-hidden="true"
+      >
+        <path
+          fill="var(--splash-fg)"
+          d="M25.946 44.938c-.664.845-2.021.375-2.021-.698V33.937a2.26 2.26 0 0 0-2.262-2.262H10.287c-.92 0-1.456-1.04-.92-1.788l7.48-10.471c1.07-1.497 0-3.578-1.842-3.578H1.237c-.92 0-1.456-1.04-.92-1.788L10.013.474c.214-.297.556-.474.92-.474h28.894c.92 0 1.456 1.04.92 1.788l-7.48 10.471c-1.07 1.498 0 3.579 1.842 3.579h11.377c.943 0 1.473 1.088.89 1.83L25.947 44.94z"
+        />
+      </svg>
+    </div>
+    <script async src="splash-bg.js"></script>
+  </body>
+</html>

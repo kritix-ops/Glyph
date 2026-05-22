@@ -783,6 +783,12 @@ const he = {
       accentSwatchAria: 'צבע דגש {{color}}',
       colorPickerAria: 'בחירת צבע דגש',
       livePreviewTitle: 'תצוגה חיה של --glyph-accent',
+      // Phase 3 startup-perf splash toggle.
+      showSplashOnLaunch: {
+        label: 'הצג חלון פתיחה',
+        hint:
+          'מציג את הסמל של Glyph על כרטיס קטן צף בזמן שהחלון הראשי נטען. כיבוי יציג ישירות את החלון, אבל ייתכן שתראה רגע ריק קצר בהפעלה ראשונית איטית. השינוי ייכנס לתוקף בהפעלה הבאה.',
+      },
       soon: 'בקרוב: ערכת נושא בהיר/כהה/אוטומטי כתבחירה ישירה, מצבי ניגודיות מורחבים.',
       // PR1a/PR1a.1/PR2/PR3 theme system (_plans/2026-05-19-custom-themes.md).
       themeTitle: 'ערכת נושא',

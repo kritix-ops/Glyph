@@ -2,6 +2,7 @@
 // (tests/fixture_replay.rs) can reach EventKey + route_for_key. Other
 // modules stay crate-private — only the dispatch routing layer needs
 // external test access for now.
+mod boot;
 mod changelog_probe;
 pub mod dispatch;
 mod drift;
@@ -7315,6 +7316,12 @@ pub fn run() {
     // checked inside the window-creation hook (which fires before setup).
     // Honest semantic: toggling this in Settings takes effect on next launch.
     let remember_main_window_state = read_remember_window_state_at_boot();
+    // Phase 3 startup-perf (_plans/2026-05-22-startup-performance.md):
+    // read the splash toggle here so the setup closure can decide whether
+    // to spawn the splash window + arm the watchdog. The glyph-ready
+    // listener is always installed (it's the main-window reveal trigger
+    // regardless of splash state).
+    let show_splash = boot::read_show_splash_on_launch_at_boot();
     // Drop StateFlags::VISIBLE from the plugin's flag set: the plugin's
     // restore_state would otherwise call `window.show()` itself when the
     // saved state has `visible: true`. The reveal is owned by app.setup
@@ -7467,38 +7474,39 @@ pub fn run() {
                         "[glyph window-state] rememberWindowState=false - using tauri.conf defaults"
                     );
                 }
-                // Reveal the window from Rust, NOT from React. The Phase 2
-                // startup-perf plan moved the reveal to App.tsx's
-                // useLayoutEffect (visible:false in tauri.conf + IPC show()
-                // after first paint) to avoid the brief blank-frame flash
-                // before the WebView paints. The hidden cost: if the
-                // IPC-side show() ever fails silently - WebView2 quirk,
-                // dropped IPC message, etc. - the window stays invisible
-                // forever and the user has no recovery (the tray-icon Show
-                // works, but the user has to know to click it). Rule 14:
-                // observability over elegance. The brief blank frame is
-                // recoverable; an invisible-on-launch window is not.
-                // Both diagnostic logs land in the terminal so we can
-                // confirm visibility flipped if a user reports trouble.
-                let was_visible = main.is_visible().unwrap_or(false);
-                match main.show() {
-                    Ok(()) => {
-                        let now_visible = main.is_visible().unwrap_or(false);
-                        eprintln!(
-                            "[glyph window-state] main.show() applied - was_visible={} now_visible={}",
-                            was_visible, now_visible
-                        );
-                    }
-                    Err(e) => eprintln!(
-                        "[glyph window-state] main.show() failed: {} (was_visible={})",
-                        e, was_visible
-                    ),
-                }
-                let _ = main.set_focus();
+                // Phase 3 startup-perf (_plans/2026-05-22-startup-performance.md):
+                // the main-window reveal is orchestrated through the splash
+                // handshake. boot::install_ready_listener registers a one-
+                // shot listener for the `glyph-ready` event React emits from
+                // its first-paint useLayoutEffect; on receipt we fade the
+                // splash, wait 50ms, then reveal main. boot::arm_watchdog
+                // arms a 4s timer that force-closes the splash and reveals
+                // main if `glyph-ready` never arrives (React crash, bundle
+                // parse failure, etc.) — same safety-net intent as the
+                // pre-Phase-3 Rust-side reveal, just gated behind the splash
+                // animation. The window is hidden via `visible: false` in
+                // tauri.conf.json; nothing here calls main.show() directly.
+                let _ = main; // silence unused-binding lint after removing show().
             } else {
                 eprintln!(
                     "[glyph window-state] main window not found in setup - reveal skipped"
                 );
+            }
+            // Spawn the splash window (if the user hasn't opted out) and
+            // wire the handshake. Always install the listener; the splash
+            // spawn is conditional. dismiss_splash_then_reveal handles the
+            // "no splash" branch gracefully so the listener-driven reveal
+            // works in both modes.
+            boot::install_ready_listener(app.handle());
+            if show_splash {
+                if let Err(e) = boot::spawn_splash(app.handle()) {
+                    eprintln!("[splash] spawn failed: {} - revealing main immediately", e);
+                    boot::reveal_main_now(app.handle(), "splash-spawn-failed");
+                } else {
+                    boot::arm_watchdog(app.handle());
+                }
+            } else {
+                eprintln!("[splash] disabled via setting - skipping splash spawn");
             }
             // PR-polish: register Glyph as the OS handler for glyph:// at
             // app startup. On production Windows the NSIS/MSI bundler writes

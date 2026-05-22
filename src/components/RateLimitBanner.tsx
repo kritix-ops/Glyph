@@ -56,6 +56,7 @@ interface Props {
 // below 1e12 are heuristically seconds (10-digit epoch); everything
 // else is treated as milliseconds. This matches the convention used
 // by the result-payload handler — see [dispatch.rs:566] note.
+// eslint-disable-next-line react-refresh/only-export-components -- coverage helper colocated with the component that consumes it; cross-file extraction queued as follow-up to _plans/2026-05-22-claude-coverage-full-handling.md.
 export function normalizeEpoch(raw: number): number {
   return raw < 1e12 ? raw * 1000 : raw
 }
@@ -69,6 +70,7 @@ export function normalizeEpoch(raw: number): number {
 //   2. seven_day window
 //   3. flat resets_at
 //   4. flat retry_after_seconds (computed from `Date.now()`)
+// eslint-disable-next-line react-refresh/only-export-components -- same colocation justification as normalizeEpoch above.
 export function parseRateLimitPayload(raw: unknown): RateLimitState | null {
   if (!raw || typeof raw !== 'object') return null
   const obj = raw as Record<string, unknown>

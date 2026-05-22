@@ -1251,6 +1251,12 @@ interface AppearanceSettings {
   // before any write to the DOM or to disk - a malicious or corrupt value
   // never reaches the renderer.
   accentColor: string
+  // Phase 3 startup-perf (_plans/2026-05-22-startup-performance.md).
+  // Optional so older settings files merge forward; missing falls back
+  // to DEFAULT_APPEARANCE.showSplashOnLaunch (true). Read in Rust at
+  // boot via boot::read_show_splash_on_launch_at_boot — the toggle
+  // takes effect on next launch.
+  showSplashOnLaunch?: boolean
 }
 
 // PR-2: typography knobs. Font families are enum keys (not free strings)
@@ -1697,6 +1703,9 @@ function resolveContextWindow(
 // open Settings see no shift on first launch after upgrade.
 const DEFAULT_APPEARANCE: AppearanceSettings = {
   accentColor: '#3b82f6',
+  // Phase 3 startup-perf: splash on by default. Users can opt out via
+  // Settings → Appearance; the toggle takes effect on next launch.
+  showSplashOnLaunch: true,
 }
 
 // PR-2: typography defaults. 15/1.6 matches the existing chat bubble
@@ -8670,13 +8679,13 @@ function StatusBar({
             src="/logo-text-light.png"
             alt="Glyph"
             draggable={false}
-            className="h-7 w-auto block dark:hidden select-none"
+            className="h-7 w-auto shrink-0 block dark:hidden select-none"
           />
           <img
             src="/logo-text-dark.png"
             alt="Glyph"
             draggable={false}
-            className="h-7 w-auto hidden dark:block select-none"
+            className="h-7 w-auto shrink-0 hidden dark:block select-none"
           />
         </div>
         {/* Subtle attribution to kritix.io. Sized down two steps from the
@@ -8696,7 +8705,7 @@ function StatusBar({
             void openUrl(url)
           }}
           title={tr('about.madeByTitle')}
-          className="text-[11px] text-fg-3 hover:text-fg-1 hover:underline transition-colors"
+          className="text-[11px] text-fg-3 hover:text-fg-1 hover:underline transition-colors whitespace-nowrap shrink-0"
         >
           {tr('about.madeBy')}
         </button>
@@ -9555,13 +9564,13 @@ function AccountModal({
               src="/logo-text-light.png"
               alt="Glyph"
               draggable={false}
-              className="h-8 w-auto block dark:hidden select-none"
+              className="h-8 w-auto shrink-0 block dark:hidden select-none"
             />
             <img
               src="/logo-text-dark.png"
               alt="Glyph"
               draggable={false}
-              className="h-8 w-auto hidden dark:block select-none"
+              className="h-8 w-auto shrink-0 hidden dark:block select-none"
             />
             <span className="text-fg-3" aria-hidden>·</span>
             <h2 className="text-lg font-semibold text-fg-1">{tr('account:title')}</h2>
@@ -9814,7 +9823,7 @@ function AboutModal({ onClose }: AboutModalProps) {
               src="/logo-text-light.png"
               alt="Glyph"
               draggable={false}
-              className="h-10 w-auto block select-none"
+              className="h-10 w-auto shrink-0 block select-none"
             />
           </div>
           <p className="text-xs text-fg-2 text-center leading-relaxed">
@@ -14212,25 +14221,20 @@ function App() {
   // makes this idempotent across re-renders and across StrictMode's
   // dev-mode double invocation.
   //
-  // Phase 2 also pairs the mark with the window reveal: the main window
-  // is born with `visible: false` (tauri.conf.json) and we show() it
-  // here, after React's first commit, so the user never sees a blank
-  // white frame. The inline boot script in index.html has already
-  // applied the cached theme tokens to :root, so the first frame is
-  // styled correctly. bootOnceFlag guards against StrictMode + HMR
-  // double-fire.
+  // Phase 3 ownership: emit `glyph-ready` so Rust can fade the splash
+  // and reveal the main window in one orchestrated sequence (see
+  // src-tauri/src/boot.rs). Phase 2's direct getCurrentWebviewWindow()
+  // .show() call moved to Rust to share the same code path with the
+  // splash dismiss + 50ms stagger. If this emit ever fails silently,
+  // the Rust-side 4s watchdog reveals the main window anyway — the
+  // user is never stranded.
   useLayoutEffect(() => {
     bootMark(BOOT_MARK.reactFirstPaint)
-    if (bootOnceFlag('window-show')) {
-      console.info('[boot window] show requested')
-      getCurrentWebviewWindow()
-        .show()
-        .then(() => {
-          console.info('[boot window] shown')
-        })
-        .catch((e) => {
-          console.warn('[boot window] show failed', e)
-        })
+    if (bootOnceFlag('glyph-ready-emit')) {
+      console.info('[boot ready] emitting glyph-ready')
+      void emit('glyph-ready').catch((e) => {
+        console.warn('[boot ready] emit failed', e)
+      })
     }
   }, [])
 

@@ -740,6 +740,12 @@ const en: HeResources = {
       accentSwatchAria: 'Accent color {{color}}',
       colorPickerAria: 'Pick accent color',
       livePreviewTitle: 'Live preview of --glyph-accent',
+      // Phase 3 startup-perf splash toggle.
+      showSplashOnLaunch: {
+        label: 'Show splash on launch',
+        hint:
+          'Displays the Glyph logo on a small floating card while the main window is loading. Off shows the window directly, but you may see a brief blank frame on a slow cold start. Takes effect on the next launch.',
+      },
       soon: 'Coming soon: light/dark/auto theme as a direct choice, expanded contrast modes.',
       // PR1a/PR1a.1/PR2/PR3 theme system (see _plans/2026-05-19-custom-themes.md).
       themeTitle: 'Theme',
