@@ -62,6 +62,14 @@ npm run tauri build    # release build, MSI + NSIS in src-tauri/target/release/b
 
 The release artifacts land in `src-tauri/target/release/bundle/msi/` and `src-tauri/target/release/bundle/nsis/`.
 
+## Performance
+
+Glyph aims to feel instant on cold launch. The window is born with `visible: false`; Rust spawns a tiny 320×320 splash within ~100ms while the React bundle parses; Rust resolves the user's theme from `glyph-settings.json` and injects it into the WebView before any module JS runs, so the first painted frame is already in the right colors and direction.
+
+How it's organized end-to-end is documented in [CONTRIBUTING.md → The boot path](CONTRIBUTING.md#the-boot-path) and in [_plans/2026-05-22-startup-performance.md](_plans/2026-05-22-startup-performance.md). The six phases dropped the eager JavaScript bundle from ~2.1 MB minified to ~1.07 MB (about half) by lazy-loading the CodeMirror file viewer and the xterm.js transient PTY — they only fetch their chunks when you actually open a file or run a /login.
+
+You can inspect the live waterfall on your own machine: **Settings → Developer → toggle "Show startup timeline" on → click "Show timeline"**. The modal lists every `glyph:*` `performance.mark()` from `glyph:process-start` through `glyph:interactive` with absolute times and per-phase deltas, plus a "Copy text" button for paste-into-a-bug-report.
+
 ## Privacy and security
 
 - **Credentials.** Glyph never reads, stores, or logs your Anthropic credentials. The `claude` CLI handles auth on its own; Glyph only spawns the binary.
