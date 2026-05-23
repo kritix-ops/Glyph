@@ -36,7 +36,7 @@ function rowsToClipboardText(rows: BootMarkRow[]): string {
   return lines.join('\n')
 }
 
-export function StartupTimelineModal({ onClose }: StartupTimelineModalProps) {
+export default function StartupTimelineModal({ onClose }: StartupTimelineModalProps) {
   // Snapshot the marks at modal-open time; refresh on a 250ms tick so
   // the user can leave it open during a slow boot and watch later marks
   // arrive. Cheap — getBootMarks reads from performance.getEntriesByName.

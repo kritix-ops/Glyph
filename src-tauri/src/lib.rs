@@ -7511,9 +7511,9 @@ pub fn run() {
                     match main.eval(&script) {
                         Ok(()) => eprintln!(
                             "[boot manifest] injected (appearance={}, dir={}, lang={}, tokens={})",
-                            manifest.appearance,
-                            manifest.dir,
-                            manifest.lang,
+                            manifest.appearance.as_deref().unwrap_or("(unresolved)"),
+                            manifest.dir.as_deref().unwrap_or("(unresolved)"),
+                            manifest.lang.as_deref().unwrap_or("(unresolved)"),
                             manifest.theme_tokens.len(),
                         ),
                         Err(e) => eprintln!(

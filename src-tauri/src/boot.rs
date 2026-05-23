@@ -232,19 +232,25 @@ fn force_close_splash_then_reveal(app: &AppHandle, source: &str) {
 
 // Listen for `glyph-ready` from the React first-paint useLayoutEffect.
 // Once received, dismiss the splash with the fade animation and reveal
-// the main window. The listener is one-shot (we only care about the
-// first fire) — subsequent emits are ignored by the MAIN_REVEALED
-// guard inside reveal_main_window.
+// the main window.
+//
+// QA fix: switched from `app.listen(...)` to `app.once(...)`. The
+// listener is genuinely one-shot — the MAIN_REVEALED guard prevents
+// duplicate reveals, but with `listen` a stale handler stayed live
+// for the lifetime of the process and re-fired on every dev-mode HMR
+// reload (each one logged "no splash window / already revealed"). The
+// `once` variant removes itself after the first emit, so the dev
+// experience is cleaner and the comment now matches the code.
 pub fn install_ready_listener(app: &AppHandle) {
     let handle = app.clone();
-    app.listen("glyph-ready", move |_event| {
+    app.once("glyph-ready", move |_event| {
         eprintln!("[boot ready] event received");
         let handle = handle.clone();
         tauri::async_runtime::spawn(async move {
             dismiss_splash_then_reveal(handle, "glyph-ready").await;
         });
     });
-    eprintln!("[boot ready] listener installed");
+    eprintln!("[boot ready] listener installed (one-shot)");
 }
 
 // Arm the 4-second watchdog. If glyph-ready never arrives (React crash,

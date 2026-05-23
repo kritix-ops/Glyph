@@ -120,8 +120,10 @@ import { HooksModal } from './HooksModal'
 
 // Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md). Debug
 // modal that surfaces the boot waterfall — gated by
-// developer.showStartupTimeline (default off).
-import { StartupTimelineModal } from './StartupTimelineModal'
+// developer.showStartupTimeline (default off). QA fix: lazy-loaded
+// like FileViewerModal/TransientPtyModal so the non-developer cold
+// path doesn't carry the modal bytes.
+const StartupTimelineModal = lazy(() => import('./StartupTimelineModal'))
 import {
   parseRateLimitPayload,
   RateLimitBanner,
@@ -14734,6 +14736,18 @@ function App() {
           // No DOM side-effect - the chord lookup in the central
           // keydown handler reads glyphSettings.keybindings each render.
         }
+        if (patch.developer) {
+          // QA fix: every other nested section deep-merges, but the
+          // initial Phase 1 wiring forgot to add the same branch for
+          // developer. Without this, a future `{ developer: { ipcVerbose: true } }`
+          // patch would wipe `showStartupTimeline` (and vice versa).
+          next.developer = {
+            ...(prev.developer ?? DEFAULT_DEVELOPER),
+            ...patch.developer,
+          }
+          // No DOM side-effect — DeveloperSection + the App-level
+          // gate read glyphSettings.developer directly each render.
+        }
         if (patch.language && patch.language !== prev.language) {
           // Side-effect: flip i18next active language + <html lang>/<dir>.
           // The actual UI re-renders via useTranslation() subscribers
@@ -22369,9 +22383,11 @@ function App() {
         <KeybindingsModal onClose={() => setKeybindingsModalOpen(false)} />
       )}
       {startupTimelineOpen && (
-        <StartupTimelineModal
-          onClose={() => setStartupTimelineOpen(false)}
-        />
+        <Suspense fallback={null}>
+          <StartupTimelineModal
+            onClose={() => setStartupTimelineOpen(false)}
+          />
+        </Suspense>
       )}
       {statuslineModalOpen && (
         <StatuslineModal

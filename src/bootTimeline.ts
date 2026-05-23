@@ -141,22 +141,27 @@ export function patchBootSnapshot(
 export function bootMark(name: BootMarkName, startTime?: number): void {
   if (typeof performance === 'undefined') return
   if (written.has(name)) return
-  written.add(name)
 
   try {
     if (typeof startTime === 'number' && Number.isFinite(startTime)) {
       // `startTime` lets the Rust-bridged glyph:process-start mark
       // anchor to wall-clock zero instead of "now" — main.tsx computes
       // `performance.now() - elapsedMs` so the synthetic mark sits at
-      // the actual process-spawn moment on the timeline.
+      // the actual process-spawn moment on the timeline. Negative
+      // startTime is rejected by the spec; callers clamp before this.
       performance.mark(name, { startTime })
     } else {
       performance.mark(name)
     }
   } catch (e) {
+    // QA fix: don't poison the slot on failure. The `written.add(name)`
+    // line below only runs on a successful mark, so a transient error
+    // (e.g., negative startTime from a clock skew) doesn't permanently
+    // block later retries.
     console.warn('[boot timeline] mark failed', { name, error: e })
     return
   }
+  written.add(name)
 
   // Resolve the actual recorded time for the log line so the namespace
   // stays useful even if the caller passed a synthetic startTime.

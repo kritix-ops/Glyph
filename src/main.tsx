@@ -28,9 +28,28 @@ import App from './App.tsx'
 // at the correct historical position regardless of when this Promise
 // settles. We swallow errors silently because a failure here would only
 // affect the debug timeline modal, not user-visible behaviour.
+//
+// QA fix: clamp the synthetic startTime to 0. Rust's run() entry is
+// almost always BEFORE performance.timeOrigin (the WebView2 process
+// spawns later than the Tauri host), so `performance.now() - elapsedMs`
+// is realistically negative on most cold launches. User Timing L3
+// rejects negative startTime — the mark would silently fail to land
+// and the timeline modal would render "not fired" for the anchor row.
+// Clamping to 0 anchors at the JS origin instead; the timeline modal
+// still shows the delta to webview-ready, which is the actually-useful
+// number. We log the original computed value so the modal can surface
+// "actual Rust→JS delta was Xms" alongside the clamp.
 invoke<number>('glyph_boot_elapsed_ms')
   .then((elapsedMs) => {
-    bootMark(BOOT_MARK.processStart, performance.now() - elapsedMs)
+    const raw = performance.now() - elapsedMs
+    const clampedStartTime = Math.max(0, raw)
+    if (raw < 0) {
+      console.info(
+        '[boot timeline] glyph:process-start clamped (Rust ran before WebView)',
+        { elapsedMs, rawStartTime: raw, clampedStartTime }
+      )
+    }
+    bootMark(BOOT_MARK.processStart, clampedStartTime)
   })
   .catch((e) => {
     console.warn('[boot timeline] glyph_boot_elapsed_ms failed', e)

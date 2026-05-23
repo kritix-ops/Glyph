@@ -176,13 +176,19 @@ const DEFAULT_AUTO_DARK: &str = "glyph-dark";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BootManifest {
     /// CSS variable name → color value. Subset of SLOT_KEYS: bg-0, bg-1, fg-1.
+    /// Empty when the active theme couldn't be resolved in Rust (autoPair on
+    /// a platform without OS dark-mode detection, or unknown theme id) — the
+    /// inline boot script in index.html then takes the localStorage path.
     pub theme_tokens: HashMap<String, String>,
-    /// "light" | "dark" — drives the `.dark` class on <html>.
-    pub appearance: String,
-    /// "rtl" | "ltr".
-    pub dir: String,
-    /// IETF locale ("he" | "en" | …).
-    pub lang: String,
+    /// "light" | "dark" — drives the `.dark` class on <html>. None when the
+    /// theme is unresolved; JS resolves on first applyTheme.
+    pub appearance: Option<String>,
+    /// "rtl" | "ltr". None when the language is unknown or unsupported by
+    /// Rust — JS resolves via navigator.language.
+    pub dir: Option<String>,
+    /// IETF locale ("he" | "en" | …). None when language is "system" on a
+    /// platform without OS-language detection.
+    pub lang: Option<String>,
 }
 
 /// Read AppsUseLightTheme from HKCU on Windows. Returns Some(true) when
@@ -270,33 +276,32 @@ fn resolve_theme_id(
     find_bundled(id)
 }
 
-/// Resolve "system" language to a concrete locale. Mirrors the JS-side
-/// resolveActiveLanguage but conservatively: when the user's choice is
-/// "system" (or absent), we pick "he" if Windows reports a Hebrew UI
-/// language, "en" otherwise. The TS side runs the same check via
-/// navigator.language once it boots; if our pick disagrees, applyLanguage
-/// will reconcile within the first frame.
-fn resolve_language(choice: Option<&str>) -> &'static str {
+/// Resolve the user's `language` setting to a concrete locale. Returns
+/// None whenever we can't be certain — the inline boot script then
+/// leaves <html lang/dir> untouched until applyLanguage runs on first
+/// React mount. Being unsure here is much safer than guessing wrong:
+/// before the QA pass this function defaulted to "he" on every code
+/// path, which caused an RTL flash on every English user's first
+/// launch.
+fn resolve_language(choice: Option<&str>) -> Option<&'static str> {
     match choice {
-        Some("he") => "he",
-        Some("en") => "en",
-        Some("system") | None | Some(_) => detect_system_language(),
+        Some("he") => Some("he"),
+        Some("en") => Some("en"),
+        Some("system") | None => detect_system_language(),
+        // Future locales: route to JS-side resolution. We don't want
+        // to silently treat "ar" or "ru" as Hebrew.
+        Some(_) => None,
     }
 }
 
-#[cfg(windows)]
-fn detect_system_language() -> &'static str {
-    // Best-effort: Win32 GetUserDefaultLocaleName would be the right
-    // call, but the existing windows-sys feature set doesn't include
-    // that module. Conservative default of "he" matches Glyph's
-    // Hebrew-first stance (memory: user_profile.md). The JS side
-    // overrides as soon as navigator.language is consulted.
-    "he"
-}
-
-#[cfg(not(windows))]
-fn detect_system_language() -> &'static str {
-    "he"
+fn detect_system_language() -> Option<&'static str> {
+    // GetUserDefaultLocaleName (Win32) would let us read the user's
+    // active UI language, but it lives in a windows-sys module we
+    // haven't enabled (Win32_Globalization). Until that wires up,
+    // return None so the inline boot script leaves <html lang>/<html
+    // dir> at the index.html static defaults and lets applyLanguage
+    // reconcile via navigator.language on first render.
+    None
 }
 
 fn direction_for(lang: &str) -> &'static str {
@@ -311,10 +316,12 @@ fn direction_for(lang: &str) -> &'static str {
 /// Build the BootManifest from settings.json contents.
 ///
 /// `settings_json` is the raw deserialised JSON value — same shape the
-/// JS side writes. Returns None when the manifest can't be confidently
-/// resolved (unknown theme, autoPair without OS preference, missing
-/// settings file). Callers skip injection in the None case; JS handles
-/// it via the localStorage path instead.
+/// JS side writes. Returns None when nothing useful can be resolved
+/// (no settings file, every field unrecognised). When SOME fields
+/// resolve (e.g., autoPair on macOS where OS dark-mode detection isn't
+/// wired but `language: "en"` is known), still returns Some with only
+/// those fields populated — the inline boot script applies what's
+/// present and leaves the rest for JS to settle.
 pub fn build_manifest(settings_json: Option<&serde_json::Value>) -> Option<BootManifest> {
     let parsed = settings_json?;
 
@@ -325,37 +332,39 @@ pub fn build_manifest(settings_json: Option<&serde_json::Value>) -> Option<BootM
         Some((light, dark))
     });
 
-    // themeAutoPair with no fields (or partial) is treated as "no pair";
-    // most settings files have either both fields or neither.
+    // Resolve the theme, but DO NOT abandon the manifest just because
+    // theme resolution failed. autoPair on a platform without OS
+    // dark-mode detection (macOS, Linux) returns None — we can still
+    // inject lang+dir so Hebrew users don't see an RTL flash. The QA
+    // pass caught this as a macOS regression vs the original design.
     let theme = if let Some(pair) = auto_pair {
-        resolve_theme_id(theme_id, Some(pair))?
+        resolve_theme_id(theme_id, Some(pair))
+    } else if let Some(id) = theme_id {
+        find_bundled(id)
     } else {
-        // No autoPair: prefer the explicit themeId; otherwise the
-        // DEFAULT_THEME_AUTO_PAIR using OS preference; otherwise fall
-        // through to the JS path.
-        if let Some(id) = theme_id {
-            find_bundled(id)?
-        } else {
-            resolve_theme_id(None, Some((DEFAULT_AUTO_LIGHT, DEFAULT_AUTO_DARK)))?
-        }
+        resolve_theme_id(None, Some((DEFAULT_AUTO_LIGHT, DEFAULT_AUTO_DARK)))
     };
 
-    let lang = resolve_language(
-        parsed
-            .get("language")
-            .and_then(|v| v.as_str()),
-    );
+    let lang = resolve_language(parsed.get("language").and_then(|v| v.as_str()));
+
+    // If we have neither a theme nor a language, there's nothing
+    // useful to inject — let the JS-side localStorage path handle it.
+    if theme.is_none() && lang.is_none() {
+        return None;
+    }
 
     let mut tokens = HashMap::with_capacity(3);
-    tokens.insert("--glyph-bg-0".to_string(), theme.bg0.to_string());
-    tokens.insert("--glyph-bg-1".to_string(), theme.bg1.to_string());
-    tokens.insert("--glyph-fg-1".to_string(), theme.fg1.to_string());
+    if let Some(t) = theme {
+        tokens.insert("--glyph-bg-0".to_string(), t.bg0.to_string());
+        tokens.insert("--glyph-bg-1".to_string(), t.bg1.to_string());
+        tokens.insert("--glyph-fg-1".to_string(), t.fg1.to_string());
+    }
 
     Some(BootManifest {
         theme_tokens: tokens,
-        appearance: theme.appearance.to_string(),
-        dir: direction_for(lang).to_string(),
-        lang: lang.to_string(),
+        appearance: theme.map(|t| t.appearance.to_string()),
+        dir: lang.map(|l| direction_for(l).to_string()),
+        lang: lang.map(|l| l.to_string()),
     })
 }
 
@@ -432,10 +441,32 @@ mod tests {
         serde_json::from_str(s).expect("test fixture is valid JSON")
     }
 
+    // The full list of theme ids the TS catalog ships (src/themes/registry.ts).
+    // Keep this list in lockstep with BUNDLED_THEMES — adding a theme
+    // there without updating it here AND BUNDLED_THEME_DATA above is
+    // the regression the test below catches. The list is duplicated
+    // deliberately so a future contributor sees exactly which ids the
+    // contract covers without having to parse a TS file.
+    const EXPECTED_BUNDLED_THEME_IDS: &[&str] = &[
+        "glyph-light",
+        "glyph-dark",
+        "catppuccin-latte",
+        "catppuccin-mocha",
+        "nord",
+        "tokyo-night-day",
+        "tokyo-night",
+        "dracula",
+        "solarized-light",
+        "solarized-dark",
+        "gruvbox-light",
+        "gruvbox-dark",
+        "rose-pine-dawn",
+        "rose-pine",
+        "high-contrast",
+    ];
+
     #[test]
-    fn bundled_theme_data_covers_known_ids() {
-        // Every id in BUNDLED_THEME_DATA must be unique. If a future
-        // edit accidentally duplicates an entry, this test fires.
+    fn bundled_theme_data_has_no_duplicates() {
         let mut seen = std::collections::HashSet::new();
         for theme in BUNDLED_THEME_DATA {
             assert!(
@@ -447,10 +478,41 @@ mod tests {
     }
 
     #[test]
+    fn bundled_theme_data_covers_every_expected_id() {
+        // QA fix: the original test name promised this coverage but
+        // only checked duplicates. Now we actually fail when the TS
+        // catalog drifts ahead of the Rust mirror.
+        let actual: std::collections::HashSet<&str> =
+            BUNDLED_THEME_DATA.iter().map(|t| t.id).collect();
+        let missing: Vec<&&str> = EXPECTED_BUNDLED_THEME_IDS
+            .iter()
+            .filter(|id| !actual.contains(**id))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "BUNDLED_THEME_DATA missing themes that BUNDLED_THEMES in \
+             src/themes/registry.ts ships: {:?}. \
+             Add an entry to the table near the top of boot_manifest.rs \
+             OR remove the id from EXPECTED_BUNDLED_THEME_IDS here if \
+             the TS catalog dropped it.",
+            missing
+        );
+        let extra: Vec<&&'static str> = actual
+            .iter()
+            .filter(|id| !EXPECTED_BUNDLED_THEME_IDS.contains(*id))
+            .collect();
+        assert!(
+            extra.is_empty(),
+            "BUNDLED_THEME_DATA has themes not in EXPECTED_BUNDLED_THEME_IDS: {:?}",
+            extra
+        );
+    }
+
+    #[test]
     fn glyph_light_resolves_through_explicit_theme_id() {
         let settings = json(r#"{ "themeId": "glyph-light" }"#);
         let manifest = build_manifest(Some(&settings)).expect("should resolve");
-        assert_eq!(manifest.appearance, "light");
+        assert_eq!(manifest.appearance.as_deref(), Some("light"));
         assert_eq!(
             manifest.theme_tokens.get("--glyph-bg-1").map(String::as_str),
             Some("#f9fafb")
@@ -465,7 +527,7 @@ mod tests {
     fn glyph_dark_resolves_through_explicit_theme_id() {
         let settings = json(r#"{ "themeId": "glyph-dark" }"#);
         let manifest = build_manifest(Some(&settings)).expect("should resolve");
-        assert_eq!(manifest.appearance, "dark");
+        assert_eq!(manifest.appearance.as_deref(), Some("dark"));
         assert_eq!(
             manifest.theme_tokens.get("--glyph-bg-1").map(String::as_str),
             Some("#16161b")
@@ -473,9 +535,25 @@ mod tests {
     }
 
     #[test]
-    fn unknown_theme_id_returns_none() {
+    fn unknown_theme_id_with_no_language_returns_none() {
+        // With QA-fix partial manifests, settings that resolve NOTHING
+        // (unknown theme + no language) should still return None so
+        // callers know to skip injection entirely.
         let settings = json(r#"{ "themeId": "does-not-exist" }"#);
         assert!(build_manifest(Some(&settings)).is_none());
+    }
+
+    #[test]
+    fn unknown_theme_id_with_language_still_injects_lang() {
+        // QA fix: theme resolution failing must not block lang+dir
+        // injection. A user with a corrupt or future themeId + a known
+        // language still gets the RTL/LTR direction set before paint.
+        let settings = json(r#"{ "themeId": "does-not-exist", "language": "he" }"#);
+        let manifest = build_manifest(Some(&settings)).expect("partial manifest");
+        assert!(manifest.theme_tokens.is_empty());
+        assert!(manifest.appearance.is_none());
+        assert_eq!(manifest.lang.as_deref(), Some("he"));
+        assert_eq!(manifest.dir.as_deref(), Some("rtl"));
     }
 
     #[test]
@@ -487,29 +565,59 @@ mod tests {
     fn hebrew_language_resolves_to_rtl() {
         let settings = json(r#"{ "themeId": "glyph-light", "language": "he" }"#);
         let manifest = build_manifest(Some(&settings)).expect("should resolve");
-        assert_eq!(manifest.lang, "he");
-        assert_eq!(manifest.dir, "rtl");
+        assert_eq!(manifest.lang.as_deref(), Some("he"));
+        assert_eq!(manifest.dir.as_deref(), Some("rtl"));
     }
 
     #[test]
     fn english_language_resolves_to_ltr() {
         let settings = json(r#"{ "themeId": "glyph-light", "language": "en" }"#);
         let manifest = build_manifest(Some(&settings)).expect("should resolve");
-        assert_eq!(manifest.lang, "en");
-        assert_eq!(manifest.dir, "ltr");
+        assert_eq!(manifest.lang.as_deref(), Some("en"));
+        assert_eq!(manifest.dir.as_deref(), Some("ltr"));
     }
 
     #[test]
-    fn auto_pair_without_os_pref_returns_none_on_non_windows() {
-        // os_prefers_dark() returns None on non-Windows by design,
-        // matching the deferred-to-JS path the doc-comment describes.
-        #[cfg(not(windows))]
-        {
-            let settings = json(
-                r#"{ "themeAutoPair": { "light": "glyph-light", "dark": "glyph-dark" } }"#,
-            );
-            assert!(build_manifest(Some(&settings)).is_none());
-        }
+    fn system_language_defers_to_js() {
+        // QA fix: before, "system" hardcoded to "he" in Rust, causing
+        // an RTL flash for every English user on first launch. Now it
+        // returns None so JS resolves via navigator.language.
+        let settings = json(r#"{ "themeId": "glyph-light", "language": "system" }"#);
+        let manifest = build_manifest(Some(&settings)).expect("theme still resolves");
+        assert_eq!(manifest.appearance.as_deref(), Some("light"));
+        assert!(
+            manifest.lang.is_none(),
+            "system language must defer to JS, not be hardcoded to 'he'"
+        );
+        assert!(manifest.dir.is_none());
+    }
+
+    #[test]
+    fn unknown_locale_choice_defers_to_js() {
+        // QA fix: the Some(_) wildcard used to route unknown locales
+        // (ar, ru, future additions) through "he". Now they return None.
+        let settings = json(r#"{ "themeId": "glyph-light", "language": "ar" }"#);
+        let manifest = build_manifest(Some(&settings)).expect("theme still resolves");
+        assert!(manifest.lang.is_none());
+        assert!(manifest.dir.is_none());
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn auto_pair_without_os_pref_still_injects_lang_on_non_windows() {
+        // QA fix: previously this case dropped the entire manifest,
+        // including lang/dir. Now lang/dir still flow through when the
+        // language is explicitly set in settings.
+        let settings = json(
+            r#"{ "themeAutoPair": { "light": "glyph-light", "dark": "glyph-dark" }, "language": "he" }"#,
+        );
+        let manifest = build_manifest(Some(&settings)).expect("partial manifest");
+        // Theme is unresolved (no OS pref on non-Windows).
+        assert!(manifest.theme_tokens.is_empty());
+        assert!(manifest.appearance.is_none());
+        // But lang/dir come through.
+        assert_eq!(manifest.lang.as_deref(), Some("he"));
+        assert_eq!(manifest.dir.as_deref(), Some("rtl"));
     }
 
     #[test]
@@ -518,9 +626,9 @@ mod tests {
         tokens.insert("--glyph-bg-1".to_string(), "#f9fafb".to_string());
         let manifest = BootManifest {
             theme_tokens: tokens,
-            appearance: "light".to_string(),
-            dir: "rtl".to_string(),
-            lang: "he".to_string(),
+            appearance: Some("light".to_string()),
+            dir: Some("rtl".to_string()),
+            lang: Some("he".to_string()),
         };
         let script = manifest_to_init_script(&manifest);
         assert!(script.starts_with("window.__GLYPH_BOOT__ = "));
@@ -528,5 +636,24 @@ mod tests {
         assert!(script.contains("\"--glyph-bg-1\":\"#f9fafb\""));
         assert!(script.contains("\"appearance\":\"light\""));
         assert!(script.contains("\"dir\":\"rtl\""));
+    }
+
+    #[test]
+    fn init_script_serializes_none_as_null() {
+        // Partial manifests carry None for fields Rust couldn't
+        // resolve; the inline boot script's `=== 'dark'` checks treat
+        // null as "skip" so JS reconciles on first applyTheme.
+        let manifest = BootManifest {
+            theme_tokens: HashMap::new(),
+            appearance: None,
+            dir: Some("rtl".to_string()),
+            lang: Some("he".to_string()),
+        };
+        let script = manifest_to_init_script(&manifest);
+        assert!(
+            script.contains("\"appearance\":null"),
+            "expected null for unresolved appearance, got: {}",
+            script
+        );
     }
 }
