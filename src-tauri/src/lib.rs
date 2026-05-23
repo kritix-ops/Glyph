@@ -7,6 +7,12 @@ mod boot_manifest;
 mod changelog_probe;
 pub mod dispatch;
 mod drift;
+// GitHub integration subsystem. See _plans/2026-05-23-github-management.md
+// and _plans/2026-05-23-github-spike-findings.md. Owns the bundled `gh.exe`
+// locator, the subprocess wrappers, and the Tauri command surface for
+// auth / repo list / clone. Token reads stay crate-private — they never
+// cross the IPC boundary into the renderer.
+mod github;
 mod harness;
 mod mcp;
 mod vision;
@@ -253,6 +259,16 @@ async fn start_session(
     // can render a notice per failed file. Empty/missing → no vision
     // blocks; the existing text-only path runs.
     image_paths: Option<Vec<String>>,
+    // _plans/2026-05-23-github-management.md Phase B: per-session
+    // GitHub binding. When set, the backend looks up the bound account
+    // in `gh auth status`, validates the token storage is wincred and
+    // the scope set covers the workbench surface, then injects the
+    // token as GH_TOKEN into the claude child env. Validation
+    // failures abort session start with an `sdk:error`; soft warnings
+    // (scopes missing) emit `github:scope-warning` and the session
+    // still spawns. None means "no GitHub binding" - the workspace
+    // was picked via Local folder, not From GitHub.
+    github: Option<github::GhSessionBinding>,
 ) -> Result<(), String> {
     tokio::spawn(async move {
         // Phase 0.3 step 2: route every claude spawn through
@@ -420,6 +436,47 @@ async fn start_session(
         if let Some(w) = cwd.as_deref() {
             if !w.is_empty() {
                 cmd.current_dir(w);
+            }
+        }
+
+        // _plans/2026-05-23-github-management.md Phase B: inject GH_TOKEN
+        // for sessions bound to a GitHub repo. The session's github
+        // binding tells us which account's token to use; the inject
+        // helper validates gh-side state (account present, tokenSource
+        // is keyring, scopes match) before touching the env. Hard
+        // failures abort session start with an `sdk:error`; missing
+        // scopes are soft warnings that emit `github:scope-warning`
+        // so the frontend can show a banner with a Refresh-Scopes CTA.
+        if let Some(binding) = github.as_ref() {
+            match github::inject::inject_into_command(&app, &mut cmd, binding).await {
+                Ok(outcome) => {
+                    if !outcome.missing_scopes.is_empty() {
+                        let _ = app.emit(
+                            "github:scope-warning",
+                            serde_json::json!({
+                                "sessionUid": session_uid,
+                                "login": binding.account_login,
+                                "host": binding.host,
+                                "missing": outcome.missing_scopes,
+                            }),
+                        );
+                    }
+                }
+                Err(message) => {
+                    log::warn!(
+                        "[github inject] aborting session_uid={} reason={}",
+                        session_uid,
+                        message
+                    );
+                    let _ = app.emit(
+                        "sdk:error",
+                        ErrorPayload {
+                            session_uid: session_uid.clone(),
+                            message,
+                        },
+                    );
+                    return;
+                }
             }
         }
 
@@ -7371,6 +7428,12 @@ pub fn run() {
         .manage(SpareWindow::default())
         .manage(SidebarAnim::default())
         .manage(AuthLoginChild::default())
+        // _plans/2026-05-23-github-management.md Phase A: in-flight
+        // `gh auth login` / `gh auth refresh` supervisor slot. Mirrors
+        // AuthLoginChild's role for Claude auth — at most one interactive
+        // gh-side flow can run at a time; starting a second cancels the
+        // first.
+        .manage(github::GhSignInChild::default())
         .manage(McpPendingRequests::default())
         .manage(McpServerInfo::default())
         // Phase 5 (_plans/2026-05-21-phase5-safety-nets.md): captures the
@@ -7867,6 +7930,46 @@ pub fn run() {
             // _plans/2026-05-22-claude-coverage-full-handling.md Phase 1:
             // changelog probe (renderer-side fetch was blocked by CSP).
             changelog_probe::glyph_probe_changelog,
+            // _plans/2026-05-23-github-management.md Phase A: gh CLI
+            // subprocess wrappers. Tokens never cross the IPC boundary;
+            // the frontend only sees account metadata and event signals.
+            github::glyph_github_list_accounts,
+            github::glyph_github_sign_in_start,
+            github::glyph_github_sign_in_cancel,
+            github::glyph_github_sign_out,
+            github::glyph_github_refresh_scopes,
+            github::glyph_github_list_repos,
+            github::glyph_github_clone_repo,
+            // _plans/2026-05-23-github-management.md Phase D: default
+            // clone-root helper used by the From-GitHub modal.
+            github::glyph_github_default_clone_root,
+            // _plans/2026-05-23-github-management.md Phase E: full
+            // workbench API surface. All API calls route through the
+            // Rust side; tokens never cross the IPC boundary.
+            github::commands::glyph_github_list_pulls,
+            github::commands::glyph_github_get_pull,
+            github::commands::glyph_github_list_issue_comments,
+            github::commands::glyph_github_create_issue_comment,
+            github::commands::glyph_github_merge_pull,
+            github::commands::glyph_github_update_pull,
+            github::commands::glyph_github_submit_pr_review,
+            github::commands::glyph_github_list_issues,
+            github::commands::glyph_github_get_issue,
+            github::commands::glyph_github_create_issue,
+            github::commands::glyph_github_update_issue,
+            github::commands::glyph_github_list_workflow_runs,
+            github::commands::glyph_github_list_check_runs,
+            github::commands::glyph_github_rerun_workflow,
+            github::commands::glyph_github_list_notifications,
+            github::commands::glyph_github_mark_notification_read,
+            // _plans/2026-05-23-github-management.md Phase F: fine-
+            // grained PAT storage via the OS keyring (wincred on
+            // Windows). Frontend can set / delete / check; reads
+            // happen exclusively inside inject.rs at session spawn
+            // and never cross the IPC boundary.
+            github::commands::glyph_github_set_fgpat,
+            github::commands::glyph_github_delete_fgpat,
+            github::commands::glyph_github_has_fgpat,
             save_pasted_image,
             save_dropped_file,
             copy_attachment,

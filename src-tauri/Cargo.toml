@@ -110,7 +110,16 @@ base64 = "0.22"
 # = false` strips the system-proxy + gzip/brotli/zstd defaults — the
 # probe doesn't need them and shaving features keeps the cold build
 # faster.
-reqwest = { version = "=0.12.20", default-features = false, features = ["rustls-tls", "http2", "charset"] }
+reqwest = { version = "=0.12.20", default-features = false, features = ["rustls-tls", "http2", "charset", "json"] }
+# _plans/2026-05-23-github-management.md Phase F: per-repo
+# fine-grained PAT storage. On Windows this targets Credential
+# Manager via the wincred backend; on macOS it would use Keychain;
+# on Linux Secret Service. Default features cover all three so a
+# user-built Linux/macOS binary still works without extra cargo
+# flags. The service name is hardcoded to "glyph-github" and the
+# username encodes "<host>:<account>:<remote_url>" so collisions
+# across accounts and repos are impossible by construction.
+keyring = "3"
 
 # Raw Win32 API for the atomic window resize used by the sidebar toggle.
 # Tauri's set_position + set_size are two separate `SetWindowPos` calls;

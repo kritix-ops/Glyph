@@ -41,3 +41,13 @@ src-tauri/.glyph/
 # `.claude/settings.json` is fair game to commit; the `.local` variant is
 # the per-user override and must never be checked in.
 .claude/settings.local.json
+
+# _plans/2026-05-23-github-management.md Phase A: bundled gh.exe lives
+# under src-tauri/binaries/ but the binary itself is fetched via
+# src-tauri/scripts/fetch-gh.ps1 — never committed (15 MB per release
+# would bloat git history fast). The fetch script verifies SHA-256
+# against the upstream release's published checksums.txt so the artefact
+# is deterministic without being version-controlled. README.md is
+# tracked so the convention is visible from `git ls-files`.
+src-tauri/binaries/*
+!src-tauri/binaries/README.md

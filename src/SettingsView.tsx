@@ -46,6 +46,11 @@ import {
   resolveThemeLabel,
 } from './themes/registry'
 
+// _plans/2026-05-23-github-management.md Phase C: self-contained
+// section that owns its account list + sign-in modal. No prop wiring
+// needed - the section talks to the backend directly via Tauri commands.
+import { GitHubAccountsSection } from './components/GitHubAccountsSection'
+
 // Re-declared here to keep SettingsView self-contained - the App.tsx
 // types aren't exported (they're inline in a 16k-line file). The shapes
 // are intentionally narrow: SettingsView only reads what it renders.
@@ -291,6 +296,12 @@ export type SettingsCategoryId =
   // recovery.defaultAction, versionMismatch.warn) to the same group.
   | 'claudeCoverage'
   | 'accounts'
+  // _plans/2026-05-23-github-management.md Phase C: GitHub accounts +
+  // sign-in flow. Sits next to (Glyph) accounts because both panels
+  // are about identity, but visually distinct enough that the user
+  // sees two separate categories (one for Claude billing identity,
+  // one for GitHub identity).
+  | 'github'
   // Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md).
   // Sits last because it's debug-only and intentionally low-traffic.
   | 'developer'
@@ -357,6 +368,15 @@ function useCategories(t: (key: string) => string): ReadonlyArray<CategoryDef> {
         id: 'accounts',
         label: t('categories.accounts.label'),
         hint: t('categories.accounts.hint'),
+      },
+      {
+        // _plans/2026-05-23-github-management.md Phase C: GitHub sign-in
+        // and account management. Self-contained section; loads its
+        // own state via `glyph_github_list_accounts` and owns its
+        // sign-in modal.
+        id: 'github',
+        label: t('categories.github.label'),
+        hint: t('categories.github.hint'),
       },
       {
         // Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md).
@@ -801,6 +821,7 @@ export function SettingsView({
               />
             )}
             {activeCategory === 'accounts' && <AccountsSection />}
+            {activeCategory === 'github' && <GitHubAccountsSection />}
             {activeCategory === 'developer' && (
               <DeveloperSection
                 settings={settings}

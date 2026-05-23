@@ -133,6 +133,14 @@ import {
   parseMcpAuthTool,
 } from './components/tools/McpAuthCard'
 import { McpServerChips } from './components/McpServerChips'
+// _plans/2026-05-23-github-management.md Phase D: clone-and-bind flow.
+// Opened from the workspace context menu's "Start session from GitHub"
+// entry; surfaces a GitHubBinding for the new session we create here.
+import { NewSessionFromGitHubModal } from './components/NewSessionFromGitHubModal'
+// _plans/2026-05-23-github-management.md Phase E: PRs / Issues /
+// Checks / Notifications workbench. Slide-over panel shown when the
+// active session has a github binding.
+import { GitHubWorkbench } from './components/github/GitHubWorkbench'
 import { bootMark, bootOnceFlag, patchBootSnapshot, BOOT_MARK } from './bootTimeline'
 
 // PR1a polish: theme labels live in src/i18n/locales/{en,he}.ts under
@@ -312,6 +320,25 @@ export interface ChatMessage {
   }
 }
 
+// _plans/2026-05-23-github-management.md Phase B: per-session GitHub
+// binding. When set on a Session, the backend reads the token for
+// `accountLogin` via `gh auth token --user`, validates `tokenSource`
+// against the keyring requirement and `scopes` against the workbench
+// scope set, then injects the token as GH_TOKEN into the claude child
+// env. Switching repo means starting a new session - the binding is
+// immutable once a session is running.
+export type GitHubTokenSource = 'gh-oauth' | 'fine-grained-pat'
+
+export interface GitHubBinding {
+  host: string                // "github.com" or a GHES hostname
+  accountLogin: string        // gh's username for this account
+  remoteUrl: string           // canonical https URL of the repo
+  repoNameWithOwner: string   // "owner/repo"
+  defaultBranch: string       // captured at clone time, may stale
+  cloneDir: string            // absolute path the repo lives at on disk
+  tokenSource: GitHubTokenSource
+}
+
 export interface Session {
   uid: string
   // Step 3b of _plans/2026-05-18-split-panes-per-tab.md. When set, this
@@ -382,6 +409,12 @@ export interface Session {
   // flag in start_session. Optional in the type because saved files from
   // older Glyph versions don't carry this field.
   addedDirs?: string[]
+  // _plans/2026-05-23-github-management.md Phase B: GitHub account+repo
+  // bound to this session at creation. Undefined for sessions started
+  // via the "Local folder" path; populated for sessions started via the
+  // "From GitHub" tab. The backend reads `accountLogin` -> token at
+  // spawn, injects GH_TOKEN. Immutable once the session is running.
+  github?: GitHubBinding
   // True once the user has explicitly named this session (e.g. via /rename
   // or right-click → rename). Suppresses the AI-generated title auto-fill
   // so we don't override an intentional choice. The first-message preview
@@ -12698,6 +12731,11 @@ function toPersistable(s: Session) {
     mcpServers: s.mcpServers,
     goal: s.goal,
     addedDirs: s.addedDirs,
+    // _plans/2026-05-23-github-management.md Phase B + G: persist
+    // the GitHub binding across save/load so sessions started via
+    // From-GitHub still inject GH_TOKEN after a reload. The field
+    // is optional so older sessions on disk round-trip unchanged.
+    github: s.github,
     archivedAt: s.archivedAt,
     color: s.color,
     manuallyRenamed: s.manuallyRenamed,
@@ -12758,6 +12796,7 @@ function fromPersisted(raw: unknown): Session {
     liveTokens: null,
     goal: s.goal ?? null,
     addedDirs: s.addedDirs ?? undefined,
+    github: s.github ?? undefined,
     archivedAt: s.archivedAt ?? undefined,
     color: s.color ?? null,
     manuallyRenamed: s.manuallyRenamed ?? false,
@@ -14096,6 +14135,16 @@ function App() {
   // settingsLoadedRef, and updateGlyphSettingsRef are declared).
   // See src/useThemeHost.ts.
   const [keybindingsModalOpen, setKeybindingsModalOpen] = useState(false)
+  // _plans/2026-05-23-github-management.md Phase D: From-GitHub repo
+  // picker modal. Opened from the workspace context menu's "Start
+  // session from GitHub repo…" entry; on successful clone, fires
+  // onCreate with a populated GitHubBinding which we wrap into a fresh
+  // Session.
+  const [githubNewSessionOpen, setGithubNewSessionOpen] = useState(false)
+  // Phase E: workbench panel for the active session's bound repo.
+  // Opened via the workspace context menu's "Open GitHub workbench"
+  // entry; only visible when active.github is non-null.
+  const [githubWorkbenchOpen, setGithubWorkbenchOpen] = useState(false)
   const [statuslineModalOpen, setStatuslineModalOpen] = useState(false)
   const [renameModalOpen, setRenameModalOpen] = useState(false)
   const [goalModalOpen, setGoalModalOpen] = useState(false)
@@ -16528,6 +16577,12 @@ function App() {
           agent: target.selectedAgent,
           addedDirs: target.addedDirs ?? [],
           accountId: target.accountId ?? null,
+          // _plans/2026-05-23-github-management.md Phase B: per-session
+          // GitHub binding. Backend injects GH_TOKEN into the claude
+          // child env when set. Watchdog corrective inherits whatever
+          // binding the original session was started with - the github
+          // field on Session is immutable for the session's lifetime.
+          github: target.github ?? null,
         }).catch((e) => {
           console.error('[harness askUser watchdog fire failed]', e)
         })
@@ -20729,6 +20784,11 @@ function App() {
           cwd,
           agent: target.selectedAgent,
           addedDirs: target.addedDirs ?? [],
+          // _plans/2026-05-23-github-management.md Phase B: per-session
+          // GitHub binding. When set, backend reads the token for
+          // accountLogin via gh and injects it as GH_TOKEN so git push /
+          // gh pr create from inside the claude shell work as that user.
+          github: target.github ?? null,
           // PR4: per-account routing. Null when the session has no
           // accountId yet — backend falls back to the default account
           // (same as v0.3 behavior). For loaded sessions this is the
@@ -21341,6 +21401,37 @@ function App() {
                 id: 'switch',
                 label: i18n.t('chrome:menus.switchWorkspace'),
                 action: () => handleChooseWorkspace(),
+              },
+              {
+                // _plans/2026-05-23-github-management.md Phase D: opens
+                // the From-GitHub picker. Surfacing here (vs as a peer
+                // top-level button) keeps the existing single-click
+                // dialog behaviour unchanged for users who already
+                // know what they want; new flow stays one right-click
+                // away.
+                id: 'start-from-github',
+                label: i18n.t('chrome:menus.startFromGitHub'),
+                action: () => {
+                  console.info('[glyph github new-session] opening modal', {
+                    source: 'workspace-context-menu',
+                  })
+                  setGithubNewSessionOpen(true)
+                },
+              },
+              {
+                // Phase E: opens the GitHub workbench for the active
+                // session's bound repo. Disabled when the session has
+                // no github binding (the most common case for non-
+                // GitHub-started sessions).
+                id: 'open-github-workbench',
+                label: i18n.t('chrome:menus.openGitHubWorkbench'),
+                enabled: !!active?.github,
+                action: () => {
+                  console.info('[glyph github workbench] open', {
+                    source: 'workspace-context-menu',
+                  })
+                  setGithubWorkbenchOpen(true)
+                },
               },
             ],
             'workspace',
@@ -22381,6 +22472,65 @@ function App() {
       )}
       {keybindingsModalOpen && (
         <KeybindingsModal onClose={() => setKeybindingsModalOpen(false)} />
+      )}
+      {githubWorkbenchOpen && active?.github && (
+        <GitHubWorkbench
+          binding={active.github}
+          onClose={() => {
+            console.info('[glyph github workbench] close')
+            setGithubWorkbenchOpen(false)
+          }}
+        />
+      )}
+      {githubNewSessionOpen && (
+        <NewSessionFromGitHubModal
+          onClose={() => {
+            console.info('[glyph github new-session] modal closed')
+            setGithubNewSessionOpen(false)
+          }}
+          onCreate={(binding) => {
+            // Clone succeeded - create a new Session bound to the
+            // freshly cloned folder. We piggyback on the existing
+            // newSession factory for the baseline shape, then stamp
+            // workspaceCwd + github on top. The session goes to the
+            // end of the tabs strip and becomes active so the user
+            // lands inside it.
+            console.info('[glyph github new-session] creating session', {
+              repo: binding.repoNameWithOwner,
+              cloneDir: binding.cloneDir,
+            })
+            sessionCounter.current += 1
+            const baseline = newSession(sessionCounter.current)
+            const defaults =
+              glyphSettings.defaults ?? DEFAULT_SESSION_DEFAULTS
+            const resolvedModel: string | null =
+              defaults.model === 'inherit'
+                ? active?.selectedModel ?? null
+                : defaults.model
+            const resolvedEffort: Effort | null =
+              defaults.effort === 'inherit'
+                ? active?.effort ?? null
+                : defaults.effort === 'none'
+                ? null
+                : defaults.effort
+            const s: Session = {
+              ...baseline,
+              selectedModel: resolvedModel,
+              permissionMode: defaults.permissionMode,
+              effort: resolvedEffort,
+              workspaceCwd: binding.cloneDir,
+              github: binding,
+              title: binding.repoNameWithOwner,
+              manuallyRenamed: true,
+            }
+            setSessions((prev) => [...prev, s])
+            setActiveUid(s.uid)
+            // Bump the global default workspace so the next plain New
+            // Session falls into the same repo - matches the existing
+            // handleChooseWorkspace behavior.
+            setGlobalDefaultWorkspace(binding.cloneDir)
+          }}
+        />
       )}
       {startupTimelineOpen && (
         <Suspense fallback={null}>
