@@ -16201,6 +16201,47 @@ function App() {
               }).catch((err) => window.alert(`Open in File Explorer failed: ${err}`))
             },
           },
+          {
+            // "Copy path" — works for files AND folders, single or
+            // multi-select. Joins multi-selection with newlines so a
+            // single paste yields one path per line (matches the
+            // convention every IDE/file manager uses). Yoav,
+            // 2026-05-24. Uses the same defensive Clipboard API +
+            // execCommand fallback the code-block copy button uses.
+            id: 'copy-path',
+            label:
+              targets.length > 1
+                ? i18n.t('chrome:menus.copyPaths', { count: targets.length })
+                : i18n.t('chrome:menus.copyPath'),
+            action: async () => {
+              const joined = targets.join('\n')
+              console.info('[glyph file-tree] copy path', {
+                count: targets.length,
+                bytes: joined.length,
+              })
+              try {
+                if (
+                  navigator.clipboard &&
+                  typeof navigator.clipboard.writeText === 'function'
+                ) {
+                  await navigator.clipboard.writeText(joined)
+                } else {
+                  const ta = document.createElement('textarea')
+                  ta.value = joined
+                  ta.style.position = 'fixed'
+                  ta.style.left = '-9999px'
+                  document.body.appendChild(ta)
+                  ta.select()
+                  const ok = document.execCommand('copy')
+                  document.body.removeChild(ta)
+                  if (!ok) throw new Error('execCommand copy returned false')
+                }
+              } catch (err) {
+                console.error('[glyph file-tree] copy path failed', err)
+                window.alert(`Copy path failed: ${err}`)
+              }
+            },
+          },
           { kind: 'separator' },
         )
 

@@ -104,6 +104,8 @@ const en: HeResources = {
       unpin: '📌 Unpin',
       open: 'Open',
       revealInExplorer: 'Show in file manager',
+      copyPath: 'Copy path',
+      copyPaths: 'Copy {{count}} paths',
       openNewWindow: 'Open in new window',
       duplicateAsNew: 'Duplicate as new session',
       deleteFromArchive: 'Delete from archive',

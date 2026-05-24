@@ -115,6 +115,8 @@ const he = {
       unpin: '📌 בטל הצמדה',
       open: 'פתח',
       revealInExplorer: 'הצג בסייר הקבצים',
+      copyPath: 'העתק נתיב',
+      copyPaths: 'העתק {{count}} נתיבים',
       openNewWindow: 'פתח בחלון חדש',
       duplicateAsNew: 'שכפל כשיחה חדשה',
       deleteFromArchive: 'מחק מארכיון',
