@@ -16,16 +16,15 @@ import { useTranslation } from 'react-i18next'
 import type { Match, ScanStatus, SearchOpts, SearchField } from './searchEngine'
 import { buildSnippet } from './searchEngine'
 
-// Helper from App.tsx, mirrored here. Detects per-line direction so
-// snippet rendering uses RTL for Hebrew lines and LTR for code/paths,
-// per the project's per-line-dir rule.
+// Helper mirrored from App.tsx — keep both copies in sync. Hebrew-bias:
+// any strong RTL char (Hebrew or Arabic) anywhere in the line → RTL,
+// else LTR. See App.tsx's detectDir() for full rationale (Hebrew-first
+// user, embedded Latin runs handled by the browser's bidi algorithm).
 function detectDir(text: string): 'rtl' | 'ltr' {
   for (const ch of text) {
     const code = ch.codePointAt(0)!
-    // Strong RTL: Hebrew (U+0590-05FF), Arabic (U+0600-06FF, U+0750-077F)
+    // Strong RTL: Hebrew (U+0590-05FF), Arabic (U+0600-06FF)
     if ((code >= 0x0590 && code <= 0x05ff) || (code >= 0x0600 && code <= 0x06ff)) return 'rtl'
-    // Strong LTR: basic Latin letters
-    if ((code >= 0x0041 && code <= 0x005a) || (code >= 0x0061 && code <= 0x007a)) return 'ltr'
   }
   return 'ltr'
 }

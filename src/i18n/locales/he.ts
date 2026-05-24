@@ -1550,6 +1550,8 @@ const modals = {
     muted: 'השיחה הזו מושתקת',
     mutedAria: 'מושתק',
     bypass: 'מצב Bypass פעיל',
+    streaming: 'Claude מגיב…',
+    streamingAria: 'Claude מגיב',
   },
   // Slash-prompts that App sends as user prompts on /recap, /insights,
   // /compact, /review, /security-review. Localized so claude responds in

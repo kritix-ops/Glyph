@@ -1511,6 +1511,8 @@ const en: HeResources = {
       muted: 'This session is muted',
       mutedAria: 'Muted',
       bypass: 'Bypass mode active',
+      streaming: 'Claude is responding…',
+      streamingAria: 'Claude is responding',
     },
     prompts: {
       recap: 'Please give me a concise recap of this conversation so far in 5–10 bullet points, ordered by importance, in tight prose.',

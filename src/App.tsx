@@ -2637,16 +2637,31 @@ function applyLanguage(choice: LanguageChoice | undefined): void {
 // the string and returns whichever script's first strong char comes
 // first: Hebrew/Arabic → 'rtl', basic Latin letter → 'ltr'. Falls back
 // to 'ltr' when the string has only digits/punctuation/symbols. This
-// matches HTML's `dir="auto"` and the standalone detectDir() in
-// FindBar.tsx so transcript lines and find-bar snippets agree on the
-// same direction for the same text.
+// Per-line direction detection. Hebrew-bias: any strong RTL character
+// (Hebrew or Arabic) anywhere in the line → RTL; otherwise LTR.
+//
+// Why not HTML's `dir="auto"` (Unicode P1, "first strong character wins"):
+// P1 misclassifies Hebrew-dominant lines that happen to start with a
+// Latin term — "• Deep link ללחיצה שפותחת את האפליקציה…" reads "D"
+// first and flips the whole line to LTR, putting the bullet on the
+// wrong side. P1 also misclassifies Hebrew-starting lines with English
+// trailers ("שלום world") under stricter readings.
+//
+// Why not majority-vote: a "Hebrew with English continuation" line like
+// "שלום world" goes LTR under majority — which Yoav flagged 2026-05-24
+// as unacceptable. For a Hebrew-first user every line that contains any
+// Hebrew is intended as RTL; the embedded Latin runs ("Deep link",
+// "API", file paths) render left-to-right at their logical position
+// inside the RTL container via the browser's bidi algorithm, so
+// technical terms stay readable without flipping the whole line.
+//
+// Pure-Latin lines (code, paths without Hebrew chars, English-only
+// content) stay LTR. FindBar.tsx mirrors this function — keep in sync.
 function detectDir(text: string): 'rtl' | 'ltr' {
   for (const ch of text) {
     const code = ch.codePointAt(0)!
     // Strong RTL: Hebrew (U+0590-05FF), Arabic (U+0600-06FF)
     if ((code >= 0x0590 && code <= 0x05ff) || (code >= 0x0600 && code <= 0x06ff)) return 'rtl'
-    // Strong LTR: basic Latin letters
-    if ((code >= 0x0041 && code <= 0x005a) || (code >= 0x0061 && code <= 0x007a)) return 'ltr'
   }
   return 'ltr'
 }
@@ -4346,13 +4361,6 @@ function AskUserQuestionCard({
   // question case falls back to the inline layout — tabs add clutter when
   // there's nothing to navigate between.
   const [activeTabIndex, setActiveTabIndex] = useState(0)
-  // Auto-submit arming flag. Set to true when the user picks a real option
-  // (not "Other") on the LAST tab, *and* the form has no multi-select
-  // questions. A useEffect below watches selections and submits as soon as
-  // every question is answered. Multi-select forms intentionally never
-  // arm — the user always confirms those with the explicit Send button.
-  const [autoSubmitArmed, setAutoSubmitArmed] = useState(false)
-  const hasMultiSelectQuestion = questions.some((q) => Boolean(q.multiSelect))
   // The tool gets marked 'done' by the existing sdk:tool_result handler; the
   // card freezes when that happens so the read-only summary survives across
   // re-renders. We don't reset `submitted` on `done` — the user already
@@ -4361,12 +4369,14 @@ function AskUserQuestionCard({
 
   function pickSingle(qText: string, label: string) {
     setSelections((s) => ({ ...s, [qText]: label }))
-    // Auto-advance UX (matches Visual Studio / the VS Code Claude extension):
-    // picking a regular option on a single-select question advances to the
-    // next tab; on the last tab it arms an auto-submit. "Other" never
-    // advances — the user is about to type and needs the input to stay
-    // visible. Multi-select questions don't call pickSingle at all, so the
-    // toggleMulti path is exempt by construction.
+    // Auto-advance only: picking a regular option on a single-select question
+    // jumps to the next tab so multi-question forms stay one-click per tab.
+    // "Other" never advances — the user is about to type. The card NEVER
+    // auto-submits; the user always confirms with the explicit Send button.
+    // Earlier we auto-submitted once the last tab was answered; that made
+    // questions feel like they were being answered for the user (Yoav
+    // flagged 2026-05-24: "I don't have time to answer and it's already
+    // sending automatically").
     if (label === '__other__') return
     if (questions.length > 1 && activeTabIndex < questions.length - 1) {
       const next = activeTabIndex + 1
@@ -4376,14 +4386,6 @@ function AskUserQuestionCard({
         questionHeader: questions[activeTabIndex]?.header,
       })
       setActiveTabIndex(next)
-      return
-    }
-    if (!hasMultiSelectQuestion) {
-      console.info('[harness askUser arm-autosubmit]', {
-        activeTabIndex,
-        totalTabs: questions.length,
-      })
-      setAutoSubmitArmed(true)
     }
   }
   function toggleMulti(qText: string, label: string) {
@@ -4444,24 +4446,6 @@ function AskUserQuestionCard({
       return Boolean(cur)
     })
   }
-
-  // Auto-submit effect: fires once `autoSubmitArmed` is true and every
-  // question has a valid answer. The arming is gated by pickSingle so this
-  // only ever runs after a user-driven pick on the last tab; the answered
-  // check guards against partial state (e.g., an Other field still empty).
-  useEffect(() => {
-    if (!autoSubmitArmed) return
-    if (frozen || submitting) return
-    if (hasMultiSelectQuestion) return
-    if (!allAnswered()) return
-    console.info('[harness askUser auto-submit fire]', {
-      totalTabs: questions.length,
-    })
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: auto-submit guard is gated by autoSubmitArmed above, so this only fires once per pick. Clearing the flag in-effect is the whole point — we cannot move it to the picking event handler because the picker doesn't know if all tabs are answered.
-    setAutoSubmitArmed(false)
-    void submit()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoSubmitArmed, selections, otherText])
 
   async function submit() {
     if (!allAnswered() || submitting) return
@@ -8141,7 +8125,27 @@ function TabStrip({
               />
             )}
             {s.isStreaming && (
-              <span className="inline-block w-1.5 h-1.5 rounded-full bg-amber-500 animate-pulse shrink-0" />
+              // Inactive-tab "Claude is responding" indicator. The earlier
+              // 6px amber dot with `animate-pulse` (gentle opacity fade)
+              // was easy to miss on inactive tabs — Yoav flagged
+              // 2026-05-24 that it wasn't obvious enough. New treatment:
+              // 8px solid dot (matches the unread blue dot for size
+              // consistency) plus an expanding amber ping ring overlay,
+              // which is the standard "live activity" UX pattern.
+              <span
+                title={tr('modals:tabTooltips.streaming')}
+                aria-label={tr('modals:tabTooltips.streamingAria')}
+                className="relative inline-flex w-2 h-2 shrink-0"
+              >
+                <span
+                  aria-hidden
+                  className="absolute inset-0 rounded-full bg-amber-500 opacity-75 animate-ping"
+                />
+                <span
+                  aria-hidden
+                  className="relative inline-block w-2 h-2 rounded-full bg-amber-500"
+                />
+              </span>
             )}
             {!s.isStreaming && s.hasUnread && (
               <span
