@@ -21425,10 +21425,40 @@ function App() {
         return
       }
       if (s.queue.length === 0) return
+      // Defensive: never drain the queue while a permission card
+      // (AskUserQuestion, ExitPlanMode, any tool requiring user input
+      // via the MCP bridge) is still waiting on the user. Yoav flagged
+      // 2026-05-24 that an AskUserQuestion was auto-closed and the
+      // queue jumped to the next item — even though `isStreaming` had
+      // already flipped false (e.g. the child exited or sdk:result
+      // raced ahead), firing a new prompt orphans the open permission
+      // request, which the MCP bridge then auto-denies. The user loses
+      // their pending input. Blocking the drain until the card is
+      // resolved keeps the user in control: if the card is genuinely
+      // stuck, the user can still cancel it manually.
+      const hasOpenPermissionCard = s.messages.some(
+        (m) =>
+          m.role === 'tool' &&
+          m.tool &&
+          m.tool.permission_request_id &&
+          m.tool.status === 'running'
+      )
+      if (hasOpenPermissionCard) {
+        console.info('[glyph queue] drain blocked — open permission card', {
+          sessionUid: s.uid,
+          queueLength: s.queue.length,
+        })
+        return
+      }
       // Guard against firing twice for the same turn.
       const guardKey = `${s.uid}:${s.messages.length}`
       if (queueDrainGuard.current.has(guardKey)) return
       queueDrainGuard.current.add(guardKey)
+      console.info('[glyph queue] drain fire', {
+        sessionUid: s.uid,
+        queueLengthBefore: s.queue.length,
+        nextId: s.queue[0]?.id,
+      })
       const next = s.queue[0]
       // Drop the matching pending bubble by id and shift the queue. fireSend
       // re-appends a fresh (non-pending) bubble so removing here avoids a
