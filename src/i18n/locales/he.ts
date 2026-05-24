@@ -292,6 +292,11 @@ const he = {
       jumpToLatest: 'קפוץ להודעה האחרונה',
       showNewMessages: '↓ הצג הודעות חדשות',
     },
+    codeCopy: {
+      copy: 'העתק',
+      copied: 'הועתק',
+      failed: 'ההעתקה נכשלה',
+    },
     queue: {
       one: 'הודעה אחת בתור - תישלח כשהתשובה הנוכחית תסתיים',
       many: '{{count}} הודעות בתור',

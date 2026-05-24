@@ -3236,6 +3236,140 @@ function UserBubble({
   )
 }
 
+// Fenced code block with a dedicated sticky header bar above the
+// content. Earlier we floated the copy button absolute over the top-
+// right of the pre — Yoav flagged 2026-05-24 that it "looks broken,
+// should not be on the text" and asked for it to stay visible while
+// scrolling, not just at the top.
+//
+// Layout: a small header bar sits above the <pre>, holding the copy
+// button (icon + text label, always at full opacity). The header is
+// `position: sticky; top: 0` so when the user scrolls the outer chat
+// past a tall code block, the bar pins to the top of the visible
+// portion until the block scrolls out — the copy button is therefore
+// reachable from anywhere inside the block without having to scroll
+// back up. A translucent background + backdrop-blur keeps the bar
+// readable when code text shows through during the sticky overlap.
+function CodeBlockWithCopy({ children }: { children: React.ReactNode }) {
+  const [copied, setCopied] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const { t: tr } = useTranslation('chat')
+
+  async function handleCopy(e: React.MouseEvent) {
+    // Stop the click from bubbling into the chat-area mouse handlers
+    // (drag-edge autoscroll, find bar, etc.) which read mousedown on
+    // the scroll container.
+    e.preventDefault()
+    e.stopPropagation()
+    // Walk the React children tree to extract raw text. We deliberately
+    // do NOT read the rendered <pre>'s textContent — that DOM walk
+    // picks up line numbers, hover overlays, and zero-width find marks
+    // that shouldn't end up in the clipboard. The children tree is
+    // what the model originally emitted, so it's always the right
+    // thing to copy.
+    const text = extractText(children)
+    if (!text) {
+      console.warn('[glyph code-copy] empty text, skipping')
+      setFailed(true)
+      setTimeout(() => setFailed(false), 2000)
+      return
+    }
+    console.info('[glyph code-copy] click', { length: text.length })
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text)
+      } else {
+        // Defensive fallback for older WebView2 builds that occasionally
+        // expose clipboard on insecure contexts only. document.execCommand
+        // is deprecated but still works in Chromium-based shells.
+        const ta = document.createElement('textarea')
+        ta.value = text
+        ta.style.position = 'fixed'
+        ta.style.left = '-9999px'
+        document.body.appendChild(ta)
+        ta.select()
+        const ok = document.execCommand('copy')
+        document.body.removeChild(ta)
+        if (!ok) throw new Error('execCommand copy returned false')
+      }
+      console.info('[glyph code-copy] copied', { length: text.length })
+      setCopied(true)
+      setFailed(false)
+      setTimeout(() => setCopied(false), 1500)
+    } catch (err) {
+      console.error('[glyph code-copy] failed', err)
+      setFailed(true)
+      setTimeout(() => setFailed(false), 2000)
+    }
+  }
+
+  const label = failed
+    ? tr('codeCopy.failed')
+    : copied
+      ? tr('codeCopy.copied')
+      : tr('codeCopy.copy')
+
+  return (
+    <div
+      dir="ltr"
+      className="my-2 rounded-lg border border-bg-3 bg-surface-2"
+    >
+      <div className="sticky top-0 z-10 flex items-center justify-end px-2 py-1 rounded-t-lg bg-surface-2/90 backdrop-blur-sm border-b border-bg-3">
+        <button
+          type="button"
+          onClick={handleCopy}
+          title={label}
+          aria-label={label}
+          className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border text-[11px] font-medium transition focus:outline-none focus:ring-2 focus:ring-amber-300 ${
+            copied
+              ? 'border-emerald-300 bg-emerald-50 text-emerald-700'
+              : failed
+                ? 'border-red-300 bg-red-50 text-red-700'
+                : 'border-bg-3 bg-surface-1 text-fg-2 hover:bg-surface-0 hover:text-fg-1'
+          }`}
+        >
+          {copied ? (
+            <svg
+              aria-hidden
+              viewBox="0 0 16 16"
+              className="w-3.5 h-3.5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M3 8.5 L6.5 12 L13 4.5" />
+            </svg>
+          ) : (
+            <svg
+              aria-hidden
+              viewBox="0 0 16 16"
+              className="w-3.5 h-3.5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <rect x="5" y="2" width="7" height="2.5" rx="0.6" />
+              <rect x="3" y="4.5" width="10" height="10" rx="1.5" />
+            </svg>
+          )}
+          <span>{label}</span>
+        </button>
+      </div>
+      <pre
+        dir="ltr"
+        className="overflow-x-auto p-3 text-[13px] font-mono leading-relaxed text-fg-1"
+        style={{ textAlign: 'left' }}
+      >
+        {children}
+      </pre>
+    </div>
+  )
+}
+
 function AssistantBubble({
   message,
   findRegex,
@@ -3294,15 +3428,7 @@ function AssistantBubble({
           remarkPlugins={[remarkGfm]}
           rehypePlugins={rehypePlugins}
           components={{
-            pre: ({ children }) => (
-              <pre
-                dir="ltr"
-                className="my-2 overflow-x-auto rounded-lg bg-surface-2 p-3 text-[13px] font-mono leading-relaxed text-fg-1"
-                style={{ textAlign: 'left' }}
-              >
-                {children}
-              </pre>
-            ),
+            pre: ({ children }) => <CodeBlockWithCopy>{children}</CodeBlockWithCopy>,
             code: ({ className, children }) => {
               const isFenced = className?.startsWith('language-') ?? false
               if (isFenced) {
@@ -8621,17 +8747,26 @@ function StatusBar({
           }}
           className="flex items-center"
         >
+          {/* Header logo. Stays at h-7 (28px) on roomy windows; steps
+              down to h-6 (24px) below 1100px and h-5 (20px) below 800px
+              so it doesn't crowd the workspace name, badges, model
+              dropdown, and token counter when the window narrows. The
+              steps are intentionally gentle — the brand stays present
+              and readable, it just makes room. Yoav flagged 2026-05-24:
+              "should always stay the same, if resizing is an issue then
+              once it starts being problematic, shrink it accordingly
+              but … in a logical way, not too much." */}
           <img
             src="/logo-text-light.png"
             alt="Glyph"
             draggable={false}
-            className="h-7 w-auto shrink-0 block dark:hidden select-none"
+            className="h-7 max-[1100px]:h-6 max-[800px]:h-5 w-auto shrink-0 block dark:hidden select-none"
           />
           <img
             src="/logo-text-dark.png"
             alt="Glyph"
             draggable={false}
-            className="h-7 w-auto shrink-0 hidden dark:block select-none"
+            className="h-7 max-[1100px]:h-6 max-[800px]:h-5 w-auto shrink-0 hidden dark:block select-none"
           />
         </div>
         {/* Subtle attribution to kritix.io. Sized down two steps from the
@@ -17555,12 +17690,92 @@ function App() {
     }
   }, [])
 
+  // Auto-scroll to bottom on new messages — but ONLY when the user is
+  // already at (or near) the bottom. If they've manually scrolled up
+  // to read or to select text, respect that position; the floating
+  // "show new messages" button (driven by isScrolledUp) gives an
+  // explicit way back. Without this gate, mid-selection drags get
+  // yanked to the bottom whenever a streaming chunk lands as a new
+  // message — Yoav flagged 2026-05-24 that dragging downward felt
+  // "stuck and not dragging down."
   useEffect(() => {
+    if (isScrolledUp) return
     scrollRef.current?.scrollTo({
       top: scrollRef.current.scrollHeight,
       behavior: 'smooth',
     })
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- isScrolledUp
+    // is read as a live gate; we intentionally fire only on message-count
+    // change, not when the gate itself toggles.
   }, [active?.messages.length])
+
+  // Drag-edge autoscroll for text selection. Chromium's built-in
+  // selection autoscroll is unreliable inside our nested overflow
+  // layout (each <pre> has overflow-x but not overflow-y, so the
+  // selection drag gets "trapped" at the visible bottom edge without
+  // pulling the outer chat scroll down). This handler watches the
+  // pointer while the primary mouse button is held and, when the
+  // pointer enters a 60px zone above the top edge or below the
+  // bottom edge of the chat scroll container, scrolls the container
+  // at a speed proportional to how close to the edge the pointer is.
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const SCROLL_ZONE = 60
+    const MAX_SPEED = 18
+    let mouseDown = false
+    let lastClientY = 0
+    let raf = 0
+
+    function tick() {
+      raf = 0
+      if (!mouseDown || !el) return
+      const rect = el.getBoundingClientRect()
+      const fromTop = lastClientY - rect.top
+      const fromBottom = rect.bottom - lastClientY
+      let delta = 0
+      if (fromTop < SCROLL_ZONE) {
+        const intensity = Math.max(0, Math.min(1, 1 - fromTop / SCROLL_ZONE))
+        delta = -MAX_SPEED * intensity
+      } else if (fromBottom < SCROLL_ZONE) {
+        const intensity = Math.max(0, Math.min(1, 1 - fromBottom / SCROLL_ZONE))
+        delta = MAX_SPEED * intensity
+      }
+      if (delta !== 0) {
+        el.scrollTop += delta
+        raf = requestAnimationFrame(tick)
+      }
+    }
+
+    function onMouseDown(e: MouseEvent) {
+      if (e.button !== 0) return
+      mouseDown = true
+      lastClientY = e.clientY
+    }
+    function onMouseMove(e: MouseEvent) {
+      if (!mouseDown) return
+      lastClientY = e.clientY
+      if (!raf) raf = requestAnimationFrame(tick)
+    }
+    function onMouseUp() {
+      if (!mouseDown) return
+      mouseDown = false
+      if (raf) {
+        cancelAnimationFrame(raf)
+        raf = 0
+      }
+    }
+
+    el.addEventListener('mousedown', onMouseDown)
+    window.addEventListener('mousemove', onMouseMove)
+    window.addEventListener('mouseup', onMouseUp)
+    return () => {
+      el.removeEventListener('mousedown', onMouseDown)
+      window.removeEventListener('mousemove', onMouseMove)
+      window.removeEventListener('mouseup', onMouseUp)
+      if (raf) cancelAnimationFrame(raf)
+    }
+  }, [])
 
   // PR-3: new sessions inherit the user's chosen defaults from
   // Settings > Defaults for new sessions. 'inherit' values fall back

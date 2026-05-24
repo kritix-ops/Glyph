@@ -275,6 +275,11 @@ const en: HeResources = {
       jumpToLatest: 'Jump to latest message',
       showNewMessages: '↓ Show new messages',
     },
+    codeCopy: {
+      copy: 'Copy',
+      copied: 'Copied',
+      failed: 'Copy failed',
+    },
     queue: {
       one: 'One message in queue - will be sent when the current response finishes',
       many: '{{count}} messages in queue',
@@ -609,6 +614,21 @@ const en: HeResources = {
       fixtureCaptureEnabled: 'Capture session output to disk (debug)',
       fixtureCaptureEnabledHint:
         "Writes every Claude stream-json line to a .jsonl file under app-local-data/glyph/fixtures/. Useful for building regression-test fixtures. Files grow fast (~1 MB / minute) and contain everything Claude sees + emits. Off by default. Sweep the folder periodically.",
+      forkHeading: 'Fork (handoff to a new session)',
+      forkSubtitle:
+        "Controls the /resume picker's Fork button. Fork asks Claude to summarise a previous session, then opens a fresh tab with the briefing as the first message. Uses the same Claude Code subscription as your other sessions. No extra third-party cost, but each fork consumes summary tokens against the source account.",
+      forkSummaryModel: 'Summary model',
+      forkSummaryModelHint:
+        "Model used to produce the handoff briefing. Leave blank to use the source account's default. Pick a fast model (e.g. claude-haiku) for snappier forks at the cost of summary quality.",
+      forkTimeoutSeconds: 'Summary timeout (seconds)',
+      forkTimeoutSecondsHint:
+        'How long to wait for the briefing before giving up. Default 60. The backend clamps to [5, 600]. Bump for very long sessions; shrink to detect hangs faster.',
+      forkPromptTemplateSummary: 'Advanced: customise the briefing prompt',
+      forkPromptTemplateHint:
+        'The exact prompt sent to the source session when generating the briefing. Leave blank to use the built-in default (5-section structure, 400-word cap, secrets-redaction reminder). Bad prompts produce bad briefings, so change with care.',
+      forkPromptTemplatePlaceholder:
+        '(blank = use the built-in default prompt)',
+      forkPromptTemplateReset: 'Reset to default prompt',
       changelogHeading: "What's new in Claude (manual check)",
       changelogIntro:
         "Probes code.claude.com/changelog on demand. May break when the page structure changes. Best-effort, not authoritative.",
