@@ -281,6 +281,11 @@ const en: HeResources = {
       copied: 'Copied',
       failed: 'Copy failed',
     },
+    quote: {
+      button: 'Quote',
+      cardHeader: 'Replying to Claude',
+      dismiss: 'Dismiss quote',
+    },
     queue: {
       one: 'One message in queue - will be sent when the current response finishes',
       many: '{{count}} messages in queue',

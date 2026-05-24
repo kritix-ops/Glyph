@@ -298,6 +298,11 @@ const he = {
       copied: 'הועתק',
       failed: 'ההעתקה נכשלה',
     },
+    quote: {
+      button: 'צטט',
+      cardHeader: 'מגיב ל-Claude',
+      dismiss: 'בטל ציטוט',
+    },
     queue: {
       one: 'הודעה אחת בתור - תישלח כשהתשובה הנוכחית תסתיים',
       many: '{{count}} הודעות בתור',

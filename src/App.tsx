@@ -388,6 +388,13 @@ export interface Session {
   // in `messages`, so the UI can jump-to-front or cancel a specific queued
   // entry by ID rather than relying on text-match heuristics.
   queue: Array<{ id: string; text: string; attachments: Attachment[] }>
+  // WhatsApp-style quote-reply: when set, the next message the user
+  // sends will be prefixed with this text as a markdown blockquote so
+  // Claude knows which earlier message the user is responding to.
+  // Cleared after send or via the composer's dismiss × button. One
+  // quote per session at a time. See _plans/2026-05-24-quote-reply.md
+  // for the full spec.
+  pendingQuote?: { sourceMessageId: string; text: string }
   // Inventory advertised by `claude` in the `system init` message. Used by the
   // streaming-tip rotator and the slash-command palette. Re-derived on every
   // session init; not persisted across app restarts.
@@ -11641,6 +11648,12 @@ interface ComposerProps {
   // survives restarts. Optional in the type — composers that don't
   // need to mutate settings can omit it.
   onComposerSettingsChange?: (patch: Partial<ComposerSettings>) => void
+  // Quote-reply state surfaced from the active session. When set, the
+  // composer renders a small WhatsApp-style card above the textarea
+  // showing the quoted snippet. See _plans/2026-05-24-quote-reply.md.
+  pendingQuote?: { sourceMessageId: string; text: string }
+  // Dismiss the pending quote (× button on the card).
+  onClearQuote?: () => void
 }
 
 function Composer({
@@ -11668,6 +11681,8 @@ function Composer({
   composerSettings,
   onComposerSettingsChange,
   imageVisionEnabled: composerVisionEnabled,
+  pendingQuote,
+  onClearQuote,
 }: ComposerProps) {
   const { t: tr, i18n: composerI18n } = useTranslation(['chat', 'common'])
   // UI direction for the empty-textarea placeholder. When the user
@@ -12544,6 +12559,49 @@ function Composer({
             </div>
           )
         })()}
+        {/* Quote-reply card (WhatsApp-style). Shown when the user
+            has picked an earlier assistant message to reply to. The
+            snippet is truncated to 3 visual lines so the card stays
+            compact; the × button dismisses without sending. The
+            quoted text is baked into the outgoing prompt in fireSend
+            so Claude sees the markdown blockquote inline. See
+            _plans/2026-05-24-quote-reply.md. */}
+        {pendingQuote && pendingQuote.text.trim() && (
+          <div
+            dir="auto"
+            className="mb-2 flex items-start gap-2 rounded-lg border border-bg-3 bg-surface-2 ps-2 pe-2 py-2 max-w-full overflow-hidden"
+          >
+            <span
+              aria-hidden
+              className="inline-block w-1 self-stretch rounded-sm bg-amber-500 shrink-0"
+            />
+            <div className="flex-1 min-w-0">
+              <div className="text-[11px] font-semibold text-fg-2 mb-0.5">
+                {tr('chat:quote.cardHeader')}
+              </div>
+              <div
+                className="text-xs text-fg-1 whitespace-pre-wrap break-words overflow-hidden"
+                style={{
+                  display: '-webkit-box',
+                  WebkitLineClamp: 3,
+                  WebkitBoxOrient: 'vertical',
+                }}
+                dir="auto"
+              >
+                {pendingQuote.text}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onClearQuote?.()}
+              title={tr('chat:quote.dismiss')}
+              aria-label={tr('chat:quote.dismiss')}
+              className="shrink-0 self-start inline-flex items-center justify-center w-6 h-6 rounded-md text-fg-3 hover:text-red-600 hover:bg-surface-1 text-base leading-none"
+            >
+              ×
+            </button>
+          </div>
+        )}
         {/* Composer-level streaming indicator. Mirrors the tab dot
             (amber ping ring + solid dot) so the user has a clear
             "Claude is working" signal anchored near the input they're
@@ -13069,6 +13127,9 @@ interface PaneSurfaceHost {
   handleQueueFireNow: (paneUid: string, messageId: string) => void
   handleQueueCancel: (paneUid: string, messageId: string) => void
   handleShellTogglePrompt: (paneUid: string, messageId: string) => void
+  // Quote-reply (see _plans/2026-05-24-quote-reply.md)
+  handleSetQuote: (paneUid: string, sourceMessageId: string, text: string) => void
+  handleClearQuote: (paneUid: string) => void
 
   // Toolbar callbacks
   // step-1 TODO: signatures use union literals inside App. Tighten when
@@ -13571,6 +13632,8 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
         onCancel={host.handleCancel}
         streaming={pane?.isStreaming ?? false}
         queuedCount={pane?.queue.length ?? 0}
+        pendingQuote={pane?.pendingQuote}
+        onClearQuote={() => pane && host.handleClearQuote(pane.uid)}
         pendingInsert={host.pendingInsert}
         onInsertHandled={() => host.setPendingInsert(null)}
         pendingReplace={host.pendingReplace}
@@ -20811,6 +20874,46 @@ function App() {
     []
   )
 
+  // Quote-reply handlers. handleSetQuote captures a snippet (from
+  // selection or the whole message text) and stashes it on the
+  // session as `pendingQuote`. The composer's QuotedSnippetCard
+  // reads this and renders the WhatsApp-style snippet above the
+  // textarea. fireSend bakes the quote into the outgoing prompt
+  // (see "Quote-reply prepend" above) and clears pendingQuote.
+  // handleClearQuote is the × dismiss path. See _plans/2026-05-24-
+  // quote-reply.md for the full spec.
+  const handleSetQuote = useCallback(
+    (sessionUid: string, sourceMessageId: string, text: string) => {
+      const trimmed = text.trim()
+      if (!trimmed) return
+      console.info('[glyph quote] capture', {
+        sessionUid,
+        sourceMessageId,
+        length: trimmed.length,
+      })
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.uid !== sessionUid
+            ? s
+            : { ...s, pendingQuote: { sourceMessageId, text: trimmed } }
+        )
+      )
+    },
+    []
+  )
+
+  const handleClearQuote = useCallback(
+    (sessionUid: string) => {
+      console.info('[glyph quote] dismiss', { sessionUid })
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.uid !== sessionUid ? s : { ...s, pendingQuote: undefined }
+        )
+      )
+    },
+    []
+  )
+
   // Append a submission to the composer history for the active workspace.
   // Bash-style dedupe: if the new entry matches the most recent one, we
   // refresh its timestamp rather than push a duplicate. Capped at
@@ -20958,6 +21061,37 @@ function App() {
           })
         }
       }
+      // Quote-reply prepend (see _plans/2026-05-24-quote-reply.md):
+      // when the user has captured a quote from an earlier assistant
+      // message, build a markdown blockquote string. We use the same
+      // string for BOTH the prompt sent to Claude AND the visible
+      // user bubble in the transcript so the chat reads honestly —
+      // the user sees what they sent, Claude sees what was sent.
+      // Capped at 2000 chars to avoid blowing up the prompt budget
+      // on a giant snippet.
+      const QUOTE_MAX_CHARS = 2000
+      let quoteBlock: string | null = null
+      if (target.pendingQuote && target.pendingQuote.text.trim()) {
+        const raw = target.pendingQuote.text.trim()
+        const truncated =
+          raw.length > QUOTE_MAX_CHARS
+            ? raw.slice(0, QUOTE_MAX_CHARS) + '…'
+            : raw
+        quoteBlock = truncated
+          .split('\n')
+          .map((line) => `> ${line}`)
+          .join('\n')
+        console.info('[glyph quote] applied to send', {
+          sessionUid: target.uid,
+          sourceMessageId: target.pendingQuote.sourceMessageId,
+          quoteLength: truncated.length,
+          truncated: raw.length > QUOTE_MAX_CHARS,
+        })
+      }
+      if (quoteBlock) {
+        promptParts.push(quoteBlock)
+        promptParts.push('')
+      }
       if (trimmedText) {
         promptParts.push(trimmedText)
       } else if (attachments.length > 0) {
@@ -20967,6 +21101,10 @@ function App() {
         promptParts.push(`@${a.path}`)
       }
       const fullPrompt = promptParts.join('\n')
+      // The text stored on the visible user bubble. Includes the
+      // quote prefix when set so the transcript shows the same thing
+      // Claude saw — no hidden context.
+      const bubbleText = quoteBlock ? `${quoteBlock}\n\n${text}` : text
 
       const consumedAt = Date.now()
       const consumedShellIds = new Set(includedShellIds)
@@ -21004,11 +21142,15 @@ function App() {
               {
                 id: crypto.randomUUID(),
                 role: 'user',
-                text,
+                text: bubbleText,
                 attachments: attachments.length > 0 ? attachments : undefined,
               },
             ],
             title: titleIsDefault && candidate ? candidate : s.title,
+            // Consume the pending quote — it's already baked into
+            // `bubbleText` and `fullPrompt`, so clear it so the NEXT
+            // send doesn't re-prepend the same quote.
+            pendingQuote: undefined,
           }
         })
       )
@@ -21594,6 +21736,8 @@ function App() {
     handleFindJumpTo,
     handleFindClose,
     handleQueueFireNow,
+    handleSetQuote,
+    handleClearQuote,
     handleQueueCancel,
     handleShellTogglePrompt,
     handleModelChange,
