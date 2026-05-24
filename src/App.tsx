@@ -2,6 +2,7 @@ import {
   Component,
   Suspense,
   lazy,
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -3370,7 +3371,21 @@ function CodeBlockWithCopy({ children }: { children: React.ReactNode }) {
   )
 }
 
-function AssistantBubble({
+// React.memo on the assistant bubble. Without it, every parent
+// re-render (timer ticks, sibling state updates, scroll handlers)
+// caused ReactMarkdown to re-render the assistant markdown, which
+// destroyed text-node identity in the DOM — so any active text
+// selection on the bubble vanished within milliseconds of being made.
+// Yoav flagged 2026-05-24: "double-clicking on answers I receive
+// highlights for less than a second and that's it." User bubbles
+// don't have this bug because they render plain text via split('\n')
+// and React preserves the text nodes across re-renders.
+//
+// The shallow compare works for the common case (find bar closed →
+// findRegex/findOpts/findActiveMatch are stable null/undefined, and
+// message references survive in the sessions array). When find IS
+// open and these props legitimately change, memo re-renders normally.
+function AssistantBubbleImpl({
   message,
   findRegex,
   findOpts,
@@ -3558,6 +3573,7 @@ function AssistantBubble({
     </div>
   )
 }
+const AssistantBubble = memo(AssistantBubbleImpl)
 
 function ThinkingBubble({
   message,
