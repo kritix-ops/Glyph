@@ -8771,18 +8771,28 @@ function StatusBar({
               and readable, it just makes room. Yoav flagged 2026-05-24:
               "should always stay the same, if resizing is an issue then
               once it starts being problematic, shrink it accordingly
-              but … in a logical way, not too much." */}
+              but … in a logical way, not too much."
+              Update 2026-05-24: needed `max-w-none` to override
+              Tailwind preflight's `img { max-width: 100% }`. Without
+              it, when the parent flex container ran low on space the
+              browser was compressing the image horizontally while the
+              h-7 kept the height fixed — i.e. the logo got squeezed
+              and the aspect ratio broke. Yoav: "should remain always
+              the same, only shrunk when needed but not squeezed."
+              With max-w-none the natural aspect ratio is always
+              preserved; the responsive height steps below are what
+              shrink it proportionally when the window narrows. */}
           <img
             src="/logo-text-light.png"
             alt="Glyph"
             draggable={false}
-            className="h-7 max-[1100px]:h-6 max-[800px]:h-5 w-auto shrink-0 block dark:hidden select-none"
+            className="h-7 max-[1100px]:h-6 max-[800px]:h-5 w-auto max-w-none shrink-0 block dark:hidden select-none"
           />
           <img
             src="/logo-text-dark.png"
             alt="Glyph"
             draggable={false}
-            className="h-7 max-[1100px]:h-6 max-[800px]:h-5 w-auto shrink-0 hidden dark:block select-none"
+            className="h-7 max-[1100px]:h-6 max-[800px]:h-5 w-auto max-w-none shrink-0 hidden dark:block select-none"
           />
         </div>
         {/* Subtle attribution to kritix.io. Sized down two steps from the
