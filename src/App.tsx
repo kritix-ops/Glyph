@@ -2912,6 +2912,24 @@ function newSession(index: number): Session {
   }
 }
 
+// Broader "this session has work in flight" derived signal. `isStreaming`
+// alone is too narrow — it tracks whether the harness is actively
+// emitting stream-json (set true on user submit, cleared on sdk:result).
+// Between turns and during certain tool-execution boundaries it can
+// briefly read false even though tools are visibly still running on
+// screen (subagent tasks, long Bash/Edit/Write, in-progress permission
+// requests). Yoav, 2026-05-24: "the thinking/working indications
+// should always appear when claude is writing/thinking/editing/grep/
+// bash/web fetch, wahtever!" So the tab dot and composer pill use
+// this derived flag instead: ANY running tool counts as work, on top
+// of the existing isStreaming signal.
+function isSessionWorking(s: Session): boolean {
+  if (s.isStreaming) return true
+  return s.messages.some(
+    (m) => m.role === 'tool' && m.tool && m.tool.status === 'running'
+  )
+}
+
 // The install-global inventory the palette draws from. We keep it identical
 // in shape to the matching Session fields so a session can be passed directly
 // or an aggregated view across sessions can be synthesised in App.
@@ -8355,14 +8373,16 @@ function TabStrip({
                 aria-hidden
               />
             )}
-            {s.isStreaming && (
-              // Inactive-tab "Claude is responding" indicator. The earlier
+            {isSessionWorking(s) && (
+              // Inactive-tab "Claude is working" indicator. The earlier
               // 6px amber dot with `animate-pulse` (gentle opacity fade)
               // was easy to miss on inactive tabs — Yoav flagged
-              // 2026-05-24 that it wasn't obvious enough. New treatment:
-              // 8px solid dot (matches the unread blue dot for size
-              // consistency) plus an expanding amber ping ring overlay,
-              // which is the standard "live activity" UX pattern.
+              // 2026-05-24 that it wasn't obvious enough. Now: 8px
+              // solid amber dot + expanding ping ring overlay (the
+              // standard "live activity" UX pattern). Driven by the
+              // broader isSessionWorking() flag so any running tool
+              // (subagent tasks, long Bash/Edit/Write/web fetch) keeps
+              // the dot on, not just text-streaming turns.
               <span
                 title={tr('modals:tabTooltips.streaming')}
                 aria-label={tr('modals:tabTooltips.streamingAria')}
@@ -8378,7 +8398,7 @@ function TabStrip({
                 />
               </span>
             )}
-            {!s.isStreaming && s.hasUnread && (
+            {!isSessionWorking(s) && s.hasUnread && (
               <span
                 title={tr('modals:tabTooltips.newReply')}
                 className="inline-block w-2 h-2 rounded-full bg-blue-500 shrink-0"
@@ -11668,6 +11688,13 @@ interface ComposerProps {
   onInterruptSend: (text: string, attachments: Attachment[]) => void
   onCancel: () => void
   streaming: boolean
+  // Broader "anything in flight" signal — true when streaming OR any
+  // tool bubble is still running (subagent tasks, Bash/Edit/Write/web
+  // fetch). Drives ONLY the visible "Claude is responding…" pill, not
+  // the send/queue/stop button semantics (those stay tied to the
+  // narrower `streaming` so cancel-while-streaming still works).
+  // Defaults to `streaming` when omitted. See isSessionWorking().
+  working?: boolean
   queuedCount: number
   pendingInsert: string | null
   onInsertHandled: () => void
@@ -11750,6 +11777,7 @@ function Composer({
   onInterruptSend,
   onCancel,
   streaming,
+  working,
   queuedCount,
   pendingInsert,
   onInsertHandled,
@@ -12691,13 +12719,18 @@ function Composer({
             </button>
           </div>
         )}
-        {/* Composer-level streaming indicator. Mirrors the tab dot
-            (amber ping ring + solid dot) so the user has a clear
-            "Claude is working" signal anchored near the input they're
-            about to type into — Yoav flagged 2026-05-24 that the tab
-            dot alone wasn't enough. Same pill pattern as the queue
-            and voice-countdown indicators above for visual cohesion. */}
-        {streaming && (
+        {/* Composer-level "Claude is working" indicator. Mirrors the
+            tab dot (amber ping ring + solid dot) so the user has a
+            clear activity signal anchored near the input they're
+            about to type into. Driven by `working` (broader signal
+            that includes any running tool — subagent tasks, Bash,
+            Edit, Write, web fetch) and falls back to `streaming`
+            for backwards compatibility when the prop isn't wired.
+            Same pill pattern as the queue and voice-countdown
+            indicators above for visual cohesion. Yoav flagged
+            2026-05-24 that the pill disappeared mid-work because
+            isStreaming flipped false between tool rounds. */}
+        {(working ?? streaming) && (
           <div
             className="mb-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5 inline-flex items-center gap-2"
             role="status"
@@ -13771,6 +13804,7 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
         onInterruptSend={host.handleInterruptSend}
         onCancel={host.handleCancel}
         streaming={pane?.isStreaming ?? false}
+        working={pane ? isSessionWorking(pane) : false}
         queuedCount={pane?.queue.length ?? 0}
         pendingQuote={pane?.pendingQuote}
         onClearQuote={() => pane && host.handleClearQuote(pane.uid)}
