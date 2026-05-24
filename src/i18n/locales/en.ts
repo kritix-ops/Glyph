@@ -259,6 +259,7 @@ const en: HeResources = {
         'Type a message, paste an image, or attach a file. Shift+Enter to send, Enter for a new line.',
       placeholderStreaming:
         "Claude is responding. You can keep typing - messages join the queue.",
+      responding: 'Claude is responding…',
       send: 'Send',
       sendToQueue: 'Send to queue (Enter)',
       queue: 'Queue',

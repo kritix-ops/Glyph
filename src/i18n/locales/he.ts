@@ -276,6 +276,7 @@ const he = {
       placeholderShiftEnterToSend:
         'כתוב הודעה, הדבק תמונה, או צרף קובץ. Shift+Enter לשליחה, Enter לשורה חדשה.',
       placeholderStreaming: 'Claude עונה. אפשר להמשיך לכתוב - ההודעות נכנסות לתור.',
+      responding: 'Claude מגיב…',
       send: 'שלח',
       sendToQueue: 'שלח לתור (Enter)',
       queue: 'תור',

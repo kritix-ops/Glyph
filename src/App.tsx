@@ -12544,6 +12544,28 @@ function Composer({
             </div>
           )
         })()}
+        {/* Composer-level streaming indicator. Mirrors the tab dot
+            (amber ping ring + solid dot) so the user has a clear
+            "Claude is working" signal anchored near the input they're
+            about to type into — Yoav flagged 2026-05-24 that the tab
+            dot alone wasn't enough. Same pill pattern as the queue
+            and voice-countdown indicators above for visual cohesion. */}
+        {streaming && (
+          <div
+            className="mb-2 text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-1.5 inline-flex items-center gap-2"
+            role="status"
+            aria-live="polite"
+          >
+            <span
+              className="relative inline-flex w-2 h-2 shrink-0"
+              aria-hidden
+            >
+              <span className="absolute inset-0 rounded-full bg-amber-500 opacity-75 animate-ping" />
+              <span className="relative inline-block w-2 h-2 rounded-full bg-amber-500" />
+            </span>
+            <span>{tr('chat:composer.responding')}</span>
+          </div>
+        )}
         {/* Action row direction follows <html dir> via the language
             setting. In Hebrew (RTL) the attach button sits visually
             right, the send button left — RTL chat convention; in
