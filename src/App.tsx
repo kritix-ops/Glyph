@@ -1431,6 +1431,11 @@ type KeybindingActionId =
   | 'splitPaneDown'
   | 'splitPaneLeft'
   | 'splitPaneUp'
+  // File-tree: create a new .txt in the current workspace. Default
+  // Ctrl+Alt+N to avoid clashing with the browser's textarea "New
+  // line" / OS-level Ctrl+N "New window" conventions. Drops a file
+  // at workspace root and enters inline rename. Yoav, 2026-05-24.
+  | 'newFileInWorkspace'
 // Stored as a partial map - missing entries fall back to the
 // hard-coded default for that action. Keeps glyph-settings.json tiny
 // for users who haven't rebound anything.
@@ -1811,6 +1816,7 @@ const DEFAULT_KEYBINDINGS: Record<KeybindingActionId, string> = {
   splitPaneDown: 'Alt+Shift+ArrowDown',
   splitPaneLeft: 'Alt+Shift+ArrowLeft',
   splitPaneUp: 'Alt+Shift+ArrowUp',
+  newFileInWorkspace: 'Ctrl+Alt+N',
 }
 
 // User-facing action label keys. The actual labels live in the
@@ -1841,6 +1847,7 @@ const KEYBINDING_ACTION_I18N_KEYS = {
   splitPaneDown: 'settings:keybindingsSection.paneSplitDown',
   splitPaneLeft: 'settings:keybindingsSection.paneSplitLeft',
   splitPaneUp: 'settings:keybindingsSection.paneSplitUp',
+  newFileInWorkspace: 'settings:keybindingsSection.fileTreeNewFile',
 } as const satisfies Record<KeybindingActionId, string>
 
 // Compute the canonical chord string from a KeyboardEvent. Modifiers
@@ -10942,12 +10949,19 @@ function Sidebar({
             ↷
           </button>
           <span className="text-fg-3">|</span>
+          {/* "+ New file" button. Was just "+" earlier (Yoav, 2026-05-24:
+              "in the file explorer I want an option to create a new
+              file") — the bare + didn't read as a file-creation
+              affordance. The label is short enough to keep the header
+              compact while making the action obvious without hover. */}
           <button
             onClick={onNewFile}
-            className="text-fg-3 hover:text-fg-1 px-1 text-sm leading-none"
+            className="inline-flex items-center gap-0.5 text-fg-2 hover:text-fg-1 px-1.5 py-0.5 rounded hover:bg-surface-2 text-xs leading-none font-medium"
             title={tr('sidebarTree.newFileTitle')}
+            aria-label={tr('sidebarTree.newFileTitle')}
           >
-            +
+            <span className="text-sm leading-none">+</span>
+            <span>{tr('sidebarTree.newFileShort')}</span>
           </button>
           <button
             onClick={onRefresh}
@@ -15967,23 +15981,36 @@ function App() {
 
   // Inline-friendly: create a placeholder file with an auto-unique name, then
   // immediately drop into inline rename so the user types the real name. No
-  // native prompt dialog.
-  const handleNewFile = useCallback(async () => {
-    if (!cwd) return
-    const sep = cwd.includes('\\') ? '\\' : '/'
-    const desired = `${cwd}${sep}new file.txt`
-    try {
-      const finalPath = await invoke<string>('unique_destination', {
-        path: desired,
+  // native prompt dialog. Default extension is .txt (Yoav, 2026-05-24:
+  // "Default will be *.txt"). Accepts an optional `targetDir` so the
+  // folder context menu can drop the new file INSIDE the clicked folder
+  // instead of at workspace root; when omitted, falls back to `cwd`.
+  const handleNewFile = useCallback(
+    async (targetDir?: string) => {
+      const base = targetDir ?? cwd
+      if (!base) return
+      const sep = base.includes('\\') ? '\\' : '/'
+      const desired = `${base}${sep}new file.txt`
+      console.info('[glyph file-tree] new file requested', {
+        targetDir: base,
+        desired,
       })
-      await invoke('create_file', { path: finalPath })
-      pushAction({ kind: 'create', path: finalPath })
-      await refreshSidebar()
-      setRenamingPath(finalPath)
-    } catch (e) {
-      window.alert(`Failed to create file: ${e}`)
-    }
-  }, [cwd, refreshSidebar, pushAction])
+      try {
+        const finalPath = await invoke<string>('unique_destination', {
+          path: desired,
+        })
+        await invoke('create_file', { path: finalPath })
+        pushAction({ kind: 'create', path: finalPath })
+        await refreshSidebar()
+        setRenamingPath(finalPath)
+        console.info('[glyph file-tree] new file created', { finalPath })
+      } catch (e) {
+        console.error('[glyph file-tree] new file failed', e)
+        window.alert(`Failed to create file: ${e}`)
+      }
+    },
+    [cwd, refreshSidebar, pushAction]
+  )
 
   const handleNewFolder = useCallback(async () => {
     if (!cwd) return
@@ -16136,6 +16163,20 @@ function App() {
           )
         }
 
+        // "New file in this folder" — only when the right-click
+        // target is a single folder. Drops a new .txt inside that
+        // folder and enters inline-rename, mirroring the background
+        // menu's "New file" action. Yoav, 2026-05-24.
+        if (entry.is_dir && targets.length === 1) {
+          items.push(
+            {
+              id: 'new-file-in-folder',
+              label: i18n.t('chrome:menus.newFileInFolder'),
+              action: () => void handleNewFile(entry.path),
+            },
+            { kind: 'separator' },
+          )
+        }
         if (targets.length === 1) {
           items.push({
             id: 'rename',
@@ -18248,6 +18289,23 @@ function App() {
             case 'splitPaneUp':
               splitActivePaneRef.current?.('col', 'before')
               return
+            case 'newFileInWorkspace':
+              // File-tree shortcut. Skip if focus is inside an
+              // editable element (textarea, input, contenteditable)
+              // so the user's typing isn't hijacked — same guard the
+              // pane focus chords use. handleNewFile is App-scoped
+              // and reads cwd internally, so no args needed here.
+              {
+                const t = e.target as HTMLElement | null
+                const editable =
+                  t?.tagName === 'TEXTAREA' ||
+                  t?.tagName === 'INPUT' ||
+                  t?.isContentEditable
+                if (editable) return
+                console.info('[glyph shortcut] newFileInWorkspace')
+                void handleNewFile()
+              }
+              return
           }
         }
       }
@@ -18347,6 +18405,7 @@ function App() {
     findNavigatedRef,
     findSavedScrollTopRef,
     setFindOpen,
+    handleNewFile,
   ])
 
   // Native handlers for slash commands. The composer calls this BEFORE sending
