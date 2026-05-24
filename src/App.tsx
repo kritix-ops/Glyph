@@ -2923,11 +2923,54 @@ function newSession(index: number): Session {
 // bash/web fetch, wahtever!" So the tab dot and composer pill use
 // this derived flag instead: ANY running tool counts as work, on top
 // of the existing isStreaming signal.
+//
+// Paired with sweepOrphanedRunningTools() in the sdk:result / sdk:error
+// / sdk:cancelled handlers — without that sweep, the per-tool
+// sdk:tool_result handler occasionally strands a bubble in 'running'
+// (rare tool_use_id race), and this flag would read true forever.
 function isSessionWorking(s: Session): boolean {
   if (s.isStreaming) return true
   return s.messages.some(
     (m) => m.role === 'tool' && m.tool && m.tool.status === 'running'
   )
+}
+
+// Sweep tool bubbles still marked `status: 'running'` to `'done'`.
+// Used by every "turn is over" event (sdk:result / sdk:error /
+// sdk:cancelled) to drop stale state so isSessionWorking() doesn't
+// stay lit forever. For the Subagent Tasks panel, also flip its
+// remaining 'running' rows so the aggregated panel status flips too.
+function sweepOrphanedRunningTools(
+  messages: ChatMessage[]
+): ChatMessage[] {
+  let touched = 0
+  const next = messages.map((m) => {
+    if (m.role !== 'tool' || !m.tool) return m
+    if (m.tool.status !== 'running') return m
+    touched += 1
+    if (m.tool.name === TASKS_PANEL_TOOL_NAME) {
+      const rows =
+        (m.tool.input as unknown as TasksPanelInput).rows || []
+      const newRows = rows.map((r) =>
+        r.status === 'running' ? { ...r, status: 'done' as const } : r
+      )
+      return {
+        ...m,
+        tool: {
+          ...m.tool,
+          status: 'done' as const,
+          input: { rows: newRows } as unknown as Record<string, unknown>,
+        },
+      }
+    }
+    return { ...m, tool: { ...m.tool, status: 'done' as const } }
+  })
+  if (touched > 0) {
+    console.info('[harness sweep] orphaned running tools → done', {
+      count: touched,
+    })
+  }
+  return next
 }
 
 // The install-global inventory the palette draws from. We keep it identical
@@ -17721,8 +17764,19 @@ function App() {
             cacheRead: payload.cache_read_input_tokens ?? 0,
             cacheCreation: payload.cache_creation_input_tokens ?? 0,
           }
-          // Attach cost + tokens + duration to the most recent assistant bubble.
-          const messages = [...s.messages]
+          // Sweep any leftover 'running' tool bubbles to 'done' first
+          // (see sweepOrphanedRunningTools comment for full rationale)
+          // so the broader isSessionWorking() flag goes dark when the
+          // turn is genuinely idle. Yoav, 2026-05-24: "now it shows
+          // claude מגיב and the blinking orange dot all the time, even
+          // when it's not doing anything" — the indicator was reading
+          // true because the per-tool sdk:tool_result handler had
+          // stranded one or more bubbles in 'running'. sdk:result is
+          // the authoritative "turn over" signal, so anything still
+          // running at this point is stale state, not real work.
+          // Then attach cost + tokens + duration to the most recent
+          // assistant bubble.
+          const messages = sweepOrphanedRunningTools(s.messages)
           for (let i = messages.length - 1; i >= 0; i--) {
             if (messages[i].role === 'assistant' && messages[i].cost === undefined) {
               messages[i] = {
@@ -17835,6 +17889,11 @@ function App() {
                 // so the ghost bubble doesn't hang around next to the
                 // error notice.
                 streamingAssistantText: undefined,
+                // Sweep orphaned running tools — see sdk:result for
+                // rationale. Without this the tab-dot / composer pill
+                // stay lit after an error because isSessionWorking()
+                // still finds 'running' bubbles in the transcript.
+                messages: sweepOrphanedRunningTools(s.messages),
               }
             : s
         )
@@ -17849,6 +17908,10 @@ function App() {
                 ...s,
                 isStreaming: false,
                 streamStartedAt: null,
+                // Sweep orphaned running tools — same rationale as
+                // sdk:result / sdk:error. Without this the tab-dot
+                // and composer pill stay lit after a cancel.
+                messages: sweepOrphanedRunningTools(s.messages),
                 liveTokens: null,
                 // Phase 6a: cancellation clears the ghost bubble for
                 // the same reason as sdk:error above.
