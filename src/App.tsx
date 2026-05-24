@@ -13307,6 +13307,47 @@ interface PaneSurfaceProps {
 
 /* eslint-disable react-hooks/refs, react-hooks/immutability -- justified: the PaneSurfaceHost object bundles refs (scrollRef, sessionCounter) alongside plain values (tr, cwd, callbacks); the React Compiler can't disambiguate property accesses on the bag, so every `host.X` read trips refs and mutations (e.g. host.sessionCounter.current += 1) trip immutability. Reads of actual refs are confined to event handlers below — the architecture is the existing step-4 pane host pattern and is reviewed. */
 function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurfaceProps) {
+  // Stabilize the quote-reply callbacks so AssistantBubble's React.memo
+  // can actually skip re-renders. Earlier they were inline arrows in the
+  // chat-list .map(), which meant new references every parent render →
+  // memo bail-out failed → ReactMarkdown re-rendered → text-node identity
+  // died → any active selection vanished within ~1 frame. Yoav, 2026-05-24:
+  // "in claude response bubbles, when double clicking on a word to
+  // highlight it and copy it, It highlights for a second and dissapears."
+  // pane?.uid is stable for this PaneSurface instance; the individual
+  // host.* functions are useCallback'd at App level so their identities
+  // are stable across renders even though the `host` bag itself isn't.
+  const paneUid = pane?.uid
+  const hostHandleSetQuote = host.handleSetQuote
+  const hostOpenContextMenu = host.openContextMenu
+  const hostTr = host.tr
+  const stableOnQuote = useCallback(
+    (messageId: string, text: string) => {
+      if (!paneUid) return
+      hostHandleSetQuote(paneUid, messageId, text)
+    },
+    [paneUid, hostHandleSetQuote]
+  )
+  const stableOnAssistantContextMenu = useCallback(
+    (e: React.MouseEvent, msg: ChatMessage) => {
+      if (!paneUid) return
+      const sel = window.getSelection()
+      const selText = sel && !sel.isCollapsed ? sel.toString().trim() : ''
+      const quoteText = selText || msg.text
+      hostOpenContextMenu(
+        e,
+        [
+          {
+            id: 'reply-with-quote',
+            label: hostTr('chat:quote.contextMenu'),
+            action: () => hostHandleSetQuote(paneUid, msg.id, quoteText),
+          },
+        ],
+        'assistant-bubble'
+      )
+    },
+    [paneUid, hostHandleSetQuote, hostOpenContextMenu, hostTr]
+  )
   return (
     <>
       {onClosePane && pane && (
@@ -13479,33 +13520,8 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
                 }
                 findRegex={host.findOpen ? host.findPattern.regex : null}
                 findOpts={host.findOpen ? host.findOpts : undefined}
-                onQuote={(messageId, text) =>
-                  host.handleSetQuote(pane.uid, messageId, text)
-                }
-                onAssistantContextMenu={(e, msg) => {
-                  // Capture the snippet at click time (selection if
-                  // any, else full text) and offer it as the menu's
-                  // one action. Computing here (not in the bubble)
-                  // keeps the bubble component independent of the
-                  // host's setSessions identity. See _plans/2026-05-
-                  // 24-quote-reply.md.
-                  const sel = window.getSelection()
-                  const selText =
-                    sel && !sel.isCollapsed ? sel.toString().trim() : ''
-                  const quoteText = selText || msg.text
-                  host.openContextMenu(
-                    e,
-                    [
-                      {
-                        id: 'reply-with-quote',
-                        label: host.tr('chat:quote.contextMenu'),
-                        action: () =>
-                          host.handleSetQuote(pane.uid, msg.id, quoteText),
-                      },
-                    ],
-                    'assistant-bubble'
-                  )
-                }}
+                onQuote={stableOnQuote}
+                onAssistantContextMenu={stableOnAssistantContextMenu}
               />
             ))}
             {/* In-chat "Claude is thinking…" indicator. Shown only when the
@@ -13557,10 +13573,18 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
           </div>
         </div>
         {host.isScrolledUp && (
+          // "Show new messages" pill. Was bottom-4 — Yoav, 2026-05-24:
+          // "the הצג הודעות חדשות button is overlapped by some
+          // elements". The pill sat right at the boundary between the
+          // scroll area and the chrome toolbar below, so it looked
+          // crowded / clipped against the chrome line. Raised to
+          // bottom-6 for breathing room, plus z-10 so it always
+          // paints above any chrome that might bleed into its layout
+          // box.
           <button
             type="button"
             onClick={() => {
-               
+
               console.info('[glyph chat] jump-to-bottom clicked')
               host.scrollRef.current?.scrollTo({
                 top: host.scrollRef.current.scrollHeight,
@@ -13569,7 +13593,7 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
             }}
             title={host.tr('chat:transcript.jumpToBottomTitle')}
             aria-label={host.tr('chat:transcript.jumpToBottomAria')}
-            className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-fg-1/90 hover:bg-fg-1 text-white rounded-full shadow-lg px-3 py-1.5 text-xs flex items-center gap-2 transition-opacity backdrop-blur-sm border border-white/10"
+            className="absolute bottom-6 left-1/2 -translate-x-1/2 z-10 bg-fg-1/90 hover:bg-fg-1 text-white rounded-full shadow-lg px-3 py-1.5 text-xs flex items-center gap-2 transition-opacity backdrop-blur-sm border border-white/10"
           >
             <span>{host.tr('chat:transcript.newMessagesPill')}</span>
           </button>
