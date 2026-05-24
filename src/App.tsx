@@ -3397,6 +3397,8 @@ function AssistantBubbleImpl({
   findRegex,
   findOpts,
   findActiveMatch,
+  onQuote,
+  onContextMenu,
 }: {
   message: ChatMessage
   // Compiled search regex + opts drive the in-bubble rehype plugin that
@@ -3407,7 +3409,17 @@ function AssistantBubbleImpl({
   findRegex?: RegExp | null
   findOpts?: FindOpts
   findActiveMatch?: FindMatch | null
+  // Quote-reply hooks (see _plans/2026-05-24-quote-reply.md). onQuote
+  // fires when the user clicks the hover "Quote" button on the bubble;
+  // onContextMenu fires on right-click so the parent can show a menu
+  // that includes a "Reply with quote" item. Both pass the captured
+  // text (selection if non-empty inside this bubble, else full message
+  // text) to the parent. Optional so the bubble still renders fine in
+  // places that don't wire quote-reply (e.g. preview snippets).
+  onQuote?: (messageId: string, text: string) => void
+  onContextMenu?: (e: React.MouseEvent, message: ChatMessage) => void
 }) {
+  const { t: trChat } = useTranslation('chat')
   // Per-line direction is handled by the markdown component handlers
   // below (p, li, blockquote each call detectDir on their own content),
   // so the bubble itself stays `dir="auto"` and gets no global textAlign
@@ -3434,6 +3446,19 @@ function AssistantBubbleImpl({
           }),
         ]
       : undefined
+  // Quote-reply trigger: capture either the user's text selection (if
+  // it sits inside this bubble and is non-empty) or the whole message
+  // text as a fallback. Fired from BOTH the hover "Quote" button and
+  // the right-click context menu so the two paths stay in sync.
+  // See _plans/2026-05-24-quote-reply.md.
+  const captureQuote = (): string => {
+    const sel = typeof window !== 'undefined' ? window.getSelection() : null
+    if (sel && !sel.isCollapsed) {
+      const selText = sel.toString().trim()
+      if (selText) return selText
+    }
+    return message.text
+  }
   return (
     <div dir="auto" className="flex justify-end">
       <div
@@ -3444,8 +3469,50 @@ function AssistantBubbleImpl({
         aria-live="polite"
         aria-atomic="false"
         role="article"
-        className="glyph-chat-bubble max-w-2xl rounded-2xl px-4 py-3 bg-surface-0 text-fg-1 border border-default shadow-sm"
+        onContextMenu={
+          onContextMenu
+            ? (e) => {
+                e.preventDefault()
+                onContextMenu(e, message)
+              }
+            : undefined
+        }
+        className="glyph-chat-bubble relative group max-w-2xl rounded-2xl px-4 py-3 bg-surface-0 text-fg-1 border border-default shadow-sm"
       >
+        {onQuote && (
+          // Hover-revealed "Quote" button (top-end of the bubble).
+          // Faint at rest, full opacity on hover/focus — same opacity
+          // treatment as the code-block copy button so the two
+          // affordances feel like one family.
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              e.preventDefault()
+              onQuote(message.id, captureQuote())
+            }}
+            title={trChat('quote.button')}
+            aria-label={trChat('quote.button')}
+            className="absolute top-2 end-2 inline-flex items-center justify-center w-7 h-7 rounded-md border border-bg-3 bg-surface-1/85 text-fg-2 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-surface-1 hover:text-fg-1 transition focus:outline-none focus:ring-2 focus:ring-amber-300"
+          >
+            <svg
+              aria-hidden
+              viewBox="0 0 16 16"
+              className="w-3.5 h-3.5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              {/* Compact "↩" quote-reply glyph: an arrow doubling
+                  back onto a short line, evocative of WhatsApp's
+                  swipe-to-reply icon. */}
+              <path d="M9 3 L4 8 L9 13" />
+              <path d="M4 8 H12" />
+            </svg>
+          </button>
+        )}
         <ReactMarkdown
           remarkPlugins={[remarkGfm]}
           rehypePlugins={rehypePlugins}
@@ -7852,6 +7919,8 @@ function ChatBubble({
   findActiveMatch,
   findRegex,
   findOpts,
+  onQuote,
+  onAssistantContextMenu,
 }: {
   message: ChatMessage
   // Phase 1 (harness coverage v0.1): the session uid is required so interactive
@@ -7869,6 +7938,10 @@ function ChatBubble({
   findActiveMatch?: FindMatch | null
   findRegex?: RegExp | null
   findOpts?: FindOpts
+  // Quote-reply hooks forwarded to AssistantBubble. Non-assistant
+  // roles ignore them. See _plans/2026-05-24-quote-reply.md.
+  onQuote?: (messageId: string, text: string) => void
+  onAssistantContextMenu?: (e: React.MouseEvent, message: ChatMessage) => void
 }) {
   if (message.role === 'thinking')
     return (
@@ -7925,6 +7998,8 @@ function ChatBubble({
       findRegex={findRegex}
       findOpts={findOpts}
       findActiveMatch={findActiveMatch}
+      onQuote={onQuote}
+      onContextMenu={onAssistantContextMenu}
     />
   )
 }
@@ -13390,6 +13465,33 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
                 }
                 findRegex={host.findOpen ? host.findPattern.regex : null}
                 findOpts={host.findOpen ? host.findOpts : undefined}
+                onQuote={(messageId, text) =>
+                  host.handleSetQuote(pane.uid, messageId, text)
+                }
+                onAssistantContextMenu={(e, msg) => {
+                  // Capture the snippet at click time (selection if
+                  // any, else full text) and offer it as the menu's
+                  // one action. Computing here (not in the bubble)
+                  // keeps the bubble component independent of the
+                  // host's setSessions identity. See _plans/2026-05-
+                  // 24-quote-reply.md.
+                  const sel = window.getSelection()
+                  const selText =
+                    sel && !sel.isCollapsed ? sel.toString().trim() : ''
+                  const quoteText = selText || msg.text
+                  host.openContextMenu(
+                    e,
+                    [
+                      {
+                        id: 'reply-with-quote',
+                        label: host.tr('chat:quote.contextMenu'),
+                        action: () =>
+                          host.handleSetQuote(pane.uid, msg.id, quoteText),
+                      },
+                    ],
+                    'assistant-bubble'
+                  )
+                }}
               />
             ))}
             {/* In-chat "Claude is thinking…" indicator. Shown only when the

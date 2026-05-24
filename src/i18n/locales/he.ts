@@ -302,6 +302,7 @@ const he = {
       button: 'צטט',
       cardHeader: 'מגיב ל-Claude',
       dismiss: 'בטל ציטוט',
+      contextMenu: 'הגב עם ציטוט',
     },
     queue: {
       one: 'הודעה אחת בתור - תישלח כשהתשובה הנוכחית תסתיים',

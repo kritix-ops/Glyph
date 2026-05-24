@@ -285,6 +285,7 @@ const en: HeResources = {
       button: 'Quote',
       cardHeader: 'Replying to Claude',
       dismiss: 'Dismiss quote',
+      contextMenu: 'Reply with quote',
     },
     queue: {
       one: 'One message in queue - will be sent when the current response finishes',
