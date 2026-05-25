@@ -128,6 +128,16 @@ const he = {
       duplicateSession: 'שכפל שיחה',
       // סיומת לכותרת של שיחה משוכפלת, למשל "שיחה 3 (עותק)".
       duplicateSuffix: 'עותק',
+      // _plans/2026-05-25-per-tab-github-repo-pin.md. פריטי תפריט
+      // לקליק ימני על טאב — הצמדה, שינוי, ביטול, פתיחה ב‑GitHub.
+      pinRepo: 'הצמד מאגר GitHub…',
+      changePinnedRepo: 'שנה מאגר מוצמד…',
+      unpinRepo: 'בטל הצמדה',
+      unpinConfirm: 'לבטל את ההצמדה של "{{repo}}" מהטאב הזה?',
+      openOnGithub: 'פתח את {{repo}} ב‑GitHub',
+      // טולטיפ על גוף הצ׳יפ עצמו (אינפורמטיבי, קליק עליו בוחר את הטאב).
+      // נפרד מ‑openOnGithub שהוא על אייקון ה‑↗.
+      pinnedRepo: 'מוצמד ל‑{{repo}}',
       setTabWorkspace: 'הגדר סביבת עבודה לטאב הזה…',
       setTabWorkspaceWithCurrent: 'סביבת עבודה: {{name}} (שינוי…)',
       closeOthers: 'סגור שיחות אחרות',
@@ -226,6 +236,8 @@ const he = {
       resumeEmpty: '/resume: עדיין אין שיחות סגורות בארכיון.\n\nשיחות נארכבות אוטומטית כשסוגרים טאב שיש לו היסטוריה של claude.\nסגור את הטאב הנוכחי אחרי שהשיחה התקדמה, ואז /resume יראה אותה כאן.',
       resumeReplayed: '↻ שיחה משוחזרת. ההודעה הבאה תמשיך מהנקודה הזו (--resume {{shortId}}).',
       resumeClaudeNative: '↻ ממשיכים סשן של claude ({{shortId}}).\n\nGlyph לא ראה את ההודעות הקודמות, אז הן לא יוצגו כאן.\nאבל claude זוכר את ההקשר - שלח הודעה ותראה שהיא בונה על מה שכבר נאמר.',
+      forkReplayed: '✦ נפתחה שיחה חדשה מתוך {{shortId}}. הסיכום נשלח כהודעה הראשונה; שלח את ההודעה הבאה שלך כדי להמשיך בסשן הנקי.',
+      branchReplayed: '↪ נוצר ענף מתוך {{shortId}}. ההודעה הבאה תייצר session ID חדש; הסשן המקורי נשאר כפי שהיה.',
       agentCreated: '✓ סוכן חדש נוצר: {{path}}\n\nclaude טוען סוכנים בתחילת השיחה. כדי שהסוכן החדש יופיע בפלטה, התחל שיחה חדשה (טאב חדש) או הרץ /clear בטאב הנוכחי.',
     },
     sidebar: {
@@ -258,6 +270,22 @@ const he = {
       openItemAria: 'פתח את "{{title}}"',
       unreadAria: 'לא נקראה',
     },
+    // _plans/2026-05-26-todos.md PR3. סקציית משימות בסרגל הצדדי.
+    // מוסתרת כשלסשן הפעיל אין משימות. סמל הסטטוס מתחלף בלחיצה
+    // (pending → in_progress → completed → pending); סטטוס failed
+    // מוגדר רק על-ידי המודל.
+    tasks: {
+      title: 'משימות',
+      addPlaceholder: 'הוסף משימה',
+      addSave: 'הוסף',
+      deleteTitle: 'מחק משימה',
+      deleteAria: 'מחק משימה',
+      toggleStatusTitle: 'לחץ לקידום הסטטוס',
+      toggleStatusAria: 'החלף סטטוס (הסטטוס הנוכחי {{status}})',
+      clearAll: 'נקה',
+      clearAllTitle: 'נקה את כל המשימות',
+      clearAllAria: 'נקה את כל המשימות',
+    },
   },
 
   chat: {
@@ -267,6 +295,16 @@ const he = {
     empty: {
       title: 'שלום! זוהי שיחה חדשה.',
       body: 'כתוב הודעה, הדבק תמונה, או צרף קובץ עם 📎. אפשר גם ללחוץ על קובץ בסרגל הצד כדי להוסיף אותו להודעה.',
+    },
+    // _plans/2026-05-25-per-tab-github-repo-pin.md. מוצג בגוף המסך הריק
+    // כש‑Glyph מזהה origin של GitHub בתיקיית העבודה של הטאב ועדיין אין
+    // הצמדה.
+    autoBindPill: {
+      message:
+        'התיקייה הזו היא עותק של מאגר GitHub "{{repo}}". להצמיד אותו לטאב?',
+      pin: 'הצמד',
+      notNow: 'לא עכשיו',
+      dontAsk: 'אל תשאל יותר על התיקייה הזו',
     },
     workspaceBand: {
       empty: 'בחר סביבת עבודה…',
@@ -306,6 +344,30 @@ const he = {
       cardHeader: 'מגיב ל-Claude',
       dismiss: 'בטל ציטוט',
       contextMenu: 'הגב עם ציטוט',
+      // מופיע על כרטיס הציטוט כשבועת המקור הוסתרה דרך
+      // _plans/2026-05-24-hide-bubbles.md. הציטוט עצמו תקין (נלכד
+      // ברגע הציטוט) — רק שאי-אפשר לאתר אותו בתמלול.
+      sourceHidden: 'המקור הוסתר',
+    },
+    // הסתרת בועות (_plans/2026-05-24-hide-bubbles.md). הסתרה קוסמטית
+    // בלבד — Claude עדיין רואה את ההודעה בעת --resume.
+    hide: {
+      hideMessage: 'הסתר הודעה',
+      hideExchange: 'הסתר התכתבות',
+      toastHidden: 'ההודעה הוסתרה',
+      toastHiddenExchange: 'ההתכתבות הוסתרה',
+      toastHiddenMany: '{{count}} פריטים הוסתרו',
+      toastUndo: 'בטל',
+      // Gap pill rendered in the scrollback where consecutive bubbles
+      // are hidden. Click "הצג" expands the run back into visible
+      // bubbles. Hebrew plural follows i18next _one/_other.
+      gapPill_one: 'פריט אחד מוסתר — הצג',
+      gapPill_other: '{{count}} פריטים מוסתרים — הצג',
+      // Optional confirm modal (chat.hide.confirmFirst). Body is the
+      // honest cosmetic-only disclosure (rule 12, rule 13).
+      confirmTitle: 'להסתיר מההצגה?',
+      hideFootnote:
+        'מוסתר רק מהמראה שלך. Claude עדיין רואה את ההודעה בעת המשך שיחה.',
     },
     queue: {
       one: 'הודעה אחת בתור - תישלח כשהתשובה הנוכחית תסתיים',
@@ -369,6 +431,26 @@ const he = {
       sendNowTitle: 'עצור את התשובה הנוכחית ושלח הודעה זו עכשיו',
       removeFromQueue: 'הסר מהתור',
       attachmentRemoveAria: 'הסר קובץ מצורף',
+      attachmentOpenAria: 'פתח תצוגה מקדימה של הקובץ המצורף',
+    },
+    // _plans/2026-05-26-bubble-timestamps.md. תוויות מפריד יום בין
+    // בועות. עיצוב השעה עצמו נשען על Intl.DateTimeFormat לפי הלוקאל
+    // של הדפדפן — אין כאן מחרוזות זמן.
+    timestamps: {
+      today: 'היום',
+      yesterday: 'אתמול',
+    },
+    // _plans/2026-05-26-attachment-preview.md. מודאל שנפתח בלחיצה על
+    // תמונה/וידאו מצורפים. סוגי קבצים אחרים נפתחים ישירות באפליקציית
+    // ברירת המחדל של מערכת ההפעלה.
+    attachmentLightbox: {
+      dialogLabel: 'תצוגה מקדימה של קובץ מצורף',
+      closeAria: 'סגור תצוגה מקדימה',
+      closeTitle: 'סגור (Esc)',
+      prev: 'הקובץ הקודם (→)',
+      next: 'הקובץ הבא (←)',
+      openExternal: 'פתח באפליקציית ברירת המחדל',
+      previewFailed: 'לא ניתן להציג תצוגה מקדימה של הקובץ הזה.',
     },
     // ThinkingBubble: extended-thinking summary + redacted variant.
     thinking: {
@@ -486,6 +568,43 @@ const he = {
       },
       message: '{{window}}{{usage}} — מתאפס בעוד {{countdown}}',
     },
+    // _plans/2026-05-25-lint-autosetup.md: באנר מעל ה-Composer
+    // כשהפרויקט הפעיל הוא פרויקט JS/TS בלי ESLint מותקן. כיבוי הביקורת
+    // לאחר עריכת קוד הוא ההשפעה הישירה — בלי הבאנר היה צריך להתקין ESLint ידנית.
+    lintSetupBanner: {
+      title: 'ESLint לא מותקן בפרויקט הזה',
+      body: 'בלי ESLint, ביקורת קוד אוטומטית בסוף עריכה נדחית בשקט. רוצה להתקין?',
+      bodyWithSuggested:
+        'בלי ESLint, ביקורת קוד אוטומטית בסוף עריכה נדחית בשקט. המלצה: {{preset}} עם {{manager}}.',
+      setupButton: 'הגדר עכשיו',
+      dismissProjectButton: 'לא בפרויקט הזה',
+      dismissSessionAria: 'הסתר עד להפעלה הבאה',
+      // Expand state — confirm panel.
+      confirmHeading: 'מה ש-Glyph יריץ',
+      presetLabel: 'תצורה',
+      managerLabel: 'מנהל חבילות',
+      commandLabel: 'פקודה',
+      packagesLabel: 'חבילות',
+      configPreviewLabel: 'תוכן eslint.config.js',
+      addLintScriptLabel: 'הוסף גם "lint": "eslint ." ל-package.json',
+      runButton: 'הרץ עכשיו',
+      backButton: 'חזור',
+      conflictWarning:
+        'package.json מצמיד את מנהל החבילות ל-{{pinned}} אבל ה-lockfile מצביע על {{detected}}. בחירה שגויה תיצור lockfile שני. וודא ידנית לפני שתמשיך.',
+      // Running state.
+      runningLabel: 'מתקין… {{packages}}',
+      // Result states.
+      successTitle: 'ESLint הותקן',
+      successBody: 'העריכה הבאה תיבדק. הוספנו גם npm run lint.',
+      successBodyNoScript: 'העריכה הבאה תיבדק.',
+      failureTitle: 'ההתקנה נכשלה',
+      failureBodyNoCode: 'הקוד הקצה לא הסתיים תקין.',
+      failureShowOutput: 'הצג פלט מלא',
+      failureHideOutput: 'הסתר פלט',
+      retryButton: 'נסה שוב',
+      // Generic.
+      dismissAria: 'סגור',
+    },
   },
 
   settings: {
@@ -500,13 +619,20 @@ const he = {
       typography: { label: 'טיפוגרפיה', hint: 'פונטים, גודל טקסט, ריווח שורה' },
       layout: { label: 'פריסה וצפיפות', hint: 'מרווחים בין הודעות, גובה תיבת הכתיבה' },
       composer: { label: 'תיבת כתיבה', hint: 'Enter לשליחה או לשורה חדשה' },
+      // _plans/2026-05-24-hide-bubbles.md Phase 7: קטגוריה חדשה לתנהגות תמלול ההודעות.
+      chat: { label: 'תמלול הצ׳אט', hint: 'הסתרת הודעות, ביטול, גימוד מסך' },
       defaults: { label: 'ברירות מחדל לסשנים חדשים', hint: 'מודל, מצב הרשאות, רמת חשיבה' },
       codeViewer: { label: 'צפייה בקוד', hint: 'ערכת נושא, מספרי שורות, ריווח טאב' },
       window: { label: 'חלון', hint: 'תמיד מעל, התנהגות בעת הפעלה' },
       keybindings: { label: 'מקשי קיצור', hint: 'תצוגה בלבד של קיצורי המקשים' },
       diagnostics: { label: 'אבחון', hint: 'מיקום הקובץ, איפוס, גרסת סכמה' },
       privacy: { label: 'פרטיות ועדכונים', hint: 'עדכונים אוטומטיים, דיווחי קריסה, שימוש אנונימי' },
+      // _plans/2026-05-25-claude-code-config-ui.md — קטגוריה חדשה
+      // לעריכת הקובץ settings.json שכל סשן ב-Glyph באמת קורא.
+      claudeConfig: { label: 'תצורת Claude Code', hint: 'הרשאות, apiKeyHelper, Hooks לפי חשבון' },
       claudeCoverage: { label: 'כיסוי Claude', hint: 'תכונות ניסיוניות של פענוח אירועי stream-json' },
+      // _plans/2026-05-25-lint-autosetup.md — קטגוריה חדשה לכלי ביקורת קוד.
+      codeReview: { label: 'כלי ביקורת קוד', hint: 'זיהוי אוטומטי של ESLint חסר והצעת התקנה' },
       accounts: { label: 'חשבונות', hint: 'ניהול כמה חשבונות Claude בו-זמנית' },
       github: { label: 'GitHub', hint: 'התחברות, היקפי הרשאות, ושיוך חשבון לסשנים' },
       developer: { label: 'כלי מפתח', hint: 'ממשקי אבחון. כבויים כברירת מחדל.' },
@@ -604,6 +730,103 @@ const he = {
         report: 'דווח על הקריסה',
         reporting: 'פותח…',
       },
+      legacyGlobalHeading: 'שיחות טרמינל ישנות',
+      legacyGlobalToggle: 'הצג שיחות שלפני Glyph בסרגל הצד',
+      legacyGlobalToggleHint:
+        'כבוי כברירת מחדל. כשמופעל, שיחות מהתיקייה ~/.claude/projects/ (אלו שפתחת בטרמינל לפני שעברת ל-Glyph) יופיעו בסרגל הימני וניתן יהיה להמשיך אותן בתוך האפליקציה. המשך של שיחה כזו מריץ את claude בלי לקבע את החשבון שבחרת — הוא קורא ישירות מ-~/.claude/.credentials.json, בדיוק כמו ה-claude שבטרמינל. זו ויתור מודע על בידוד החשבון; הפעל רק אם באמת חשובה לך גישה מתוך Glyph לשיחות הישנות.',
+      legacyGlobalConsent: {
+        title: 'להציג שיחות טרמינל שלפני Glyph?',
+        body1:
+          'Glyph מצא שיחות ב-~/.claude/projects/ שקודמות לבידוד החשבונות שלו. כדי להמשיך אותן בתוך האפליקציה, Glyph מריץ את claude בלי לקבע את החשבון שבחרת — תוך שימוש ב-~/.claude/.credentials.json, אותו אישור הזדהות שה-claude שבטרמינל משתמש בו.',
+        body2:
+          'יכול להיות שהאישור הזה לא מתאים לחשבון שבחרת בלשונית. השיחה תעבוד, אבל היא עוקפת את בידוד החשבון שמגן על כל שאר ההרצות של Glyph.',
+        body3:
+          'מומלץ רק אם באמת חשובה לך גישה מתוך Glyph להיסטוריה שלפני Glyph. תמיד אפשר לכבות שוב מאותו מקום.',
+        cancel: 'ביטול',
+        confirm: 'הצג שיחות ישנות',
+      },
+    },
+    // _plans/2026-05-25-claude-code-config-ui.md — עריכת קובץ
+    // settings.json הספציפי לחשבון. הקובץ הזה (accounts/<uuid>/settings.json)
+    // הוא הקובץ ש-Glyph באמת מעביר ל-claude עם --settings בכל הפעלה
+    // (lib.rs:5007); הגרסה הגלובלית ~/.claude/settings.json לא נקראת
+    // כלל בתוך Glyph בגלל בידוד Phase 0.6.
+    claudeConfigSection: {
+      title: 'תצורת Claude Code',
+      subtitle:
+        'עריכת קובץ ההגדרות שגרסת ה-claude של Glyph באמת קוראת לחשבון הפעיל. שינויים כאן משפיעים על הסשנים של Glyph באותו חשבון בלבד; חשבונות אחרים לא מושפעים. תכונות גלובליות (Skills, Agents) יגיעו ב-PR נפרד.',
+      tabsAria: 'תתי-קטגוריות של תצורת Claude Code',
+      tabs: {
+        permissions: 'הרשאות',
+        apiKeyHelper: 'מפתח API',
+      },
+      accountsError: 'טעינת רשימת החשבונות נכשלה',
+      noAccountsTitle: 'אין עדיין חשבון Claude מוגדר',
+      noAccountsBody:
+        'עבור לקטגוריית "חשבונות" כדי להוסיף חשבון Claude. הרשאות ו-apiKeyHelper נשמרים לקובץ settings.json הפרטי של כל חשבון, כך שצריך לפחות חשבון אחד.',
+      accountLabel: 'חשבון:',
+      accountScopeHint: 'שינויים כאן חלים רק על החשבון הזה.',
+      revert: 'בטל שינויים',
+      permissions: {
+        errorTitle: 'טעינה או שמירה של ההרשאות נכשלה',
+        fileWillBeCreated:
+          'לא קיים עדיין קובץ settings.json לחשבון הזה. שמירה ראשונה תיצור אותו.',
+        list: {
+          allow: {
+            label: 'מותר תמיד',
+            hint: 'כללים שמאשרים את הכלי אוטומטית. לדוגמה: Bash(npm run lint), WebFetch, Read(~/.zshrc).',
+          },
+          deny: {
+            label: 'אסור תמיד',
+            hint: 'כללים שחוסמים את הכלי בלי לשאול. לדוגמה: Read(./.env), Bash(curl *).',
+          },
+          ask: {
+            label: 'שאל לפני',
+            hint: 'מאלץ אישור גם אם הכלי בדרך כלל מאושר.',
+          },
+        },
+        emptyList: 'אין כללים. לחץ "+ הוסף כלל" כדי להתחיל.',
+        rulePlaceholder: 'Bash(...), Read(...), WebFetch, mcp__server__tool',
+        removeRuleAria: 'הסר כלל',
+        addRule: '+ הוסף כלל',
+        advancedTitle: 'מתקדם',
+        defaultMode: 'מצב הרשאות ברירת מחדל:',
+        defaultModeUnset: 'ללא (השתמש בברירת המחדל של claude)',
+        disableBypass: 'נטרל את מצב "עקוף הרשאות"',
+        disableBypassHint:
+          'כש-מסומן, claude לא יקבל את הפלאג bypassPermissions גם אם הוא יבקש אותו. שכבת הגנה נוספת לסשנים שבהם אתה לא רוצה לאפשר עקיפה אוטומטית.',
+        disableAuto: 'נטרל את מצב Auto',
+        disableAutoHint:
+          'כש-מסומן, claude לא ירוץ במצב auto לסשנים של החשבון הזה. שמור את ההחלטה במצב default/plan/acceptEdits.',
+        additionalDirsTitle: 'תיקיות עבודה נוספות',
+        additionalDirsHint:
+          'תיקיות שיוחשבו כחלק ממרחב העבודה של claude בנוסף לתיקייה הפעילה. נתיבים מוחלטים בלבד.',
+        dirPlaceholder: '/absolute/path/to/dir',
+        addDir: '+ הוסף תיקייה',
+      },
+      apiKeyHelper: {
+        title: 'apiKeyHelper',
+        hint: 'נתיב לסקריפט שמדפיס מפתח API של Anthropic ל-stdout. claude מריץ אותו בכל פעם שצריך מפתח. אם לא מוגדר, claude נופל ל-ANTHROPIC_API_KEY של הסביבה.',
+        placeholder: 'C:\\Users\\you\\.claude\\bin\\get-api-key.cmd',
+        browse: 'בחר…',
+        browseTitle: 'בחר סקריפט apiKeyHelper',
+        emptyMeans: 'שדה ריק = השדה יוסר מ-settings.json וגרסת ה-claude שלך תחזור לברירת המחדל (משתנה הסביבה).',
+        errorTitle: 'הפעולה נכשלה',
+        runTitle: 'הרץ עכשיו (אבחון)',
+        runHint:
+          'מריץ את הסקריפט פעם אחת ומציג את הפלט. עוזר לוודא שהסקריפט עובד לפני שהסשן הבא יתחיל. הפלט מוסתר כברירת מחדל; לחץ והחזק כדי לחשוף.',
+        runNow: 'הרץ עכשיו',
+        running: 'רץ…',
+        saveFirst: 'שמור את הנתיב לפני שמריצים.',
+        exitCode: 'קוד יציאה',
+        took: 'זמן',
+        timedOut: '⚠ פג זמן',
+        stdout: 'stdout',
+        stdoutEmpty: '(ריק)',
+        stderr: 'stderr',
+        holdToReveal: 'לחץ והחזק כדי לחשוף',
+        revealing: 'מוצג',
+      },
     },
     // Phase 3 of _plans/2026-05-20-claude-harness-coverage-infrastructure.md —
     // experimental opt-in to the new stream-json dispatcher in
@@ -656,6 +879,10 @@ const he = {
       versionMismatchWarn: 'אזהרה על אי-תאימות גרסה',
       versionMismatchWarnHint:
         'מציג הודעה בשיחה הראשונה אחרי הפעלה כש-Claude CLI לא תואם לגרסה ש-Glyph נבחן מולה. ההודעה מופיעה פעם אחת בלבד עד ההפעלה הבאה.',
+      // 2026-05-24: load global CLAUDE.md (~/.claude/CLAUDE.md + rules/*.md).
+      loadUserMemory: 'טען CLAUDE.md גלובלי',
+      loadUserMemoryHint:
+        'קורא את ~/.claude/CLAUDE.md (וגם ייבוא @ וגם קבצי *.md בתוך ~/.claude/rules/) ומוסיף את הטקסט המאוחד לפרומפט המערכת של כל הפעלה של Claude. דלוק כברירת מחדל — תואם להתנהגות של ה-CLI בטרמינל. כבה אם תרצה ש-Glyph יתעלם מהכללים האישיים הגלובליים שלך. נדרשת הפעלה מחדש של Glyph.',
       // v0.2 #3: hook events toggle.
       includeHookEvents: 'הצג אירועי hooks של Claude',
       includeHookEventsHint:
@@ -671,6 +898,21 @@ const he = {
       fixtureCaptureEnabled: 'שמור פלט מלא של שיחות לדיסק (דיבאג)',
       fixtureCaptureEnabledHint:
         'כותב כל שורת stream-json של Claude לקובץ .jsonl תחת app-local-data/glyph/fixtures/. שימושי לאיסוף fixtures לבדיקות. הקבצים גדלים מהר (~1MB לדקה) ומכילים את כל מה ש-Claude רואה ופולט. כבוי כברירת מחדל. נקה את התיקייה תקופתית.',
+      forkHeading: 'Fork: פתיחת שיחה חדשה עם סיכום',
+      forkSubtitle:
+        'שולט בכפתור Fork בחלון /resume. Fork מבקש מClaude לסכם שיחה קודמת, ואז פותח טאב חדש עם הסיכום כהודעה הראשונה. משתמש באותו מנוי Claude Code שהשיחות הרגילות שלך משתמשות בו. אין עלות צד-שלישי נוספת, אבל כל fork צורך טוקנים לסיכום מחשבון המקור.',
+      forkSummaryModel: 'מודל לסיכום',
+      forkSummaryModelHint:
+        'המודל שמייצר את סיכום ההעברה. השאר ריק כדי להשתמש בברירת המחדל של חשבון המקור. בחר מודל מהיר (למשל claude-haiku) ל-fork מהיר יותר במחיר של איכות סיכום.',
+      forkTimeoutSeconds: 'Timeout לסיכום (שניות)',
+      forkTimeoutSecondsHint:
+        'כמה זמן לחכות לסיכום לפני שמוותרים. ברירת מחדל 60. ה-backend מצמצם לטווח [5, 600]. הגדל לשיחות ארוכות במיוחד; הקטן כדי לזהות תקיעות מהר יותר.',
+      forkPromptTemplateSummary: 'מתקדם: התאמה אישית של פרומפט הסיכום',
+      forkPromptTemplateHint:
+        'הפרומפט המדויק שנשלח ל-Claude של שיחת המקור בעת יצירת הסיכום. השאר ריק כדי להשתמש בברירת המחדל המובנית (מבנה 5 חלקים, עד 400 מילים, תזכורת לא לחשוף סודות). פרומפט גרוע מייצר סיכום גרוע — שנה בזהירות.',
+      forkPromptTemplatePlaceholder:
+        '(ריק = השתמש בפרומפט ברירת המחדל המובנה)',
+      forkPromptTemplateReset: 'אפס לפרומפט ברירת המחדל',
       // v0.2 #4: manual changelog probe.
       changelogHeading: 'מה חדש ב-Claude (בדיקה ידנית)',
       changelogIntro:
@@ -680,6 +922,44 @@ const he = {
       changelogError: 'הבדיקה נכשלה: {{error}}',
       changelogEmpty: 'לא נמצאו כותרות. המבנה של הדף אולי השתנה.',
       changelogResultsHeading: 'כותרות שנמצאו ({{count}})',
+    },
+    // _plans/2026-05-25-lint-autosetup.md: בקרות לפיצ׳ר ה-auto-setup
+    // של ESLint. ברירת מחדל: דלוק. רשימת פרויקטים מודחקים נטענת לפי
+    // דרישה ומציגה את הפרויקטים שהמשתמש בחר לא להופיע בהם.
+    codeReviewSection: {
+      title: 'כלי ביקורת קוד',
+      subtitle:
+        'בלי ESLint, ביקורות קוד אוטומטיות לאחר עריכה נדחות בשקט. Glyph יכול לזהות פרויקט בלי ESLint ולהציע התקנה. ההתקנה רצה בפרויקט שלך עם מנהל החבילות שלך — Glyph לא מצרף ESLint משלו.',
+      autoSetupEnabled: 'זהה ESLint חסר והצע התקנה',
+      autoSetupEnabledHint:
+        'כשנפתחת שיחה בפרויקט שאין בו eslint.config.* או .eslintrc*, וגם אין eslint ב-package.json — Glyph יציג באנר קטן עם כפתור הגדרה. ההתקנה היא פר-פרויקט; Glyph לא נוגע בקבצי המערכת.',
+      previewConfig: 'הצג פקודה וקובץ הגדרות לפני התקנה',
+      previewConfigHint:
+        'מציג את הפקודה המדויקת ואת תוכן eslint.config.js בפאנל אישור לפני שמשהו רץ. כיבוי = זרימה שקטה יותר (רק הפקודה מוצגת, בלי תצוגה מקדימה של הקובץ).',
+      suppressedHeading: 'פרויקטים שדחית',
+      suppressedEmpty: 'עוד לא דחית הצעה לאף פרויקט.',
+      suppressedRemoveButton: 'הצג שוב',
+      suppressedRemoveTitle: 'הסר את הפרויקט מרשימת ההדחקה — הבאנר יחזור בשיחה הבאה כאן',
+      diagnosticsHeading: 'אבחון',
+      diagnosticsLastDetect: 'זיהוי אחרון',
+      diagnosticsNever: 'לא היה עדיין',
+    },
+    // _plans/2026-05-25-per-tab-github-repo-pin.md. שלושה מתגים
+    // לבקרת חוויית ההצמדה של כל טאב למאגר GitHub. מוצג בראש קטגוריית
+    // GitHub, מעל ניהול החשבונות.
+    githubBehaviorSection: {
+      title: 'שיוך טאב למאגר GitHub',
+      subtitle:
+        'Glyph זוכר לאיזה מאגר GitHub כל טאב מוצמד. Claude רואה את המאגר המוצמד בהוראת המערכת, כך שהמודל מפסיק לשאול באמצע השיחה; ה‑workbench מצמצם את התחום אליו; ושבב קטן בטאב מציג אותו. אפשר לבטל בנפרד את הזיהוי האוטומטי, את ההוראה למודל ואת השבב.',
+      autoBindFromCwd: 'הצע מאגר כשהטאב פותח תיקיית עבודה של מאגר GitHub',
+      autoBindFromCwdHint:
+        'כשתיקיית העבודה של הטאב היא עותק של מאגר GitHub, Glyph מציע פסיק להצמדה בלחיצה אחת. בכל מקרה אפשר תמיד להצמיד ידנית מתפריט הקליק הימני. כבוי = ללא הצעות אוטומטיות; הצמדה ידנית בלבד.',
+      injectRepoInSystemPrompt: 'הוסף ל‑Claude את שם המאגר המוצמד',
+      injectRepoInSystemPromptHint:
+        'מוסיף שורה אחת להוראת המערכת ובה שם המאגר המוצמד, כדי שהמודל ישתמש בו בלי לשאול. כבוי = המודל יצטרך לשאול, כמו לפני שתכונת ההצמדה הוצגה.',
+      showPinnedChipInTab: 'הצג שבב מאגר בטאבים מוצמדים',
+      showPinnedChipInTabHint:
+        'מציג שבב קטן עם owner/repo אחרי כותרת הטאב כשמוגדרת הצמדה. לחיצה על השבב פותחת את המאגר ב‑github.com. כבוי מסתיר את השבב; ההצמדה ממשיכה לעבוד מתחת לפני השטח.',
     },
     developerSection: {
       title: 'כלי מפתח',
@@ -756,6 +1036,7 @@ const he = {
       loading: 'טוען…',
       resetToDefault: 'החזר לברירת המחדל',
       reset: 'איפוס',
+      save: 'שמור',
     },
     fonts: {
       heebo: 'Heebo · עברית',
@@ -899,6 +1180,41 @@ const he = {
       submitOnEnterHint:
         'כאשר מופעל: Enter שולח, Shift+Enter שורה חדשה (כמו ב-Slack ו-Claude.ai). כאשר מבוטל: Shift+Enter שולח, Enter שורה חדשה.',
       soon: 'בקרוב: זיהוי כיוון אוטומטי (RTL), הדבקת תמונה כקובץ, גרירת קבצים.',
+    },
+    // _plans/2026-05-24-hide-bubbles.md Phase 7. הגדרות התנהגות
+    // התמלול: הסתרת בועות, חלון ביטול, גימוד מסך.
+    chatSection: {
+      title: 'תמלול הצ׳אט',
+      subtitle:
+        'התנהגות הצגת ההודעות: הסתרת בועות, חלון ביטול, גימוד מסך. הסתרה היא קוסמטית בלבד — Claude עדיין רואה את ההודעות בעת המשך שיחה.',
+      hideGroupTitle: 'הודעות מוסתרות',
+      confirmFirst: 'בקש אישור לפני הסתרה',
+      confirmFirstHint:
+        'מציג חלון אישור קטן לפני כל הסתרה. כבוי כברירת מחדל — להסתרה יש ביטול אוטומטי של 5 שניות, ואישור נוסף הוא חיכוך מיותר ברוב המקרים.',
+      undoSeconds: 'משך חלון ביטול (שניות)',
+      undoSecondsHint:
+        'כמה זמן נותר להחזיר הסתרה דרך טוסט "בטל". 0 = ללא טוסט; הסתרה מיידית, ההחזרה היחידה היא לחיצה על "הצג" בפס הפער.',
+      showHiddenCount: 'הצג סימון "מוסתרים" בפער',
+      showHiddenCountHint:
+        'מציג בפס דק בפער "N מוסתרים — הצג" במקום שהיו בועות. כבוי = הסתרות נעלמות לחלוטין; שחזור רק דרך הטוסט.',
+      includeToolCards: 'הסתר גם כרטיסי כלים מתחת להודעת Claude',
+      includeToolCardsHint:
+        'כאשר מסתירים הודעת Claude, גם כרטיסי הכלים שלה (Read, Edit, Bash...) שמתחתיה נסתרים. כבוי = רק בועת הטקסט נסתרת; כרטיסי הכלים נשארים גלויים (נראים מנותקים, במכוון).',
+      // _plans/2026-05-26-bubble-timestamps.md. חותמת HH:MM זעירה
+      // בפינת כל בועה, ופתקי תאריך צפים בין ימים.
+      timestampsGroupTitle: 'חותמות זמן',
+      tsEnabled: 'הצג שעה על כל בועה',
+      tsEnabledHint:
+        'חותמת HH:MM זעירה בפינה התחתונה של כל בועה. ריחוף על הבועה יראה את התאריך והשעה המלאים.',
+      tsDayDividers: 'מפרידי יום בין בועות',
+      tsDayDividersHint:
+        'פתקים צפים "היום", "אתמול" או תאריך מלא, המוצגים בין בועות כשהיום בלוח השנה משתנה.',
+      tsFormat: 'תבנית שעה',
+      tsFormatHint:
+        '"אוטומטי" לפי הלוקאל של המערכת (24 שעות ב‑he-IL, 12 שעות ב‑en-US וכו׳). בחירה ב‑12h או 24h תאלץ פורמט.',
+      tsFormatAuto: 'אוטומטי (לפי לוקאל)',
+      tsFormat12h: '12 שעות (3:42 PM)',
+      tsFormat24h: '24 שעות (15:42)',
     },
     defaultsSection: {
       title: 'ברירות מחדל לסשנים חדשים',
@@ -1218,8 +1534,34 @@ const he = {
         },
       },
     },
+    // _plans/2026-05-25-per-tab-github-repo-pin.md. בורר ההצמדה
+    // לאחר יצירה — לטאבים שלא נוצרו דרך השכפול הראשוני, או לשינוי
+    // הצמדה קיימת.
+    pinRepo: {
+      titleNew: 'הצמד מאגר GitHub ל‑"{{tab}}"',
+      titleChange: 'שנה את המאגר המוצמד של "{{tab}}"',
+      closeAria: 'סגור את בורר ההצמדה',
+      accountLabel: 'חשבון',
+      noAccounts: 'אין חשבונות מחוברים. פתח את הגדרות → GitHub כדי להוסיף.',
+      searchLabel: 'מצא מאגר',
+      searchPlaceholder: 'הקלד לסינון…',
+      reposLoading: 'טוען מאגרים…',
+      reposEmpty: 'לא נמצאו מאגרים לחשבון הזה.',
+      reposEmptyFiltered: 'אין מאגרים שמתאימים לסינון.',
+      privateBadge: 'פרטי',
+      pasteOwnerRepoLabel: 'או הדבק owner/repo',
+      pasteHint:
+        'הקלד שם שלא מופיע למעלה (פורקים, מאגרים פנימיים וכו׳). השם נבדק מול GitHub לפני ההצמדה.',
+      cancel: 'ביטול',
+      pin: 'הצמד לטאב',
+      validating: 'בודק…',
+      errorAccountsLoad: 'לא הצלחנו לטעון את חשבונות ה‑GitHub.',
+    },
     signIn: {
       title: 'התחברות ל-GitHub',
+      refreshTitle: 'רענון הרשאות עבור {{login}}',
+      refreshCompleted: 'ההרשאות עודכנו עבור {{login}} ✓',
+      refreshFailedHeader: 'רענון ההרשאות נכשל',
       closeAria: 'סגור חלון התחברות',
       intro: 'Glyph משתמש ב-gh CLI הרשמי כדי להתחבר. הדפדפן ייפתח על דף ההסכמה של GitHub, ואחרי שתאשר - Glyph יזהה את החיבור אוטומטית.',
       tokenLocationNote: 'הטוקן נשמר על ידי gh ב-Windows Credential Manager. Glyph לא מחזיק עותק. כשתפתח סשן שקשור לחשבון הזה, הטוקן יוזרק לתהליך claude כדי ש-git push ו-gh pr create יעבדו.',
@@ -1492,8 +1834,31 @@ const modals = {
     claudeNativeHeader: 'סשנים של claude (ללא היסטוריה ב-Glyph)',
     claudeNativeHint: 'סשנים שהתחלת מחוץ ל-Glyph. לחיצה תפתח טאב חדש שמשתמש ב--resume - claude יודע את ההקשר בצד שלו, אבל ההודעות הקודמות לא יוצגו ב-Glyph כי לא ראינו אותן.',
     claudeNativeLoading: 'טוען גם סשנים של claude…',
-    footer: 'בחירה תפתח טאב חדש - claude ימשיך את הסשן עם --resume.',
+    footer: 'Resume ממשיך את אותו הסשן. Fork פותח סשן נקי עם סיכום שClaude כותב. Branch שומר את כל ההקשר אבל יוצר session ID חדש.',
     previewEmpty: '(אין הודעות משתמש)',
+    forkButton: 'פתח עם סיכום',
+    forkButtonTitle: 'בקש מClaude לכתוב תקציר של הסשן הזה ופתח סשן חדש לגמרי בלי ההקשר הישן.',
+    forkBusy: 'מכין סיכום…',
+    forkError: 'יצירת הסיכום נכשלה: {{error}}',
+    forkRetry: 'נסה שוב',
+    branchButton: 'ענף חדש',
+    branchButtonTitle: 'פתח session ID חדש שיורש את כל ההקשר של הסשן הזה. הסשן המקורי נשאר שלם.',
+    branchDisabledTitle: 'אין session ID של claude לרשומה הזו, אז אי אפשר ליצור ענף.',
+  },
+  fork: {
+    title: '✦ סקור את סיכום ההעברה',
+    intro: 'Claude כתב את הסיכום הזה של הסשן המקורי. ערוך מה שתרצה, ואז שלח כהודעה הראשונה בסשן חדש.',
+    briefingLabel: 'סיכום העברה',
+    sendButton: 'שלח לסשן חדש',
+    sendHint: 'Ctrl+Enter',
+    copyButton: 'העתק ובטל',
+    regenerateButton: 'הפק מחדש',
+    regenerating: 'מפיק מחדש…',
+    cancelButton: 'ביטול',
+    closeAria: 'סגור',
+    copied: 'הועתק ללוח.',
+    durationFooter: 'הסיכום הופק תוך {{seconds}} שניות עם {{model}}.',
+    durationFooterDefaultModel: 'הסיכום הופק תוך {{seconds}} שניות.',
   },
   statusline: {
     closeText: 'סגור',

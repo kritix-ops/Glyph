@@ -129,6 +129,45 @@ import {
   parseRateLimitPayload,
   RateLimitBanner,
 } from './components/RateLimitBanner'
+// _plans/2026-05-25-lint-autosetup.md. Sits in the same vertical slot
+// as the rate-limit banner (above the composer). Self-hides when the
+// active project already has ESLint, isn't a JS project, was
+// suppressed, or the master setting is off.
+import { LintSetupBanner } from './components/LintSetupBanner'
+// _plans/2026-05-26-attachment-preview.md. Click-to-preview modal for
+// image/video attachments. Non-media kinds skip the modal and go to
+// the OS default app via the existing open_with_default_app command.
+// Context + hook live in a sibling file so the component file only
+// exports a component (Vite Fast Refresh requirement).
+import { AttachmentLightbox } from './components/AttachmentLightbox'
+import {
+  AttachmentLightboxContext,
+  useAttachmentLightbox,
+} from './components/AttachmentLightbox.context'
+// _plans/2026-05-26-todos.md — PR1 types + PR2 MCP merge + PR3 manual
+// CRUD + PR4 parser fallback. The model fires glyph_todo_set /
+// glyph_todo_update_status MCP tools (PR2); Glyph's mcp.rs emits
+// the matching Tauri events; the useEffect listener below routes
+// them into the right session's todoList via the pure helpers.
+// PR3's TasksSection (right sidebar) dispatches TodoActions to
+// `handleTodoAction` below. PR4 runs `parseTodosFromAssistantMessage`
+// inside the sdk:assistant handler so prose checklists surface even
+// when the model skips the MCP tool.
+import {
+  addTodo,
+  applyMcpStatusUpdate,
+  applyParserUpdate,
+  clearAll as clearAllTodos,
+  createEmptyList,
+  deleteTodo,
+  editContent,
+  mergeMcpUpdate,
+  parseTodosFromAssistantMessage,
+  updateStatus,
+  type GlyphTodoList,
+  type GlyphTodoStatus,
+} from './todoStore'
+import type { TodoAction } from './components/TasksSection'
 import {
   McpAuthCard,
   parseMcpAuthTool,
@@ -138,6 +177,9 @@ import { McpServerChips } from './components/McpServerChips'
 // Opened from the workspace context menu's "Start session from GitHub"
 // entry; surfaces a GitHubBinding for the new session we create here.
 import { NewSessionFromGitHubModal } from './components/NewSessionFromGitHubModal'
+// _plans/2026-05-25-per-tab-github-repo-pin.md. After-the-fact picker
+// for tabs that already exist (local-folder, /resume, split-pane).
+import { PinGitHubRepoModal } from './components/PinGitHubRepoModal'
 // _plans/2026-05-23-github-management.md Phase E: PRs / Issues /
 // Checks / Notifications workbench. Slide-over panel shown when the
 // active session has a github binding.
@@ -204,7 +246,7 @@ type Role = 'user' | 'assistant' | 'thinking' | 'tool' | 'notice' | 'diff' | 'sh
 export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'auto' | 'bypassPermissions'
 type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 
-interface Attachment {
+export interface Attachment {
   uid: string
   path: string        // absolute path on disk; what we pass to claude as @path
   name: string        // display name (filename)
@@ -258,6 +300,14 @@ interface TokenUsage {
 export interface ChatMessage {
   id: string
   role: Role
+  // Epoch ms when the bubble was created on this client. Stamped at every
+  // message creation site (user send, assistant stream open, tool start,
+  // notice push, diff/shell result, thinking delta). Optional purely for
+  // backwards compatibility with sessions persisted before 2026-05-26 —
+  // legacy bubbles render with no stamp and no tooltip (silent fallback,
+  // we deliberately don't invent a time). Plan:
+  // _plans/2026-05-26-bubble-timestamps.md.
+  ts?: number
   text: string
   cost?: number
   tokens?: TokenUsage
@@ -366,8 +416,31 @@ export interface Session {
   // picks a workspace inherit it via the module slot below.
   workspaceCwd?: string | null
   claudeSessionId: string | null
+  // _plans/2026-05-24-fork-session-handoff.md Phase 5b. One-shot flag
+  // set by the /resume picker's Branch action: when true, the next
+  // start_session call appends `--fork-session` so claude returns a
+  // NEW session ID instead of continuing the source one. Cleared in
+  // the system/init handler once we observe the new ID land. Persists
+  // across reloads on purpose — if the user branches, closes Glyph,
+  // and reopens, the pending branch is honored on the next send.
+  forkOnNextTurn?: boolean
+  // _plans/2026-05-25-legacy-global-sessions-routing.md Option E.
+  // Marks a tab opened from a `~/.claude/projects/` (no-account)
+  // session row. `start_session` routes these via
+  // `glyph_claude_command_global` so claude reads `~/.claude/` and
+  // finds the JSONL. The save_sessions backstop skips
+  // accountId-stamping for sessions where this is true, so the
+  // routing decision survives reload.
+  legacyGlobal?: boolean
   title: string
   messages: ChatMessage[]
+  // IDs of messages the user has hidden from view. Filtered at render
+  // time only — Claude's JSONL transcript is NOT modified, so on
+  // `--resume` claude still sees these turns server-side. The label in
+  // the UI is "Hide", not "Delete", because of that. Optional/undefined
+  // = nothing hidden; older sessions on disk load with no migration.
+  // Plan: _plans/2026-05-24-hide-bubbles.md.
+  hiddenMessageIds?: string[]
   totalCost: number
   totalTokens: TokenUsage
   model: string
@@ -516,6 +589,12 @@ export interface Session {
   //                            arming (no infinite loops).
   askUserSubmittedAt?: number
   askUserWatchdogFiredAt?: number
+  // _plans/2026-05-26-todos.md — PR1 data field. Per-session todo
+  // list. Optional / nullable so pre-PR1 saved sessions deserialize
+  // cleanly (treated as "no todos yet"). The list itself is a plain
+  // serializable value; the existing save_sessions persistence path
+  // handles it transparently. UI in PR3, MCP in PR2, parser in PR4.
+  todoList?: GlyphTodoList | null
 }
 
 // Step 2 of _plans/2026-05-18-split-panes-per-tab.md. Runtime contract for
@@ -1301,6 +1380,53 @@ interface ComposerSettings {
   voiceLanguage?: 'he-IL' | 'en-US'
 }
 
+// _plans/2026-05-24-hide-bubbles.md Phase 7. Chat-transcript behavior
+// toggles. New top-level group because hide tunables are about the
+// rendered transcript, not the composer input. Future scrollback /
+// transcript settings can land alongside `hide` here.
+interface ChatSettings {
+  hide?: ChatHideSettings
+  // _plans/2026-05-26-bubble-timestamps.md. Controls per-bubble HH:MM
+  // stamps and the day-divider pills between bubbles. Defaults are
+  // "on, auto-localized" — Hebrew locales get 24h, en-US gets 12h,
+  // user can force either.
+  timestamps?: ChatTimestampSettings
+}
+
+interface ChatTimestampSettings {
+  // Master toggle for the bottom-corner stamp on every bubble.
+  // Default true (read with `!== false`).
+  enabled?: boolean
+  // Floating day pills injected when the local calendar day changes
+  // between two consecutive visible bubbles. Default true.
+  dayDividers?: boolean
+  // 'auto' (locale default), '12h', or '24h'. Default 'auto'.
+  format?: TimestampFormat
+}
+
+type TimestampFormat = 'auto' | '12h' | '24h'
+
+interface ChatHideSettings {
+  // Show a native confirm dialog before each hide. Off by default —
+  // hide is reversible via the 5s undo toast, so a confirm step is
+  // friction for the common case. Power users who want a safety net
+  // can flip this on.
+  confirmFirst?: boolean
+  // How long the undo toast stays visible after a hide. Range [0, 30].
+  // 0 = no toast at all (hides are instant, recoverable only via the
+  // gap pill).
+  undoSeconds?: number
+  // Render the "N hidden — Show" pill in the scrollback gap where
+  // bubbles were hidden. Off = hides leave no visible trace; the only
+  // restore path is the undo toast.
+  showHiddenCount?: boolean
+  // When hiding an assistant message, ALSO sweep the trailing tool /
+  // thinking / notice cards bound to that turn. Off = hide just the
+  // assistant text bubble; the tool cards stay visible (likely
+  // looking visually orphaned — by design, so the user notices).
+  includeToolCards?: boolean
+}
+
 // PR-3: defaults applied to every freshly-opened session. Replaces the
 // hard-coded values in newSession(). 'inherit' means "carry over the
 // last value the user picked for an open tab" - falls back to the
@@ -1495,6 +1621,10 @@ export interface GlyphSettings {
   defaults?: SessionDefaultsSettings
   codeViewer?: CodeViewerSettings
   window?: WindowSettings
+  // _plans/2026-05-24-hide-bubbles.md Phase 7. Transcript / hide
+  // tunables. Optional so older settings files parse forward and
+  // pick up DEFAULT_CHAT via the deep-merge in the load effect.
+  chat?: ChatSettings
   // Phase 1 trust floor. Optional so existing settings files parse
   // forward-compatibly and pick up DEFAULT_PRIVACY on first load via
   // the deep-merge in the load effect.
@@ -1515,10 +1645,48 @@ export interface GlyphSettings {
   // Restart required (the Rust side reads this at session-spawn time).
   // See _plans/2026-05-20-phase3-registry-and-l1-dispatcher.md.
   harness?: HarnessSettings
+  // _plans/2026-05-25-lint-autosetup.md. Detect projects with no
+  // ESLint installed and offer a one-click install. Both sub-toggles
+  // default ON (read with `!== false`). Optional so older settings
+  // files merge forward.
+  linting?: LintingSettings
   // Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md).
   // Optional so older settings files merge forward. Currently only
   // gates the StartupTimelineModal; future dev surfaces land here.
   developer?: DeveloperSettings
+  // _plans/2026-05-25-legacy-global-sessions-routing.md Option E.
+  // Visibility + consent for legacy `~/.claude/projects/` (no-account)
+  // sessions in the right sidebar. Default OFF — those rows are
+  // hidden by default because resuming them bypasses per-account
+  // isolation. `acknowledged` records the one-time consent dialog
+  // dismissal so toggling off-then-on doesn't re-prompt.
+  sidebar?: SidebarSettings
+  // _plans/2026-05-25-per-tab-github-repo-pin.md. Three toggles
+  // that gate the per-tab pinning surface. All default ON (read
+  // with `!== false`). Optional so older settings files merge
+  // forward and pick up the on-by-default behavior automatically.
+  github?: GithubBehaviorSettings
+}
+
+interface GithubBehaviorSettings {
+  // When true (default), tabs whose cwd is a GitHub-backed clone
+  // surface a one-time "Pin owner/repo to this tab?" pill. Power
+  // users who hate suggestions can flip this off and use the
+  // right-click menu only.
+  autoBindFromCwd?: boolean
+  // When true (default), every spawn for a session with a binding
+  // gets a one-line system-prompt preamble naming the repo. Off
+  // reverts to the model asking mid-conversation.
+  injectRepoInSystemPrompt?: boolean
+  // When true (default), tabs render a small `owner/repo` chip
+  // after the title. Off hides the chip; the binding still
+  // functions invisibly (workbench, prompt injection unchanged).
+  showPinnedChipInTab?: boolean
+}
+
+interface SidebarSettings {
+  showLegacyGlobalSessions?: boolean
+  legacyGlobalAcknowledged?: boolean
 }
 
 interface HarnessSettings {
@@ -1540,6 +1708,14 @@ interface HarnessSettings {
   // match Glyph's pinned tested-against version. See
   // _plans/2026-05-21-phase5-safety-nets.md.
   versionMismatch?: HarnessVersionMismatchSettings
+  // 2026-05-24. Default: ON (read with `!== false` on the Rust side).
+  // Restart required. When on, every claude spawn loads
+  // ~/.claude/CLAUDE.md (+ @-imports + ~/.claude/rules/*.md) and
+  // prepends the merged text to `--append-system-prompt`. Off
+  // reverts to the Phase 0.6 isolation behavior where user-level
+  // memory is silently stripped. See
+  // _plans/2026-05-24-global-claude-md-loading.md.
+  loadUserMemory?: boolean
   // v0.2 #3. Default: OFF (read with `Boolean(...)`). Restart required.
   // Passes --include-hook-events on spawn so user-configured hooks
   // (PostToolUse, PreCommit, etc.) surface as notice lines in chat.
@@ -1562,6 +1738,25 @@ interface HarnessSettings {
   // .jsonl under app-local-data/glyph/fixtures/. Files grow ~1 MB /
   // minute and contain everything claude sees + emits — debug only.
   fixtureCapture?: HarnessFixtureCaptureSettings
+  // _plans/2026-05-24-fork-session-handoff.md Phase 6. Tunables for
+  // the Fork (briefing) action on /resume picker rows. All fields
+  // optional; handlers fall back to baked-in defaults when missing.
+  fork?: HarnessForkSettings
+}
+
+interface HarnessForkSettings {
+  // Model passed to `claude --print --resume` for the summary call.
+  // Empty / missing = use the account's default. Power-users pick a
+  // fast model (e.g. claude-haiku) for snappier forks.
+  summaryModel?: string
+  // Wall-clock timeout (seconds) for the summary spawn. Default 60;
+  // backend clamps to [5, 600]. Bump for very long sessions on slow
+  // links; shrink to detect hangs faster.
+  timeoutSeconds?: number
+  // Override for the handoff briefing prompt. Empty / missing falls
+  // back to FORK_HANDOFF_PROMPT_DEFAULT. Power-user surface — bad
+  // prompts produce bad briefings.
+  promptTemplate?: string
 }
 
 interface HarnessImageVisionSettings {
@@ -1584,6 +1779,17 @@ interface HarnessDriftSettings {
 // diagnose, but the UI band stays out of the way.
 interface HarnessRateLimitSettings {
   banner?: boolean
+}
+
+// _plans/2026-05-25-lint-autosetup.md.
+//   autoSetupEnabled       - master switch. Default ON (read with `!== false`).
+//                            When OFF, the LintSetupBanner never mounts.
+//   previewConfigBeforeInstall - shows the eslint.config.js preview
+//                            inside the confirm panel. Default ON.
+//                            Off = quieter flow (command only).
+interface LintingSettings {
+  autoSetupEnabled?: boolean
+  previewConfigBeforeInstall?: boolean
 }
 
 // Phase 5 (_plans/2026-05-21-phase5-safety-nets.md): one-time-per-launch
@@ -1722,6 +1928,29 @@ const DEFAULT_LAYOUT: LayoutSettings = {
 const DEFAULT_COMPOSER: ComposerSettings = {
   submitOnEnter: true,
   voiceLanguage: 'he-IL',
+}
+
+// _plans/2026-05-24-hide-bubbles.md Phase 7. Defaults picked so a
+// lazy user gets the obvious behavior with no settings touched:
+// no confirm step, 5s undo window, gap pill visible, tool cards
+// sweep with their assistant turn.
+const DEFAULT_CHAT_HIDE: ChatHideSettings = {
+  confirmFirst: false,
+  undoSeconds: 5,
+  showHiddenCount: true,
+  includeToolCards: true,
+}
+// _plans/2026-05-26-bubble-timestamps.md. Bottom-corner HH:MM stamp ON
+// + day pills ON + auto-localized format (he-IL → 24h, en-US → 12h,
+// etc.). User can flip any of these in Settings → Chat → Timestamps.
+const DEFAULT_CHAT_TIMESTAMPS: ChatTimestampSettings = {
+  enabled: true,
+  dayDividers: true,
+  format: 'auto',
+}
+const DEFAULT_CHAT: ChatSettings = {
+  hide: DEFAULT_CHAT_HIDE,
+  timestamps: DEFAULT_CHAT_TIMESTAMPS,
 }
 
 // PR-3: session defaults. 'inherit' for model + effort means the next
@@ -1940,9 +2169,22 @@ const DEFAULT_GLYPH_SETTINGS: GlyphSettings = {
   defaults: DEFAULT_SESSION_DEFAULTS,
   codeViewer: DEFAULT_CODE_VIEWER,
   window: DEFAULT_WINDOW,
+  chat: DEFAULT_CHAT,
   language: 'system',
   harness: { useNewPipeline: false },
   developer: DEFAULT_DEVELOPER,
+  sidebar: {
+    showLegacyGlobalSessions: false,
+    legacyGlobalAcknowledged: false,
+  },
+  // _plans/2026-05-25-per-tab-github-repo-pin.md: all on by default.
+  // Readers should use `!== false` so a missing or partial field
+  // resolves the same way an explicit `true` does.
+  github: {
+    autoBindFromCwd: true,
+    injectRepoInSystemPrompt: true,
+    showPinnedChipInTab: true,
+  },
 }
 
 // PR-2: preset catalog. Each preset is a typed JSON object describing
@@ -2824,6 +3066,271 @@ function formatHebrewNumber(n: number): string {
   return HE_NUMBER_FMT.format(n)
 }
 
+// ====================================================================
+// Bubble timestamps (Option 1, Telegram-style).
+// _plans/2026-05-26-bubble-timestamps.md.
+//
+// Helpers + presentational components that put a tiny HH:MM stamp in
+// the bottom inline-end corner of every bubble, and inject a date pill
+// between bubbles when the local calendar day changes. The time format
+// follows the browser locale by default — Hebrew/IL → 24h, en-US → 12h
+// — and the user can force either via Settings → Chat → Timestamps.
+//
+// The stamp text is always Latin digits (`HH:MM` or `h:MM AM`), so the
+// stamp span carries `dir="ltr"` to keep `14:32` from flipping in RTL
+// bubbles. The day-divider label, on the other hand, is locale text
+// ("Today" / "היום" / "Tuesday, May 26") and stays in document flow.
+// ====================================================================
+
+function getBrowserLocale(): string {
+  if (typeof navigator !== 'undefined' && navigator.language) {
+    return navigator.language
+  }
+  return 'en-US'
+}
+
+const BUBBLE_TIME_FMT_CACHE = new Map<string, Intl.DateTimeFormat>()
+function getBubbleTimeFmt(format: TimestampFormat): Intl.DateTimeFormat {
+  const locale = getBrowserLocale()
+  const cacheKey = `${locale}|${format}`
+  const cached = BUBBLE_TIME_FMT_CACHE.get(cacheKey)
+  if (cached) return cached
+  const opts: Intl.DateTimeFormatOptions = {
+    hour: 'numeric',
+    minute: '2-digit',
+  }
+  if (format === '12h') opts.hour12 = true
+  else if (format === '24h') opts.hour12 = false
+  // 'auto' = let the locale decide (he-IL → 24h, en-US → 12h, etc.).
+  const fmt = new Intl.DateTimeFormat(locale, opts)
+  BUBBLE_TIME_FMT_CACHE.set(cacheKey, fmt)
+  return fmt
+}
+
+const BUBBLE_TOOLTIP_FMT_CACHE = new Map<string, Intl.DateTimeFormat>()
+function getBubbleTooltipFmt(format: TimestampFormat): Intl.DateTimeFormat {
+  const locale = getBrowserLocale()
+  const cacheKey = `${locale}|${format}`
+  const cached = BUBBLE_TOOLTIP_FMT_CACHE.get(cacheKey)
+  if (cached) return cached
+  const opts: Intl.DateTimeFormatOptions = {
+    weekday: 'long',
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    second: '2-digit',
+  }
+  if (format === '12h') opts.hour12 = true
+  else if (format === '24h') opts.hour12 = false
+  const fmt = new Intl.DateTimeFormat(locale, opts)
+  BUBBLE_TOOLTIP_FMT_CACHE.set(cacheKey, fmt)
+  return fmt
+}
+
+const DAY_DIVIDER_RECENT_FMT_CACHE = new Map<string, Intl.DateTimeFormat>()
+function getDayDividerRecentFmt(): Intl.DateTimeFormat {
+  const locale = getBrowserLocale()
+  const cached = DAY_DIVIDER_RECENT_FMT_CACHE.get(locale)
+  if (cached) return cached
+  // "Tuesday, May 26" — weekday + month + day, no year. Used for any
+  // day this calendar year that isn't Today or Yesterday.
+  const fmt = new Intl.DateTimeFormat(locale, {
+    weekday: 'long',
+    month: 'long',
+    day: 'numeric',
+  })
+  DAY_DIVIDER_RECENT_FMT_CACHE.set(locale, fmt)
+  return fmt
+}
+
+const DAY_DIVIDER_OLD_FMT_CACHE = new Map<string, Intl.DateTimeFormat>()
+function getDayDividerOldFmt(): Intl.DateTimeFormat {
+  const locale = getBrowserLocale()
+  const cached = DAY_DIVIDER_OLD_FMT_CACHE.get(locale)
+  if (cached) return cached
+  // "May 12, 2025" — full date with year. Used when the bubble is from
+  // a different calendar year than today.
+  const fmt = new Intl.DateTimeFormat(locale, {
+    year: 'numeric',
+    month: 'long',
+    day: 'numeric',
+  })
+  DAY_DIVIDER_OLD_FMT_CACHE.set(locale, fmt)
+  return fmt
+}
+
+// Resolved timestamp settings — applies the App-side defaults so each
+// bubble doesn't have to do `!== false` math. The renderer reads
+// `glyphSettings.chat?.timestamps` once at the loop level, resolves it
+// here, and passes the result down to every bubble.
+interface ResolvedChatTimestamps {
+  enabled: boolean
+  dayDividers: boolean
+  format: TimestampFormat
+}
+function resolveChatTimestamps(
+  s: ChatTimestampSettings | undefined
+): ResolvedChatTimestamps {
+  return {
+    enabled: s?.enabled !== false,
+    dayDividers: s?.dayDividers !== false,
+    format: s?.format ?? 'auto',
+  }
+}
+
+function isSameLocalDay(a: number, b: number): boolean {
+  const da = new Date(a)
+  const db = new Date(b)
+  return (
+    da.getFullYear() === db.getFullYear() &&
+    da.getMonth() === db.getMonth() &&
+    da.getDate() === db.getDate()
+  )
+}
+
+function startOfDay(ts: number): number {
+  const d = new Date(ts)
+  d.setHours(0, 0, 0, 0)
+  return d.getTime()
+}
+
+function formatBubbleTime(
+  ts: number | undefined,
+  format: TimestampFormat
+): string | null {
+  if (ts === undefined || ts === null) return null
+  try {
+    return getBubbleTimeFmt(format).format(new Date(ts))
+  } catch {
+    return null
+  }
+}
+
+function formatBubbleTooltip(
+  ts: number | undefined,
+  format: TimestampFormat
+): string | null {
+  if (ts === undefined || ts === null) return null
+  try {
+    return getBubbleTooltipFmt(format).format(new Date(ts))
+  } catch {
+    return null
+  }
+}
+
+function formatDayDivider(
+  ts: number,
+  todayLabel: string,
+  yesterdayLabel: string
+): string {
+  const now = Date.now()
+  if (isSameLocalDay(ts, now)) return todayLabel
+  const yesterday = startOfDay(now) - 24 * 60 * 60 * 1000
+  if (isSameLocalDay(ts, yesterday)) return yesterdayLabel
+  const sameYear = new Date(ts).getFullYear() === new Date(now).getFullYear()
+  try {
+    return sameYear
+      ? getDayDividerRecentFmt().format(new Date(ts))
+      : getDayDividerOldFmt().format(new Date(ts))
+  } catch {
+    return new Date(ts).toLocaleDateString(getBrowserLocale())
+  }
+}
+
+// Tiny corner stamp. `tone='light'` for the blue user bubble (white
+// background-ish text); default tone reads from the bubble's own
+// `text-fg-*` flow via `text-current` and fades it with opacity.
+function BubbleTimestamp({
+  ts,
+  format,
+  tone = 'default',
+  className = '',
+}: {
+  ts: number | undefined
+  format: TimestampFormat
+  tone?: 'default' | 'light'
+  className?: string
+}) {
+  if (ts === undefined || ts === null) return null
+  const time = formatBubbleTime(ts, format)
+  if (!time) return null
+  const tooltip = formatBubbleTooltip(ts, format) ?? time
+  const toneClass =
+    tone === 'light'
+      ? 'text-white/70'
+      : 'text-current opacity-50'
+  return (
+    <span
+      dir="ltr"
+      title={tooltip}
+      aria-label={tooltip}
+      className={`text-[10px] font-mono tabular-nums select-none ${toneClass} ${className}`}
+    >
+      {time}
+    </span>
+  )
+}
+
+// Card-footer wrapper for the per-bubble HH:MM stamp. Renders nothing
+// when stamps are disabled or the message has no `ts` (legacy data).
+// Used by every interactive tool card (TodoWriteCard, TasksPanelCard,
+// AskUserQuestionCard, ExitPlanModeCard, StuckSessionCard, McpAuthCard)
+// so they share one footer treatment instead of each baking their own.
+function BubbleTimestampFooter({
+  ts,
+  timestamps,
+  tone = 'default',
+  className = '',
+}: {
+  ts: number | undefined
+  timestamps: ResolvedChatTimestamps
+  tone?: 'default' | 'light'
+  className?: string
+}) {
+  if (!timestamps.enabled || ts === undefined) return null
+  return (
+    <div
+      dir="ltr"
+      className={`mt-2 text-end leading-none ${className}`}
+    >
+      <BubbleTimestamp
+        ts={ts}
+        format={timestamps.format}
+        tone={tone}
+      />
+    </div>
+  )
+}
+
+// Centered day-pill that floats between two consecutive bubbles when
+// the local calendar day changes. The label is locale text (e.g.
+// "Today" / "היום" / "Tuesday, May 26") and inherits document
+// direction — no `dir="ltr"` override here.
+function DayDivider({
+  ts,
+  todayLabel,
+  yesterdayLabel,
+}: {
+  ts: number
+  todayLabel: string
+  yesterdayLabel: string
+}) {
+  const label = formatDayDivider(ts, todayLabel, yesterdayLabel)
+  return (
+    <div className="flex justify-center my-3" aria-hidden={false}>
+      <span
+        role="separator"
+        aria-label={label}
+        className="text-[11px] text-fg-3 bg-surface-1 border border-default rounded-full px-3 py-0.5 select-none"
+      >
+        {label}
+      </span>
+    </div>
+  )
+}
+
 function extractText(node: ReactNode): string {
   if (node == null || typeof node === 'boolean') return ''
   if (typeof node === 'string' || typeof node === 'number') return String(node)
@@ -3108,11 +3615,18 @@ function effortChoices(): Array<{ value: Effort | null; label: string }> {
 
 function AttachmentChip({
   attachment,
+  siblings,
   size = 'md',
   onRemove,
   visionEnabled,
 }: {
   attachment: Attachment
+  // _plans/2026-05-26-attachment-preview.md. Sibling list this chip
+  // belongs to (e.g. all attachments on a single user message, or
+  // every pending attachment in the composer row). Used by the
+  // lightbox for its prev/next nav. When omitted, click still works
+  // — it just opens with a single-item carousel.
+  siblings?: Attachment[]
   size?: 'sm' | 'md'
   onRemove?: () => void
   // Phase 6b: when an image attachment will go to claude as a vision
@@ -3123,6 +3637,47 @@ function AttachmentChip({
   visionEnabled?: boolean
 }) {
   const dim = size === 'sm' ? 'w-12 h-12' : 'w-16 h-16'
+  const lightbox = useAttachmentLightbox()
+  const isMedia = attachment.kind === 'image' || attachment.kind === 'video'
+  // Stable list for the lightbox: caller-provided siblings if any,
+  // else just this chip on its own (carousel of one, no nav arrows).
+  // useMemo so the useCallback below doesn't churn on the [attachment]
+  // fallback identity (each render creates a new array literal).
+  const list = useMemo(
+    () => (siblings && siblings.length > 0 ? siblings : [attachment]),
+    [siblings, attachment],
+  )
+  const handleOpen = useCallback(() => {
+    console.info('[glyph attachment click]', {
+      uid: attachment.uid,
+      kind: attachment.kind,
+      isMedia,
+      siblingCount: list.length,
+    })
+    if (isMedia) {
+      const idx = Math.max(
+        0,
+        list.findIndex((a) => a.uid === attachment.uid),
+      )
+      console.info('[glyph attachment lightbox open]', {
+        messageId: undefined,
+        index: idx,
+        kind: attachment.kind,
+      })
+      lightbox.open(list, idx)
+    } else {
+      console.info('[glyph attachment external open]', {
+        path: attachment.path,
+        kind: attachment.kind,
+      })
+      invoke('open_with_default_app', { path: attachment.path }).catch((err) => {
+        console.error('[glyph attachment external open] failed', {
+          path: attachment.path,
+          error: String(err),
+        })
+      })
+    }
+  }, [attachment, isMedia, lightbox, list])
   const renderPreview = () => {
     if (attachment.kind === 'image' && attachment.previewUrl) {
       return (
@@ -3130,6 +3685,7 @@ function AttachmentChip({
           src={attachment.previewUrl}
           alt=""
           className={`${dim} object-cover rounded`}
+          draggable={false}
         />
       )
     }
@@ -3153,11 +3709,25 @@ function AttachmentChip({
       </div>
     )
   }
+  // Outer wrapper is a `role="button"` div rather than a <button> so
+  // the existing × remove button can nest without producing invalid
+  // button-in-button HTML. Keyboard activation handled explicitly via
+  // Enter / Space → handleOpen.
   return (
     <div
       dir="ltr"
-      className="inline-flex items-center gap-2 rounded-lg border border-default bg-surface-1 p-1.5 text-xs font-mono"
+      role="button"
+      tabIndex={0}
+      onClick={handleOpen}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          handleOpen()
+        }
+      }}
       title={attachment.path}
+      aria-label={i18n.t('chat:bubble.attachmentOpenAria')}
+      className="inline-flex items-center gap-2 rounded-lg border border-default bg-surface-1 p-1.5 text-xs font-mono cursor-pointer hover:border-strong hover:bg-surface-2 transition focus:outline-none focus:ring-2 focus:ring-amber-300"
     >
       {renderPreview()}
       <div className="flex flex-col min-w-0 max-w-[140px]">
@@ -3177,7 +3747,13 @@ function AttachmentChip({
       </div>
       {onRemove && (
         <button
-          onClick={onRemove}
+          type="button"
+          onClick={(e) => {
+            // Stop the click from bubbling to the wrapper's handleOpen
+            // — × means "remove", not "open preview".
+            e.stopPropagation()
+            onRemove()
+          }}
           className="text-fg-3 hover:text-red-600 px-1 leading-none"
           aria-label={i18n.t('chat:bubble.attachmentRemoveAria')}
         >
@@ -3193,6 +3769,9 @@ function UserBubble({
   onPendingAction,
   findHighlights,
   findActiveMatch,
+  onHide,
+  onContextMenu,
+  timestamps,
 }: {
   message: ChatMessage
   // Callback for the per-bubble queue actions. Only rendered when this is a
@@ -3206,6 +3785,19 @@ function UserBubble({
   // about search don't have to plumb undefined through.
   findHighlights?: FindMatch[]
   findActiveMatch?: FindMatch | null
+  // Hide-bubble hook (_plans/2026-05-24-hide-bubbles.md). Fires when
+  // the user clicks the hover "Hide" button. Caller resolves coupled
+  // cleanup (paired assistant turn + its tool cards). Suppressed on
+  // pending bubbles because the queue-cancel × already owns that
+  // corner. Optional so previews and read-only contexts can omit it.
+  onHide?: (messageId: string) => void
+  // Right-click menu (_plans/2026-05-24-hide-bubbles.md Phase 4).
+  // Suppressed on pending bubbles — those route through the queue's
+  // own cancel/fire affordances. Optional so previews can omit it.
+  onContextMenu?: (e: React.MouseEvent, message: ChatMessage) => void
+  // _plans/2026-05-26-bubble-timestamps.md. Resolved chat-timestamp
+  // settings. Light tone (white/70) for the blue user bubble.
+  timestamps: ResolvedChatTimestamps
 }) {
   const { t: tr } = useTranslation('chat')
   // Per-line direction and alignment (memory: feedback_rtl_per_line). The
@@ -3226,17 +3818,66 @@ function UserBubble({
       ? findActiveMatch.localIndex
       : null
   return (
-    <div dir="auto" className="flex justify-start">
+    // data-message-id lets the gap-pill restore path scrollIntoView
+    // the freshly-restored bubble (_plans/2026-05-24-hide-bubbles.md
+    // Phase 8 follow-up).
+    <div
+      dir="auto"
+      data-message-id={message.id}
+      className="flex justify-start"
+    >
       <div
         dir="auto"
         // PR-2: `glyph-chat-bubble` reads font-size + line-height from
         // the user's typography settings via CSS vars. Replaces the old
         // hard-coded `text-[15px] leading-relaxed` so size/line-height
         // are now user-customizable end-to-end.
-        className={`glyph-chat-bubble max-w-2xl rounded-2xl px-4 py-3 text-white relative ${
+        onContextMenu={
+          onContextMenu && !pending
+            ? (e) => {
+                e.preventDefault()
+                onContextMenu(e, message)
+              }
+            : undefined
+        }
+        className={`glyph-chat-bubble group max-w-2xl rounded-2xl px-4 py-3 text-white relative ${
           pending ? 'bg-blue-400 opacity-70' : 'bg-blue-600'
         }`}
       >
+        {onHide && !pending && (
+          // Hover-revealed "Hide" button. Top-end of the bubble.
+          // Suppressed during `pending` because the queued bubble
+          // already has a × in its badge that owns that corner and
+          // means "drop from queue" — overloading the same spot with
+          // a second × would be ambiguous. White/translucent surface
+          // for contrast against the blue background.
+          // _plans/2026-05-24-hide-bubbles.md.
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              e.preventDefault()
+              onHide(message.id)
+            }}
+            title={tr('hide.hideExchange')}
+            aria-label={tr('hide.hideExchange')}
+            className="absolute top-2 end-2 inline-flex items-center justify-center w-7 h-7 rounded-md border border-white/30 bg-white/15 text-white opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-white/25 transition focus:outline-none focus:ring-2 focus:ring-white/60"
+          >
+            <svg
+              aria-hidden
+              viewBox="0 0 16 16"
+              className="w-3.5 h-3.5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M2 8 Q8 3 14 8 Q8 13 2 8 Z" />
+              <path d="M3 3 L13 13" />
+            </svg>
+          </button>
+        )}
         {pending && (
           <div
             dir="rtl"
@@ -3270,7 +3911,12 @@ function UserBubble({
         {message.attachments && message.attachments.length > 0 && (
           <div dir="ltr" className="flex flex-wrap gap-2 mb-2">
             {message.attachments.map((a) => (
-              <AttachmentChip key={a.uid} attachment={a} size="sm" />
+              <AttachmentChip
+                key={a.uid}
+                attachment={a}
+                siblings={message.attachments}
+                size="sm"
+              />
             ))}
           </div>
         )}
@@ -3307,6 +3953,19 @@ function UserBubble({
               )
             })
           })()}
+        {timestamps.enabled && message.ts !== undefined && (
+          // _plans/2026-05-26-bubble-timestamps.md. Bottom-corner HH:MM
+          // stamp. `text-end` lands the stamp on the bubble's inline-end
+          // edge in both LTR and RTL bubbles; the stamp itself is forced
+          // LTR so `14:32` doesn't flip in an RTL message.
+          <div dir="ltr" className="mt-1 text-end leading-none">
+            <BubbleTimestamp
+              ts={message.ts}
+              format={timestamps.format}
+              tone="light"
+            />
+          </div>
+        )}
       </div>
     </div>
   )
@@ -3405,6 +4064,7 @@ function CodeBlockWithCopy({ children }: { children: React.ReactNode }) {
           }`}
         >
           {copied ? (
+            // Checkmark
             <svg
               aria-hidden
               viewBox="0 0 16 16"
@@ -3418,6 +4078,7 @@ function CodeBlockWithCopy({ children }: { children: React.ReactNode }) {
               <path d="M3 8.5 L6.5 12 L13 4.5" />
             </svg>
           ) : (
+            // Clipboard / copy icon
             <svg
               aria-hidden
               viewBox="0 0 16 16"
@@ -3446,20 +4107,205 @@ function CodeBlockWithCopy({ children }: { children: React.ReactNode }) {
   )
 }
 
-// React.memo on the assistant bubble. Without it, every parent
-// re-render (timer ticks, sibling state updates, scroll handlers)
-// caused ReactMarkdown to re-render the assistant markdown, which
-// destroyed text-node identity in the DOM — so any active text
-// selection on the bubble vanished within milliseconds of being made.
-// Yoav flagged 2026-05-24: "double-clicking on answers I receive
-// highlights for less than a second and that's it." User bubbles
-// don't have this bug because they render plain text via split('\n')
-// and React preserves the text nodes across re-renders.
+// ====================================================================
+// Selection-preservation contract for assistant bubbles
+// --------------------------------------------------------------------
+// `AssistantMarkdownBody` (below) is the ONLY component whose DOM tree
+// contains the markdown text the user can select. It is memoized
+// strictly on CONTENT props (text + search). Callback props (onQuote,
+// onContextMenu, onHide, anything new) MUST live on the frame
+// (`AssistantBubble`) — never inside the body — so their identity
+// changes can never cause the markdown subtree to re-render. That is
+// what keeps an active text selection from collapsing during ambient
+// parent re-renders (streaming, timer ticks, sibling state updates).
 //
-// The shallow compare works for the common case (find bar closed →
-// findRegex/findOpts/findActiveMatch are stable null/undefined, and
-// message references survive in the sessions array). When find IS
-// open and these props legitimately change, memo re-renders normally.
+// History of this bug:
+//   * 7e34df7  added memo() on AssistantBubble (first fix)
+//   * e47bf05  stabilized onQuote / onContextMenu after PR2 added them
+//              as inline arrows at the chat-list .map() site
+//   * THIS file split the markdown body out so the regression class
+//     is structurally impossible going forward: even if a future PR
+//     adds a new callback prop and forgets to useCallback it, only
+//     the frame re-renders — the markdown DOM stays untouched and
+//     selection survives.
+//
+// Rule for future contributors: NEVER take a callback / interaction
+// prop into `AssistantMarkdownBody`. If you need to react to a click
+// inside the markdown subtree, do it via the frame's event delegation
+// (onContextMenu on the outer div) — not by adding a prop to the body.
+// ====================================================================
+function AssistantMarkdownBodyImpl({
+  text,
+  messageId,
+  findRegex,
+  findOpts,
+  findActiveLocalIndex,
+}: {
+  text: string
+  messageId: string
+  findRegex?: RegExp | null
+  findOpts?: FindOpts
+  findActiveLocalIndex: number | null
+}) {
+  // Observability for the selection-loss bug: if this log fires while
+  // the user is mid-select, the body re-rendered and selection is at
+  // risk. The frame logs independently — if only [frame] logs are
+  // appearing during selection, the split is working as designed.
+  console.info('[chat bubble body render]', { messageId, len: text.length })
+  const rehypePlugins =
+    findRegex && findOpts
+      ? [
+          rehypeHighlightMatches({
+            regex: findRegex,
+            opts: findOpts,
+            messageId,
+            field: 'assistant',
+            activeLocalIndex: findActiveLocalIndex,
+          }),
+        ]
+      : undefined
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      rehypePlugins={rehypePlugins}
+      components={{
+        pre: ({ children }) => <CodeBlockWithCopy>{children}</CodeBlockWithCopy>,
+        code: ({ className, children }) => {
+          const isFenced = className?.startsWith('language-') ?? false
+          if (isFenced) {
+            return (
+              <code className={className} dir="ltr">
+                {children}
+              </code>
+            )
+          }
+          return (
+            <code
+              dir="ltr"
+              className="rounded bg-surface-2 px-1 py-0.5 text-[13px] font-mono text-fg-1"
+            >
+              {children}
+            </code>
+          )
+        },
+        p: ({ children }) => {
+          const t = extractText(children)
+          const pDir = detectDir(t)
+          return (
+            <p
+              dir={pDir}
+              className="my-2 first:mt-0 last:mb-0"
+              style={{ textAlign: pDir === 'rtl' ? 'right' : 'left' }}
+            >
+              {children}
+            </p>
+          )
+        },
+        ul: ({ children }) => (
+          <ul className="my-2 list-disc ms-5 space-y-1">{children}</ul>
+        ),
+        ol: ({ children }) => (
+          <ol className="my-2 list-decimal ms-5 space-y-1">{children}</ol>
+        ),
+        li: ({ children }) => {
+          const t = extractText(children)
+          const liDir = detectDir(t)
+          return (
+            <li
+              dir={liDir}
+              style={{ textAlign: liDir === 'rtl' ? 'right' : 'left' }}
+            >
+              {children}
+            </li>
+          )
+        },
+        h1: ({ children }) => (
+          <h1 className="text-xl font-semibold my-3 first:mt-0">{children}</h1>
+        ),
+        h2: ({ children }) => (
+          <h2 className="text-lg font-semibold my-3 first:mt-0">{children}</h2>
+        ),
+        h3: ({ children }) => (
+          <h3 className="text-base font-semibold my-2 first:mt-0">{children}</h3>
+        ),
+        a: ({ href, children }) => (
+          <a
+            href={href}
+            onClick={(e) => {
+              e.preventDefault()
+              void openExternal(href, 'markdown')
+            }}
+            dir="ltr"
+            className="text-blue-600 underline hover:text-blue-800 cursor-pointer"
+          >
+            {children}
+          </a>
+        ),
+        strong: ({ children }) => (
+          <strong className="font-semibold">{children}</strong>
+        ),
+        em: ({ children }) => <em className="italic">{children}</em>,
+        blockquote: ({ children }) => {
+          const t = extractText(children)
+          const bqDir = detectDir(t)
+          return (
+            <blockquote
+              dir={bqDir}
+              className="my-2 border-s-4 border-strong ps-3 text-fg-1"
+              style={{ textAlign: bqDir === 'rtl' ? 'right' : 'left' }}
+            >
+              {children}
+            </blockquote>
+          )
+        },
+        // Explicit override for the <mark> elements the in-session find
+        // rehype plugin injects. The default react-markdown renderer
+        // would also work, but listing it here guarantees data-* attrs
+        // and the custom class survive verbatim and gives the find
+        // bar's querySelector something stable to target.
+        mark: ({ children, ...props }) => <mark {...props}>{children}</mark>,
+        hr: () => <hr className="my-3 border-default" />,
+        table: ({ children }) => (
+          <div className="my-2 overflow-x-auto">
+            <table className="text-sm border-collapse" dir="ltr">
+              {children}
+            </table>
+          </div>
+        ),
+        th: ({ children }) => (
+          <th className="border border-strong px-2 py-1 bg-surface-1 font-semibold text-left">
+            {children}
+          </th>
+        ),
+        td: ({ children }) => (
+          <td className="border border-strong px-2 py-1">{children}</td>
+        ),
+      }}
+    >
+      {text}
+    </ReactMarkdown>
+  )
+}
+// Memo with explicit comparator so anyone reading the contract knows
+// exactly which props re-render the markdown subtree. If you find
+// yourself wanting to add a prop here that ISN'T text / search, stop
+// and put it on the frame instead — see the contract comment above.
+const AssistantMarkdownBody = memo(
+  AssistantMarkdownBodyImpl,
+  (prev, next) =>
+    prev.text === next.text &&
+    prev.messageId === next.messageId &&
+    prev.findRegex === next.findRegex &&
+    prev.findOpts === next.findOpts &&
+    prev.findActiveLocalIndex === next.findActiveLocalIndex,
+)
+
+// `AssistantBubble` is the FRAME: the box, the hover buttons, the
+// context-menu wiring, the cost line. It receives all the callback
+// props and may re-render freely when their identities change — that
+// re-render does NOT touch the markdown DOM (see contract above), so
+// selection survives. The outer memo() is still useful to skip frame
+// work when the chat-list .map() runs but nothing actually changed.
 function AssistantBubbleImpl({
   message,
   findRegex,
@@ -3467,6 +4313,8 @@ function AssistantBubbleImpl({
   findActiveMatch,
   onQuote,
   onContextMenu,
+  onHide,
+  timestamps,
 }: {
   message: ChatMessage
   // Compiled search regex + opts drive the in-bubble rehype plugin that
@@ -3486,34 +4334,30 @@ function AssistantBubbleImpl({
   // places that don't wire quote-reply (e.g. preview snippets).
   onQuote?: (messageId: string, text: string) => void
   onContextMenu?: (e: React.MouseEvent, message: ChatMessage) => void
+  // Hide-bubble hook (_plans/2026-05-24-hide-bubbles.md). Fires when
+  // the user clicks the hover "Hide" button. Caller is responsible
+  // for resolving coupled cleanup (trailing tool cards) and showing
+  // the undo toast. Optional so previews and read-only contexts can
+  // omit the affordance.
+  onHide?: (messageId: string) => void
+  // _plans/2026-05-26-bubble-timestamps.md. Resolved chat-timestamp
+  // settings. Default tone — fades into the bubble's gray surface.
+  timestamps: ResolvedChatTimestamps
 }) {
   const { t: trChat } = useTranslation('chat')
   // Per-line direction is handled by the markdown component handlers
   // below (p, li, blockquote each call detectDir on their own content),
   // so the bubble itself stays `dir="auto"` and gets no global textAlign
   // override (memory: feedback_rtl_per_line).
-  // Active local index for THIS message+field, else null. The rehype
-  // plugin gives the matching <mark> a louder visual treatment.
+  // Active local index for THIS message+field, else null. Passed down
+  // to `AssistantMarkdownBody`, which builds the rehype plugin so the
+  // matching <mark> gets a louder visual treatment.
   const assistantActiveLocalIndex =
     findActiveMatch &&
     findActiveMatch.messageId === message.id &&
     findActiveMatch.field === 'assistant'
       ? findActiveMatch.localIndex
       : null
-  // Plugin is conditional - when there's no query we skip the rehype
-  // pass entirely so plain markdown rendering stays on the fast path.
-  const rehypePlugins =
-    findRegex && findOpts
-      ? [
-          rehypeHighlightMatches({
-            regex: findRegex,
-            opts: findOpts,
-            messageId: message.id,
-            field: 'assistant',
-            activeLocalIndex: assistantActiveLocalIndex,
-          }),
-        ]
-      : undefined
   // Quote-reply trigger: capture either the user's text selection (if
   // it sits inside this bubble and is non-empty) or the whole message
   // text as a fallback. Fired from BOTH the hover "Quote" button and
@@ -3528,7 +4372,13 @@ function AssistantBubbleImpl({
     return message.text
   }
   return (
-    <div dir="auto" className="flex justify-end">
+    // data-message-id mirrors UserBubble — the gap-pill restore path
+    // queries by this to scroll the first restored bubble into view.
+    <div
+      dir="auto"
+      data-message-id={message.id}
+      className="flex justify-end"
+    >
       <div
         dir="auto"
         // aria-live: streamed assistant responses arrive in deltas; polite
@@ -3547,11 +4397,60 @@ function AssistantBubbleImpl({
         }
         className="glyph-chat-bubble relative group max-w-2xl rounded-2xl px-4 py-3 bg-surface-0 text-fg-1 border border-default shadow-sm"
       >
+        {onHide && (
+          // Hover-revealed "Hide" button (sits to the start-side of
+          // the Quote button so the two form a small cluster at the
+          // top-end of the bubble). Same opacity and surface
+          // treatment as Quote so the affordances feel like one
+          // family. Labeled "Hide" not "Delete" — Claude still sees
+          // this message on --resume; see _plans/2026-05-24-hide-bubbles.md.
+          //
+          // Selection contract: `select-none` excludes the button from
+          // any text-selection range the user drags across the bubble
+          // (otherwise an aria-label string sneaks into the clipboard).
+          // `pointer-events-none` until hover/focus means the
+          // invisible button can't swallow a mousedown when the user
+          // is starting a selection in the top-right corner of the
+          // bubble — passes through to the markdown for selection.
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation()
+              e.preventDefault()
+              onHide(message.id)
+            }}
+            title={trChat('hide.hideMessage')}
+            aria-label={trChat('hide.hideMessage')}
+            className="absolute top-2 end-11 inline-flex items-center justify-center w-7 h-7 rounded-md border border-bg-3 bg-surface-1/85 text-fg-2 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-surface-1 hover:text-fg-1 transition focus:outline-none focus:ring-2 focus:ring-amber-300 select-none pointer-events-none group-hover:pointer-events-auto focus:pointer-events-auto"
+          >
+            <svg
+              aria-hidden
+              viewBox="0 0 16 16"
+              className="w-3.5 h-3.5"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="1.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              {/* EyeOff glyph: open-eye almond outline + diagonal
+                  slash. Reads "hidden" without the destructive
+                  baggage of a trash can or ×. */}
+              <path d="M2 8 Q8 3 14 8 Q8 13 2 8 Z" />
+              <path d="M3 3 L13 13" />
+            </svg>
+          </button>
+        )}
         {onQuote && (
           // Hover-revealed "Quote" button (top-end of the bubble).
           // Faint at rest, full opacity on hover/focus — same opacity
           // treatment as the code-block copy button so the two
           // affordances feel like one family.
+          //
+          // Selection contract: `select-none` + `pointer-events-none`
+          // until hover/focus — see the Hide button above for the
+          // rationale (don't swallow mousedown that starts a selection;
+          // don't leak the button label into copied text).
           <button
             type="button"
             onClick={(e) => {
@@ -3561,7 +4460,7 @@ function AssistantBubbleImpl({
             }}
             title={trChat('quote.button')}
             aria-label={trChat('quote.button')}
-            className="absolute top-2 end-2 inline-flex items-center justify-center w-7 h-7 rounded-md border border-bg-3 bg-surface-1/85 text-fg-2 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-surface-1 hover:text-fg-1 transition focus:outline-none focus:ring-2 focus:ring-amber-300"
+            className="absolute top-2 end-2 inline-flex items-center justify-center w-7 h-7 rounded-md border border-bg-3 bg-surface-1/85 text-fg-2 opacity-0 group-hover:opacity-100 focus:opacity-100 hover:bg-surface-1 hover:text-fg-1 transition focus:outline-none focus:ring-2 focus:ring-amber-300 select-none pointer-events-none group-hover:pointer-events-auto focus:pointer-events-auto"
           >
             <svg
               aria-hidden
@@ -3581,136 +4480,42 @@ function AssistantBubbleImpl({
             </svg>
           </button>
         )}
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
-          rehypePlugins={rehypePlugins}
-          components={{
-            pre: ({ children }) => <CodeBlockWithCopy>{children}</CodeBlockWithCopy>,
-            code: ({ className, children }) => {
-              const isFenced = className?.startsWith('language-') ?? false
-              if (isFenced) {
-                return (
-                  <code className={className} dir="ltr">
-                    {children}
-                  </code>
-                )
-              }
-              return (
-                <code
-                  dir="ltr"
-                  className="rounded bg-surface-2 px-1 py-0.5 text-[13px] font-mono text-fg-1"
-                >
-                  {children}
-                </code>
-              )
-            },
-            p: ({ children }) => {
-              const t = extractText(children)
-              const pDir = detectDir(t)
-              return (
-                <p
-                  dir={pDir}
-                  className="my-2 first:mt-0 last:mb-0"
-                  style={{ textAlign: pDir === 'rtl' ? 'right' : 'left' }}
-                >
-                  {children}
-                </p>
-              )
-            },
-            ul: ({ children }) => (
-              <ul className="my-2 list-disc ms-5 space-y-1">{children}</ul>
-            ),
-            ol: ({ children }) => (
-              <ol className="my-2 list-decimal ms-5 space-y-1">{children}</ol>
-            ),
-            li: ({ children }) => {
-              const t = extractText(children)
-              const liDir = detectDir(t)
-              return (
-                <li
-                  dir={liDir}
-                  style={{ textAlign: liDir === 'rtl' ? 'right' : 'left' }}
-                >
-                  {children}
-                </li>
-              )
-            },
-            h1: ({ children }) => (
-              <h1 className="text-xl font-semibold my-3 first:mt-0">{children}</h1>
-            ),
-            h2: ({ children }) => (
-              <h2 className="text-lg font-semibold my-3 first:mt-0">{children}</h2>
-            ),
-            h3: ({ children }) => (
-              <h3 className="text-base font-semibold my-2 first:mt-0">{children}</h3>
-            ),
-            a: ({ href, children }) => (
-              <a
-                href={href}
-                onClick={(e) => {
-                  e.preventDefault()
-                  void openExternal(href, 'markdown')
-                }}
-                dir="ltr"
-                className="text-blue-600 underline hover:text-blue-800 cursor-pointer"
-              >
-                {children}
-              </a>
-            ),
-            strong: ({ children }) => (
-              <strong className="font-semibold">{children}</strong>
-            ),
-            em: ({ children }) => <em className="italic">{children}</em>,
-            blockquote: ({ children }) => {
-              const t = extractText(children)
-              const bqDir = detectDir(t)
-              return (
-                <blockquote
-                  dir={bqDir}
-                  className="my-2 border-s-4 border-strong ps-3 text-fg-1"
-                  style={{ textAlign: bqDir === 'rtl' ? 'right' : 'left' }}
-                >
-                  {children}
-                </blockquote>
-              )
-            },
-            // Explicit override for the <mark> elements the in-session find
-            // rehype plugin injects. The default react-markdown renderer
-            // would also work, but listing it here guarantees data-* attrs
-            // and the custom class survive verbatim and gives the find
-            // bar's querySelector something stable to target.
-            mark: ({ children, ...props }) => <mark {...props}>{children}</mark>,
-            hr: () => <hr className="my-3 border-default" />,
-            table: ({ children }) => (
-              <div className="my-2 overflow-x-auto">
-                <table className="text-sm border-collapse" dir="ltr">
-                  {children}
-                </table>
-              </div>
-            ),
-            th: ({ children }) => (
-              <th className="border border-strong px-2 py-1 bg-surface-1 font-semibold text-left">
-                {children}
-              </th>
-            ),
-            td: ({ children }) => (
-              <td className="border border-strong px-2 py-1">{children}</td>
-            ),
-          }}
-        >
-          {message.text}
-        </ReactMarkdown>
-        {message.cost !== undefined && (
-          <div
-            dir="ltr"
-            // text-end = logical end of the bubble's resolved direction, so
-            // the price aligns to the trailing edge regardless of the
-            // bubble's auto-detected dir.
-            className="mt-2 text-[11px] font-mono opacity-50 text-end"
-          >
-            ${message.cost.toFixed(4)}
-          </div>
-        )}
+        <AssistantMarkdownBody
+          text={message.text}
+          messageId={message.id}
+          findRegex={findRegex}
+          findOpts={findOpts}
+          findActiveLocalIndex={assistantActiveLocalIndex}
+        />
+        {(() => {
+          // _plans/2026-05-26-bubble-timestamps.md. Meta footer: cost on
+          // the inline-start edge, HH:MM stamp on the inline-end edge.
+          // Renders only when at least one side has content — keeps
+          // bubbles with neither cost nor ts (legacy data) clean.
+          const showCost = message.cost !== undefined
+          const showTime = timestamps.enabled && message.ts !== undefined
+          if (!showCost && !showTime) return null
+          return (
+            <div
+              dir="ltr"
+              // `select-none` keeps this meta row out of any text-
+              // selection range the user drags across the bubble —
+              // otherwise copying an answer also copies the cost +
+              // time onto the clipboard.
+              className="mt-2 flex items-center justify-between gap-3 text-[11px] font-mono opacity-50 select-none leading-none"
+            >
+              <span>
+                {showCost ? `$${message.cost!.toFixed(4)}` : ' '}
+              </span>
+              {showTime && (
+                <BubbleTimestamp
+                  ts={message.ts}
+                  format={timestamps.format}
+                />
+              )}
+            </div>
+          )
+        })()}
       </div>
     </div>
   )
@@ -3721,10 +4526,15 @@ function ThinkingBubble({
   message,
   findHighlights,
   findActiveMatch,
+  timestamps,
 }: {
   message: ChatMessage
   findHighlights?: FindMatch[]
   findActiveMatch?: FindMatch | null
+  // _plans/2026-05-26-bubble-timestamps.md. Stamp sits at the trailing
+  // edge of the <summary> row so it's visible whether the thinking
+  // card is collapsed or expanded.
+  timestamps: ResolvedChatTimestamps
 }) {
   const { t: tr } = useTranslation('chat')
   const isRedacted = message.text === '__REDACTED__'
@@ -3794,6 +4604,14 @@ function ThinkingBubble({
             >
               {preview}
               {!isRedacted && message.text.length > 80 ? '…' : ''}
+            </span>
+          )}
+          {/* _plans/2026-05-26-bubble-timestamps.md. ml-auto when
+              expanded — when collapsed, the preview span's flex-1
+              already pushes the trailing cluster to the edge. */}
+          {timestamps.enabled && message.ts !== undefined && (
+            <span className={open ? 'ml-auto' : ''}>
+              <BubbleTimestamp ts={message.ts} format={timestamps.format} />
             </span>
           )}
           <span className="text-fg-3 text-[10px]">{open ? '▼' : '◀'}</span>
@@ -4006,11 +4824,16 @@ function StuckSessionCard({
   toolName,
   input,
   status,
+  ts,
+  timestamps,
 }: {
   permissionRequestId?: string
   toolName: string
   input: Record<string, unknown>
   status: 'running' | 'done' | 'error'
+  // _plans/2026-05-26-bubble-timestamps.md. Bottom-edge stamp.
+  ts: number | undefined
+  timestamps: ResolvedChatTimestamps
 }) {
   const [submitting, setSubmitting] = useState<
     'allow' | 'skip' | 'cancel' | null
@@ -4182,11 +5005,21 @@ function StuckSessionCard({
           שגיאה: {submitError}
         </div>
       )}
+      <BubbleTimestampFooter ts={ts} timestamps={timestamps} />
     </div>
   )
 }
 
-function TasksPanelCard({ input }: { input: TasksPanelInput }) {
+function TasksPanelCard({
+  input,
+  ts,
+  timestamps,
+}: {
+  input: TasksPanelInput
+  // _plans/2026-05-26-bubble-timestamps.md. Bottom-edge stamp.
+  ts: number | undefined
+  timestamps: ResolvedChatTimestamps
+}) {
   const rows = Array.isArray(input?.rows) ? input.rows : []
   const completed = rows.filter((r) => r.status === 'done').length
   const errored = rows.filter((r) => r.status === 'error').length
@@ -4246,11 +5079,21 @@ function TasksPanelCard({ input }: { input: TasksPanelInput }) {
           )
         })}
       </ul>
+      <BubbleTimestampFooter ts={ts} timestamps={timestamps} />
     </div>
   )
 }
 
-function TodoWriteCard({ input }: { input: TodoWriteInput }) {
+function TodoWriteCard({
+  input,
+  ts,
+  timestamps,
+}: {
+  input: TodoWriteInput
+  // _plans/2026-05-26-bubble-timestamps.md. Bottom-edge stamp.
+  ts: number | undefined
+  timestamps: ResolvedChatTimestamps
+}) {
   const todos = Array.isArray(input?.todos) ? input.todos : []
   const completed = todos.filter((t) => t.status === 'completed').length
   const inProgress = todos.find((t) => t.status === 'in_progress')
@@ -4317,6 +5160,7 @@ function TodoWriteCard({ input }: { input: TodoWriteInput }) {
           )
         })}
       </ul>
+      <BubbleTimestampFooter ts={ts} timestamps={timestamps} />
     </div>
   )
 }
@@ -4341,10 +5185,15 @@ function ExitPlanModeCard({
   permissionRequestId,
   input,
   status,
+  ts,
+  timestamps,
 }: {
   permissionRequestId?: string
   input: ExitPlanModeInput
   status: 'running' | 'done' | 'error'
+  // _plans/2026-05-26-bubble-timestamps.md. Bottom-edge stamp.
+  ts: number | undefined
+  timestamps: ResolvedChatTimestamps
 }) {
   const { t: tr } = useTranslation('modals')
   const plan = typeof input?.plan === 'string' ? input.plan : ''
@@ -4586,6 +5435,7 @@ function ExitPlanModeCard({
           {tr('exitPlanMode.submitError')} {submitError}
         </div>
       )}
+      <BubbleTimestampFooter ts={ts} timestamps={timestamps} />
     </div>
   )
 }
@@ -4610,12 +5460,17 @@ function AskUserQuestionCard({
   permissionRequestId,
   input,
   status,
+  ts,
+  timestamps,
 }: {
   sessionUid: string
   toolUseId: string
   permissionRequestId?: string
   input: AskUserQuestionInput
   status: 'running' | 'done' | 'error'
+  // _plans/2026-05-26-bubble-timestamps.md. Bottom-edge stamp.
+  ts: number | undefined
+  timestamps: ResolvedChatTimestamps
 }) {
   const { t: tr } = useTranslation('modals')
   const questions = Array.isArray(input?.questions) ? input.questions : []
@@ -4978,6 +5833,7 @@ function AskUserQuestionCard({
           {tr('askUser.submitError')} {submitError}
         </div>
       )}
+      <BubbleTimestampFooter ts={ts} timestamps={timestamps} />
     </div>
   )
 }
@@ -5002,19 +5858,28 @@ interface ToolHandler {
   requiresResponse: boolean
   // React 19 removed the global JSX namespace; ReactElement is the
   // type returned by JSX expressions and is API-stable across React majors.
-  render: (message: ChatMessage, sessionUid: string) => ReactElement
+  // _plans/2026-05-26-bubble-timestamps.md: handlers receive the
+  // resolved chat-timestamp settings so each card can render its
+  // own bottom-edge HH:MM stamp.
+  render: (
+    message: ChatMessage,
+    sessionUid: string,
+    timestamps: ResolvedChatTimestamps,
+  ) => ReactElement
 }
 
 const TOOL_HANDLERS: Record<string, ToolHandler> = {
   AskUserQuestion: {
     requiresResponse: true,
-    render: (message, sessionUid) => (
+    render: (message, sessionUid, timestamps) => (
       <AskUserQuestionCard
         sessionUid={sessionUid}
         toolUseId={message.tool!.tool_use_id || ''}
         permissionRequestId={message.tool!.permission_request_id}
         input={message.tool!.input as unknown as AskUserQuestionInput}
         status={message.tool!.status}
+        ts={message.ts}
+        timestamps={timestamps}
       />
     ),
   },
@@ -5025,8 +5890,12 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
   // See _plans/2026-05-20-stream-json-observed-contract.md.
   TodoWrite: {
     requiresResponse: false,
-    render: (message) => (
-      <TodoWriteCard input={message.tool!.input as unknown as TodoWriteInput} />
+    render: (message, _sessionUid, timestamps) => (
+      <TodoWriteCard
+        input={message.tool!.input as unknown as TodoWriteInput}
+        ts={message.ts}
+        timestamps={timestamps}
+      />
     ),
   },
   // Synthetic aggregator bubble for the Task* family. Created by the
@@ -5035,8 +5904,12 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
   // private to Glyph so claude can't emit it accidentally.
   [TASKS_PANEL_TOOL_NAME]: {
     requiresResponse: false,
-    render: (message) => (
-      <TasksPanelCard input={message.tool!.input as unknown as TasksPanelInput} />
+    render: (message, _sessionUid, timestamps) => (
+      <TasksPanelCard
+        input={message.tool!.input as unknown as TasksPanelInput}
+        ts={message.ts}
+        timestamps={timestamps}
+      />
     ),
   },
   // ExitPlanMode arrives via the MCP permission bridge with
@@ -5047,11 +5920,13 @@ const TOOL_HANDLERS: Record<string, ToolHandler> = {
   // to continue in.
   ExitPlanMode: {
     requiresResponse: true,
-    render: (message) => (
+    render: (message, _sessionUid, timestamps) => (
       <ExitPlanModeCard
         permissionRequestId={message.tool!.permission_request_id}
         input={message.tool!.input as unknown as ExitPlanModeInput}
         status={message.tool!.status}
+        ts={message.ts}
+        timestamps={timestamps}
       />
     ),
   },
@@ -5066,6 +5941,7 @@ function ToolBubble({
   sessionUid,
   findHighlights,
   findActiveMatch,
+  timestamps,
 }: {
   message: ChatMessage
   // Phase 1: session uid threaded so interactive tool bubbles can call
@@ -5073,6 +5949,12 @@ function ToolBubble({
   sessionUid: string
   findHighlights?: FindMatch[]
   findActiveMatch?: FindMatch | null
+  // _plans/2026-05-26-bubble-timestamps.md. Passed through to every
+  // render branch so the per-bubble HH:MM stamp lands on the default
+  // tool pill AND every interactive card (TodoWrite, AskUserQuestion,
+  // Tasks panel, ExitPlanMode, MCP-auth, stuck-session). Each card
+  // owns its own `<BubbleTimestampFooter>` placement.
+  timestamps: ResolvedChatTimestamps
 }) {
   // _plans/2026-05-22 §2.1: McpAuthCard takes a `t` prop so the auth-flow
   // copy lives in the locale files rather than the component. The chat
@@ -5089,7 +5971,7 @@ function ToolBubble({
       name: tool.name,
       requiresResponse: handler.requiresResponse,
     })
-    return handler.render(message, sessionUid)
+    return handler.render(message, sessionUid, timestamps)
   }
   // _plans/2026-05-22-claude-coverage-full-handling.md §2.1:
   // pattern-match `mcp__<server>__authenticate` /
@@ -5106,7 +5988,28 @@ function ToolBubble({
       verb: mcpAuth.verb,
       status: tool.status,
     })
-    return <McpAuthCard match={mcpAuth} status={tool.status} t={tr} />
+    // _plans/2026-05-26-bubble-timestamps.md. McpAuthCard is an
+    // inline-flex pill in a separate module that can't reverse-import
+    // BubbleTimestamp from App.tsx. Pre-format the strings here and
+    // pass them down. Null label = stamp suppressed (disabled or
+    // legacy data) so the pill renders exactly as before.
+    const mcpTimeLabel =
+      timestamps.enabled && message.ts !== undefined
+        ? formatBubbleTime(message.ts, timestamps.format)
+        : null
+    const mcpTimeTooltip =
+      timestamps.enabled && message.ts !== undefined
+        ? formatBubbleTooltip(message.ts, timestamps.format)
+        : null
+    return (
+      <McpAuthCard
+        match={mcpAuth}
+        status={tool.status}
+        t={tr}
+        timeLabel={mcpTimeLabel}
+        timeTooltip={mcpTimeTooltip}
+      />
+    )
   }
   // Phase 5b: catch-all for ANY tool that arrived via the MCP permission
   // bridge but doesn't have a dedicated handler above. Without this branch
@@ -5123,6 +6026,8 @@ function ToolBubble({
         toolName={tool.name}
         input={tool.input}
         status={tool.status}
+        ts={message.ts}
+        timestamps={timestamps}
       />
     )
   }
@@ -5241,6 +6146,18 @@ function ToolBubble({
           >
             ↳ subagent
           </span>
+        )}
+        {/* _plans/2026-05-26-bubble-timestamps.md. Trailing HH:MM stamp.
+            Subtle separator dot so the time doesn't collide visually
+            with the previous badge. */}
+        {timestamps.enabled && message.ts !== undefined && (
+          <>
+            <span aria-hidden className="opacity-30 px-0.5">·</span>
+            <BubbleTimestamp
+              ts={message.ts}
+              format={timestamps.format}
+            />
+          </>
         )}
       </div>
     </div>
@@ -6957,6 +7874,40 @@ function PluginsModal({ claudeHome, onOpenFile, onRevealFolder, onClose }: Plugi
   )
 }
 
+// _plans/2026-05-24-fork-session-handoff.md Phase 5. Default prompt that
+// runs through `claude --print --resume <id>` to produce the handoff
+// briefing the new session reads. The five sections are deliberate —
+// they cover what the next session needs without dragging the full
+// transcript. User can override via Settings → Fork → prompt template.
+//
+// Kept at module scope (not inside App) so the string literal is cached
+// across renders and easy for tests / future settings code to reference.
+const FORK_HANDOFF_PROMPT_DEFAULT = `You are summarizing this conversation so a new Claude session can pick up where this one left off. Write a focused handoff briefing in exactly this structure, in the same language as the conversation:
+
+## Goal
+One sentence: what we were trying to accomplish.
+
+## Decisions
+Bulleted list of decisions made and the reason for each. Skip dead ends unless the dead end teaches the next session something important.
+
+## Files & areas touched
+Bulleted list of file paths or modules with one-line "why this matters." Skip files that were only read and not relevant.
+
+## Current state
+What is working, what is half-done, what is broken. Be concrete.
+
+## Next step
+The single, specific next action a fresh session should take. Not "continue the work" — name the file, the function, or the question.
+
+Keep the whole briefing under 400 words. Plain text, no preamble, no closing remarks. If something is unknown to you, say so explicitly — do not invent. Do NOT quote API keys, tokens, credentials, or any other secret literally — refer to them by their role only (e.g. "the GitHub token", "the database password").`
+
+// Wrapper that prefixes the briefing before it lands as the first user
+// message of a forked session. Tells claude this is context (not a task
+// to execute) so it acknowledges and waits for the user's actual ask.
+function wrapHandoffBriefing(briefing: string): string {
+  return `[Handoff from a previous Claude session. Read for context, then wait for my next instruction. Do not start executing the "Next step" until I confirm.]\n\n${briefing}`
+}
+
 // Resume an archived session via /resume (Option C - Glyph-native session
 // archive). Lists `archivedSessions` sorted by `archivedAt` descending.
 // Picking a row creates a NEW tab pre-seeded with the archived session's
@@ -6995,6 +7946,15 @@ interface ClaudeProjectSessionMeta {
   // the council's full-text concerns are addressed by the cap + the
   // one-time build on sidebar open.
   searchPreview: string
+  // Glyph account whose `accounts/<uuid>/projects/` tree this session
+  // was found under. `null` for legacy sessions in the global
+  // `~/.claude/projects/`. Click/drag-out paths stamp this onto the
+  // new tab's `accountId` so `start_session` routes `--resume <id>` to
+  // the SAME CLAUDE_CONFIG_DIR that owns the JSONL. Without it, the
+  // save_sessions backstop stamps the window's default account onto
+  // the new tab and `claude --resume` fails with "No conversation
+  // found with session ID: …" when the source account ≠ default.
+  accountId: string | null
 }
 
 interface ResumePickerModalProps {
@@ -7003,6 +7963,18 @@ interface ResumePickerModalProps {
   onResumeClaude: (entry: ClaudeSessionMeta) => void
   onForget: (uid: string) => void
   onClose: () => void
+  // _plans/2026-05-24-fork-session-handoff.md Phase 4. Fork triggers the
+  // backend summary generation and (on success) opens ForkReviewModal —
+  // returned promise resolves when the row should leave its busy state
+  // (parent owns the review modal lifecycle). Errors surface inline on
+  // the row.
+  onFork: (entry: Session) => Promise<void>
+  onForkClaude: (entry: ClaudeSessionMeta) => Promise<void>
+  // Branch is synchronous — claude's native --fork-session is wired into
+  // the next turn's spawn, so there's nothing to await here. Parent
+  // creates the tab and closes the picker.
+  onBranch: (entry: Session) => void
+  onBranchClaude: (entry: ClaudeSessionMeta) => void
 }
 
 function ResumePickerModal({
@@ -7011,8 +7983,57 @@ function ResumePickerModal({
   onResumeClaude,
   onForget,
   onClose,
+  onFork,
+  onForkClaude,
+  onBranch,
+  onBranchClaude,
 }: ResumePickerModalProps) {
   const { t: tr } = useTranslation('modals')
+
+  // Per-row busy + error state for Fork. Keyed by uid for Glyph archive
+  // rows and by sessionId for claude-native rows. Cleared on success
+  // implicitly (parent closes the modal); on failure the error stays
+  // visible until the user clicks Retry or picks a different row.
+  const [forkBusyKeys, setForkBusyKeys] = useState<Set<string>>(new Set())
+  const [forkErrors, setForkErrors] = useState<Map<string, string>>(new Map())
+
+  const runFork = useCallback(
+    async (key: string, dispatch: () => Promise<void>) => {
+
+      console.info('[glyph fork] row dispatch', { key })
+      setForkErrors((prev) => {
+        if (!prev.has(key)) return prev
+        const next = new Map(prev)
+        next.delete(key)
+        return next
+      })
+      setForkBusyKeys((prev) => {
+        const next = new Set(prev)
+        next.add(key)
+        return next
+      })
+      try {
+        await dispatch()
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e)
+
+        console.error('[glyph fork] row error', { key, error: message })
+        setForkErrors((prev) => {
+          const next = new Map(prev)
+          next.set(key, message)
+          return next
+        })
+      } finally {
+        setForkBusyKeys((prev) => {
+          if (!prev.has(key)) return prev
+          const next = new Set(prev)
+          next.delete(key)
+          return next
+        })
+      }
+    },
+    []
+  )
 
   console.info('[glyph resume] ResumePickerModal rendered', { count: archived.length })
   // Option A: claude-native sessions read from ~/.claude/sessions/. Loaded
@@ -7182,12 +8203,12 @@ function ResumePickerModal({
                       )}
                     </div>
                   </button>
-                  <div className="px-3 pb-2 flex justify-start">
+                  <div className="px-3 pb-2 flex justify-between items-center gap-2 flex-wrap">
                     <button
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation()
-                         
+
                         console.info('[glyph resume] forget', { uid: entry.uid })
                         onForget(entry.uid)
                       }}
@@ -7195,7 +8216,68 @@ function ResumePickerModal({
                     >
                       {tr('resume.forget')}
                     </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        title={
+                          entry.claudeSessionId
+                            ? tr('resume.branchButtonTitle')
+                            : tr('resume.branchDisabledTitle')
+                        }
+                        disabled={!entry.claudeSessionId}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (!entry.claudeSessionId) return
+
+                          console.info('[glyph fork] branch click (archive)', {
+                            uid: entry.uid,
+                            claudeSessionId: entry.claudeSessionId,
+                          })
+                          onBranch(entry)
+                        }}
+                        className="text-[11px] px-2 py-1 rounded border border-default text-fg-2 hover:text-fg-1 hover:border-strong disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        ↪ {tr('resume.branchButton')}
+                      </button>
+                      <button
+                        type="button"
+                        title={
+                          entry.claudeSessionId
+                            ? tr('resume.forkButtonTitle')
+                            : tr('resume.branchDisabledTitle')
+                        }
+                        disabled={!entry.claudeSessionId || forkBusyKeys.has(entry.uid)}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (!entry.claudeSessionId) return
+                          void runFork(entry.uid, () => onFork(entry))
+                        }}
+                        className="text-[11px] px-2 py-1 rounded border border-default text-fg-2 hover:text-fg-1 hover:border-strong disabled:opacity-40 disabled:cursor-not-allowed"
+                      >
+                        {forkBusyKeys.has(entry.uid)
+                          ? tr('resume.forkBusy')
+                          : `✦ ${tr('resume.forkButton')}`}
+                      </button>
+                    </div>
                   </div>
+                  {forkErrors.has(entry.uid) && (
+                    <div className="px-3 pb-2 text-[11px] text-red-600 flex items-center gap-2" dir="auto">
+                      <span className="truncate">
+                        {tr('resume.forkError', { error: forkErrors.get(entry.uid) ?? '' })}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (!entry.claudeSessionId) return
+                          void runFork(entry.uid, () => onFork(entry))
+                        }}
+                        className="underline shrink-0 hover:text-red-700"
+                      >
+                        {tr('resume.forkRetry')}
+                      </button>
+                    </div>
+                  )}
                 </div>
               ))}
               </div>
@@ -7210,60 +8292,128 @@ function ResumePickerModal({
                 {tr('resume.claudeNativeHint')}
               </p>
               <div className="text-sm">
-                {claudeOnly.map((entry) => (
-                  <button
+                {claudeOnly.map((entry) => {
+                  const rowKey = entry.sessionId ?? entry.sourcePath
+                  return (
+                  <div
                     key={entry.sourcePath}
-                    type="button"
-                    onClick={() => {
-                       
-                      console.info('[glyph resume] pick (claude-native)', {
-                        sessionId: entry.sessionId,
-                        cwd: entry.cwd,
-                        kind: entry.kind,
-                      })
-                      onResumeClaude(entry)
-                    }}
-                    className="w-full text-right border border-default rounded-lg mb-2 p-3 hover:bg-surface-1 hover:border-strong"
+                    className="border border-default rounded-lg mb-2 hover:bg-surface-1"
                   >
-                    <div className="flex items-baseline justify-between gap-3">
-                      <span
-                        dir="ltr"
-                        className="font-mono text-xs text-fg-1 truncate"
+                    <button
+                      type="button"
+                      onClick={() => {
+
+                        console.info('[glyph resume] pick (claude-native)', {
+                          sessionId: entry.sessionId,
+                          cwd: entry.cwd,
+                          kind: entry.kind,
+                        })
+                        onResumeClaude(entry)
+                      }}
+                      className="w-full text-right p-3"
+                    >
+                      <div className="flex items-baseline justify-between gap-3">
+                        <span
+                          dir="ltr"
+                          className="font-mono text-xs text-fg-1 truncate"
+                        >
+                          {entry.cwd ?? '(unknown workspace)'}
+                        </span>
+                        <span
+                          dir="ltr"
+                          className="text-[11px] text-fg-3 font-mono shrink-0"
+                        >
+                          {formatHebrewDate(entry.startedAt ?? null)}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-fg-3 mt-1 flex items-center gap-3" dir="ltr">
+                        <span className="font-mono">
+                          {entry.sessionId?.slice(0, 8) ?? '-'}
+                        </span>
+                        {entry.kind && (
+                          <>
+                            <span>·</span>
+                            <span>{entry.kind}</span>
+                          </>
+                        )}
+                        {entry.entrypoint && (
+                          <>
+                            <span>·</span>
+                            <span>{entry.entrypoint}</span>
+                          </>
+                        )}
+                        {entry.version && (
+                          <>
+                            <span>·</span>
+                            <span>v{entry.version}</span>
+                          </>
+                        )}
+                      </div>
+                    </button>
+                    <div className="px-3 pb-2 flex justify-end items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        title={
+                          entry.sessionId
+                            ? tr('resume.branchButtonTitle')
+                            : tr('resume.branchDisabledTitle')
+                        }
+                        disabled={!entry.sessionId}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (!entry.sessionId) return
+
+                          console.info('[glyph fork] branch click (claude-native)', {
+                            sessionId: entry.sessionId,
+                            cwd: entry.cwd,
+                          })
+                          onBranchClaude(entry)
+                        }}
+                        className="text-[11px] px-2 py-1 rounded border border-default text-fg-2 hover:text-fg-1 hover:border-strong disabled:opacity-40 disabled:cursor-not-allowed"
                       >
-                        {entry.cwd ?? '(unknown workspace)'}
-                      </span>
-                      <span
-                        dir="ltr"
-                        className="text-[11px] text-fg-3 font-mono shrink-0"
+                        ↪ {tr('resume.branchButton')}
+                      </button>
+                      <button
+                        type="button"
+                        title={
+                          entry.sessionId
+                            ? tr('resume.forkButtonTitle')
+                            : tr('resume.branchDisabledTitle')
+                        }
+                        disabled={!entry.sessionId || forkBusyKeys.has(rowKey)}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (!entry.sessionId) return
+                          void runFork(rowKey, () => onForkClaude(entry))
+                        }}
+                        className="text-[11px] px-2 py-1 rounded border border-default text-fg-2 hover:text-fg-1 hover:border-strong disabled:opacity-40 disabled:cursor-not-allowed"
                       >
-                        {formatHebrewDate(entry.startedAt ?? null)}
-                      </span>
+                        {forkBusyKeys.has(rowKey)
+                          ? tr('resume.forkBusy')
+                          : `✦ ${tr('resume.forkButton')}`}
+                      </button>
                     </div>
-                    <div className="text-[11px] text-fg-3 mt-1 flex items-center gap-3" dir="ltr">
-                      <span className="font-mono">
-                        {entry.sessionId?.slice(0, 8) ?? '-'}
-                      </span>
-                      {entry.kind && (
-                        <>
-                          <span>·</span>
-                          <span>{entry.kind}</span>
-                        </>
-                      )}
-                      {entry.entrypoint && (
-                        <>
-                          <span>·</span>
-                          <span>{entry.entrypoint}</span>
-                        </>
-                      )}
-                      {entry.version && (
-                        <>
-                          <span>·</span>
-                          <span>v{entry.version}</span>
-                        </>
-                      )}
-                    </div>
-                  </button>
-                ))}
+                    {forkErrors.has(rowKey) && (
+                      <div className="px-3 pb-2 text-[11px] text-red-600 flex items-center gap-2" dir="auto">
+                        <span className="truncate">
+                          {tr('resume.forkError', { error: forkErrors.get(rowKey) ?? '' })}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            if (!entry.sessionId) return
+                            void runFork(rowKey, () => onForkClaude(entry))
+                          }}
+                          className="underline shrink-0 hover:text-red-700"
+                        >
+                          {tr('resume.forkRetry')}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                  )
+                })}
               </div>
             </div>
           )}
@@ -7273,6 +8423,241 @@ function ResumePickerModal({
         </div>
         <div className="px-6 py-2 border-t border-default bg-surface-1 text-xs text-fg-2 text-center">
           {tr('resume.footer')}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// _plans/2026-05-24-fork-session-handoff.md Phase 3. Review-before-send
+// surface for Fork: shows the AI-generated handoff briefing in an
+// editable textarea so the user can scrub secrets (rule 13), tighten
+// emphasis, or regenerate before it lands as the first user message of
+// a fresh session. Strictly UI — all summary generation happens in the
+// backend `glyph_fork_session_summary` command; this component only
+// edits and emits.
+interface ForkReviewModalProps {
+  briefing: string
+  sourceShortId: string
+  durationMs: number
+  modelUsed: string | null
+  // Fired with the (possibly edited) briefing text on Send. Caller is
+  // responsible for closing the modal after creating the new tab.
+  onSend: (editedBriefing: string) => void
+  // Fired on Esc / backdrop / Cancel / Copy. Caller closes the modal.
+  onCancel: () => void
+  // Re-runs the backend summary call. Returns the fresh result so this
+  // component can swap in the new briefing without remount. Errors
+  // propagate; caller decides whether to surface a toast or leave the
+  // old briefing in place.
+  onRegenerate: () => Promise<{ briefing: string; durationMs: number; modelUsed: string | null }>
+}
+
+function ForkReviewModal({
+  briefing,
+  sourceShortId,
+  durationMs,
+  modelUsed,
+  onSend,
+  onCancel,
+  onRegenerate,
+}: ForkReviewModalProps) {
+  const { t: tr } = useTranslation('modals')
+  const [edited, setEdited] = useState(briefing)
+  const [currentDuration, setCurrentDuration] = useState(durationMs)
+  const [currentModel, setCurrentModel] = useState(modelUsed)
+  const [regenerating, setRegenerating] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const [regenError, setRegenError] = useState<string | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+
+
+  console.info('[glyph fork] review modal rendered', {
+    briefingLength: edited.length,
+    sourceShortId,
+    regenerating,
+  })
+
+  // Focus the textarea on first mount so the lazy-user path (rule 10)
+  // is one keystroke away from editing. Mount-only by design — re-
+  // focusing on every prop change would steal focus from the user
+  // mid-edit when regenerate completes.
+  useEffect(() => {
+
+    console.info('[glyph fork] review modal mounted')
+    textareaRef.current?.focus()
+    return () => {
+
+      console.info('[glyph fork] review modal unmounted')
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only focus; intentional
+  }, [])
+
+  // No useEffect-from-props sync needed: regenerate updates local
+  // state directly in handleRegenerate (see below), and prop changes
+  // can ONLY originate from a regenerate the user just initiated. Any
+  // such drift is harmless because the parent's pendingForkReview
+  // update and the local setEdited resolve to the same value.
+
+  const handleSend = useCallback(() => {
+
+    console.info('[glyph fork] send', { briefingLength: edited.length })
+    onSend(edited)
+  }, [edited, onSend])
+
+  const handleCopy = useCallback(async () => {
+
+    console.info('[glyph fork] copy and cancel', { briefingLength: edited.length })
+    try {
+      await navigator.clipboard.writeText(edited)
+      setCopied(true)
+      // Brief affordance flash before dismissing — gives the user
+      // visual confirmation the copy happened before the modal closes.
+      window.setTimeout(() => {
+        onCancel()
+      }, 600)
+    } catch (e) {
+
+      console.error('[glyph fork] copy failed', e)
+    }
+  }, [edited, onCancel])
+
+  const handleRegenerate = useCallback(async () => {
+
+    console.info('[glyph fork] regenerate dispatch')
+    setRegenerating(true)
+    setRegenError(null)
+    try {
+      const result = await onRegenerate()
+      setEdited(result.briefing)
+      setCurrentDuration(result.durationMs)
+      setCurrentModel(result.modelUsed)
+
+      console.info('[glyph fork] regenerate done', {
+        briefingLength: result.briefing.length,
+        durationMs: result.durationMs,
+      })
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e)
+
+      console.error('[glyph fork] regenerate failed', { error: message })
+      setRegenError(message)
+    } finally {
+      setRegenerating(false)
+    }
+  }, [onRegenerate])
+
+  // Keyboard: Esc cancels, Ctrl/Cmd+Enter sends. Mirrors the established
+  // convention in other Glyph modals (RenameModal, GoalModal, etc.).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return
+      if (e.key === 'Escape') {
+        e.preventDefault()
+
+        console.info('[glyph fork] cancel', { reason: 'esc' })
+        onCancel()
+      } else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault()
+        if (!regenerating && edited.trim()) {
+          handleSend()
+        }
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onCancel, handleSend, regenerating, edited])
+
+  const durationSec = (currentDuration / 1000).toFixed(1)
+  const footerText = currentModel
+    ? tr('fork.durationFooter', { seconds: durationSec, model: currentModel })
+    : tr('fork.durationFooterDefaultModel', { seconds: durationSec })
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+      onClick={() => {
+
+        console.info('[glyph fork] cancel', { reason: 'backdrop' })
+        onCancel()
+      }}
+    >
+      <div
+        dir="rtl"
+        onClick={(e) => e.stopPropagation()}
+        className="max-w-2xl w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden flex flex-col max-h-[85vh]"
+      >
+        <div className="px-6 py-4 border-b border-default flex items-center justify-between">
+          <h2 className="text-lg font-semibold text-fg-1">
+            {tr('fork.title')}
+          </h2>
+          <button
+            onClick={() => {
+
+              console.info('[glyph fork] cancel', { reason: 'close-x' })
+              onCancel()
+            }}
+            className="text-fg-3 hover:text-fg-1 text-2xl leading-none"
+            aria-label={tr('fork.closeAria')}
+          >
+            ×
+          </button>
+        </div>
+        <div className="px-6 py-4 flex-1 overflow-y-auto">
+          <p className="text-sm text-fg-2 mb-3" dir="auto">{tr('fork.intro')}</p>
+          <label className="text-xs font-semibold text-fg-2 uppercase tracking-wide block mb-2">
+            {tr('fork.briefingLabel')}
+            <span className="font-normal normal-case font-mono text-[11px] text-fg-3 ms-2" dir="ltr">
+              · {sourceShortId}
+            </span>
+          </label>
+          <textarea
+            ref={textareaRef}
+            value={edited}
+            onChange={(e) => setEdited(e.target.value)}
+            dir="auto"
+            disabled={regenerating}
+            className="w-full min-h-[280px] bg-surface-1 border border-default rounded-lg p-3 text-sm font-mono text-fg-1 focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 disabled:opacity-50"
+          />
+          {regenError && (
+            <p className="text-xs text-red-600 mt-2" dir="auto">
+              {tr('resume.forkError', { error: regenError })}
+            </p>
+          )}
+          <p className="text-[11px] text-fg-3 mt-2 text-center" dir="auto">
+            {footerText}
+          </p>
+        </div>
+        <div className="px-6 py-3 border-t border-default bg-surface-1 flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-2">
+            <button
+              onClick={onCancel}
+              className="text-sm px-4 py-1.5 rounded-lg border border-strong hover:bg-surface-0"
+            >
+              {tr('fork.cancelButton')}
+            </button>
+            <button
+              onClick={handleCopy}
+              className="text-sm px-3 py-1.5 rounded-lg text-fg-2 hover:text-fg-1 border border-default"
+            >
+              {copied ? tr('fork.copied') : tr('fork.copyButton')}
+            </button>
+            <button
+              onClick={handleRegenerate}
+              disabled={regenerating}
+              className="text-sm px-3 py-1.5 rounded-lg text-fg-2 hover:text-fg-1 border border-default disabled:opacity-50"
+            >
+              {regenerating ? tr('fork.regenerating') : tr('fork.regenerateButton')}
+            </button>
+          </div>
+          <button
+            onClick={handleSend}
+            disabled={regenerating || !edited.trim()}
+            className="text-sm px-4 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:bg-border-strong"
+          >
+            {tr('fork.sendButton')}
+            <span className="text-[10px] opacity-70 ms-2" dir="ltr">{tr('fork.sendHint')}</span>
+          </button>
         </div>
       </div>
     </div>
@@ -7511,10 +8896,14 @@ function NoticeBubble({
   message,
   findHighlights,
   findActiveMatch,
+  timestamps,
 }: {
   message: ChatMessage
   findHighlights?: FindMatch[]
   findActiveMatch?: FindMatch | null
+  // _plans/2026-05-26-bubble-timestamps.md. Trailing stamp on the
+  // same row as the ℹ icon, anchored to the inline-end edge.
+  timestamps: ResolvedChatTimestamps
 }) {
   // Per-line direction detection. A single `dir="auto"` on the whole text
   // block forces ONE direction (LTR or RTL) based on the first strong
@@ -7567,6 +8956,17 @@ function NoticeBubble({
                 </div>
               )
             })}
+            {timestamps.enabled && message.ts !== undefined && (
+              // _plans/2026-05-26-bubble-timestamps.md. Notices land in
+              // the chat for system events (/agents output, hook fires,
+              // summary inserts) — time is useful debug context.
+              <div dir="ltr" className="mt-1 text-end leading-none">
+                <BubbleTimestamp
+                  ts={message.ts}
+                  format={timestamps.format}
+                />
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -7586,10 +8986,14 @@ function DiffBubble({
   message,
   findHighlights,
   findActiveMatch,
+  timestamps,
 }: {
   message: ChatMessage
   findHighlights?: FindMatch[]
   findActiveMatch?: FindMatch | null
+  // _plans/2026-05-26-bubble-timestamps.md. Lands inside the diff
+  // card's header row, next to the exit-code badge.
+  timestamps: ResolvedChatTimestamps
 }) {
   const { t: tr } = useTranslation('chat')
   const diff = message.diff
@@ -7599,6 +9003,7 @@ function DiffBubble({
         message={message}
         findHighlights={findHighlights}
         findActiveMatch={findActiveMatch}
+        timestamps={timestamps}
       />
     )
   }
@@ -7674,6 +9079,12 @@ function DiffBubble({
             {lines.length === 0 && diff.exitCode === 0 && (
               <span className="text-emerald-600">{tr('diff.noChanges')}</span>
             )}
+            {timestamps.enabled && message.ts !== undefined && (
+              <BubbleTimestamp
+                ts={message.ts}
+                format={timestamps.format}
+              />
+            )}
             <button
               onClick={copy}
               className="text-fg-2 hover:text-fg-1 text-xs px-2 py-0.5 rounded border border-default bg-surface-0 hover:bg-surface-1"
@@ -7746,11 +9157,15 @@ function ShellBubble({
   onTogglePrompt,
   findHighlights,
   findActiveMatch,
+  timestamps,
 }: {
   message: ChatMessage
   onTogglePrompt?: (messageId: string) => void
   findHighlights?: FindMatch[]
   findActiveMatch?: FindMatch | null
+  // _plans/2026-05-26-bubble-timestamps.md. Sits in the header row
+  // next to the duration label.
+  timestamps: ResolvedChatTimestamps
 }) {
   const { t: tr } = useTranslation('chat')
   const shell = message.shell
@@ -7760,6 +9175,7 @@ function ShellBubble({
         message={message}
         findHighlights={findHighlights}
         findActiveMatch={findActiveMatch}
+        timestamps={timestamps}
       />
     )
   }
@@ -7846,6 +9262,12 @@ function ShellBubble({
             <span dir="ltr" className="text-fg-3 font-mono">
               {durationLabel}
             </span>
+            {timestamps.enabled && message.ts !== undefined && (
+              <BubbleTimestamp
+                ts={message.ts}
+                format={timestamps.format}
+              />
+            )}
             {shell.timedOut ? (
               <span dir="ltr" className="text-amber-600 font-mono">
                 timeout
@@ -7989,6 +9411,9 @@ function ChatBubble({
   findOpts,
   onQuote,
   onAssistantContextMenu,
+  onUserContextMenu,
+  onHide,
+  timestamps,
 }: {
   message: ChatMessage
   // Phase 1 (harness coverage v0.1): the session uid is required so interactive
@@ -8010,6 +9435,19 @@ function ChatBubble({
   // roles ignore them. See _plans/2026-05-24-quote-reply.md.
   onQuote?: (messageId: string, text: string) => void
   onAssistantContextMenu?: (e: React.MouseEvent, message: ChatMessage) => void
+  // Right-click on a user bubble (_plans/2026-05-24-hide-bubbles.md
+  // Phase 4). Separate from the assistant version because the menu
+  // items differ — assistant has Quote + Hide, user has only Hide.
+  onUserContextMenu?: (e: React.MouseEvent, message: ChatMessage) => void
+  // Hide-bubble hook (_plans/2026-05-24-hide-bubbles.md). Forwarded
+  // to User/AssistantBubble only — tool / thinking / notice / diff /
+  // shell variants don't get a per-bubble hide affordance in v1.
+  onHide?: (messageId: string) => void
+  // _plans/2026-05-26-bubble-timestamps.md. Resolved chat-timestamp
+  // settings. Every bubble variant takes this and decides whether to
+  // render a corner HH:MM stamp + how to format it. `enabled: false`
+  // skips the stamp entirely.
+  timestamps: ResolvedChatTimestamps
 }) {
   if (message.role === 'thinking')
     return (
@@ -8017,6 +9455,7 @@ function ChatBubble({
         message={message}
         findHighlights={findHighlights}
         findActiveMatch={findActiveMatch}
+        timestamps={timestamps}
       />
     )
   if (message.role === 'tool')
@@ -8026,6 +9465,7 @@ function ChatBubble({
         sessionUid={sessionUid}
         findHighlights={findHighlights}
         findActiveMatch={findActiveMatch}
+        timestamps={timestamps}
       />
     )
   if (message.role === 'notice')
@@ -8034,6 +9474,7 @@ function ChatBubble({
         message={message}
         findHighlights={findHighlights}
         findActiveMatch={findActiveMatch}
+        timestamps={timestamps}
       />
     )
   if (message.role === 'diff')
@@ -8042,6 +9483,7 @@ function ChatBubble({
         message={message}
         findHighlights={findHighlights}
         findActiveMatch={findActiveMatch}
+        timestamps={timestamps}
       />
     )
   if (message.role === 'shell')
@@ -8051,6 +9493,7 @@ function ChatBubble({
         onTogglePrompt={onShellTogglePrompt}
         findHighlights={findHighlights}
         findActiveMatch={findActiveMatch}
+        timestamps={timestamps}
       />
     )
   return message.role === 'user' ? (
@@ -8059,6 +9502,9 @@ function ChatBubble({
       onPendingAction={onPendingAction}
       findHighlights={findHighlights}
       findActiveMatch={findActiveMatch}
+      onContextMenu={onUserContextMenu}
+      onHide={onHide}
+      timestamps={timestamps}
     />
   ) : (
     <AssistantBubble
@@ -8068,6 +9514,8 @@ function ChatBubble({
       findActiveMatch={findActiveMatch}
       onQuote={onQuote}
       onContextMenu={onAssistantContextMenu}
+      onHide={onHide}
+      timestamps={timestamps}
     />
   )
 }
@@ -8092,6 +9540,11 @@ interface TabStripProps {
   // colors" as a UX requirement. Empty map = no indicator (single-
   // account or pre-load), tab renders as v0.3.
   accountColorById: Record<string, string>
+  // _plans/2026-05-25-per-tab-github-repo-pin.md. When true, render
+  // a small `owner/repo` chip after the tab title for sessions that
+  // carry a `github` binding. Hidden when false so a power user who
+  // turned the chip off in Settings sees the unadorned tab.
+  showGithubChip: boolean
 }
 
 function TabStrip({
@@ -8108,6 +9561,7 @@ function TabStrip({
   onDragOut,
   onReorder,
   accountColorById,
+  showGithubChip,
 }: TabStripProps) {
   const { t: tr } = useTranslation(['chrome', 'modals'])
   // Chrome-style tab tear-off:
@@ -8391,7 +9845,7 @@ function TabStrip({
                   }
                 : null),
             }}
-            className={`group cursor-pointer flex items-center gap-2 px-3 py-2 border-l border-default text-sm shrink-0 max-w-[220px] ${
+            className={`group cursor-pointer flex items-center gap-2 px-3 py-2 border-l border-default text-sm shrink-0 max-w-[280px] ${
               isActive
                 ? 'bg-surface-0 text-fg-1'
                 : 'text-fg-2 hover:bg-surface-1'
@@ -8465,6 +9919,69 @@ function TabStrip({
             ) : (
               <span className="truncate" dir={detectDir(s.title)}>
                 {s.title}
+              </span>
+            )}
+            {!isRenaming && showGithubChip && s.github && (
+              // _plans/2026-05-25-per-tab-github-repo-pin.md. Compact
+              // `owner/repo` chip showing the pinned GitHub binding.
+              // Yoav 2026-05-26: the chip used to be one big click target
+              // that opened the repo on github.com, which stole clicks
+              // from the tab itself (you'd hit the chip when you meant
+              // to switch tabs). Now: the chip is informational and
+              // clicks bubble up to the tab's onClick (= select). Only
+              // the small trailing ↗ icon opens the repo, with its own
+              // stopPropagation. Right-click on the tab still owns
+              // pin/change/unpin via the context menu.
+              <span
+                title={tr('chrome:menus.pinnedRepo', {
+                  repo: s.github.repoNameWithOwner,
+                })}
+                dir="ltr"
+                className="hidden md:inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono text-fg-3 border border-default bg-surface-1 shrink min-w-0 max-w-[140px]"
+              >
+                <svg
+                  viewBox="0 0 16 16"
+                  className="w-3 h-3 shrink-0"
+                  fill="currentColor"
+                  aria-hidden
+                >
+                  <path d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.39v-1.39c-2.22.48-2.69-1.07-2.69-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.72 1.23 1.88.87 2.34.67.07-.52.28-.87.51-1.07-1.77-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.22 2.2.82a7.62 7.62 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.74.54 1.49v2.21c0 .22.15.46.55.39A8 8 0 0 0 8 0z" />
+                </svg>
+                <span className="truncate min-w-0">
+                  {s.github.repoNameWithOwner}
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation()
+                    console.info('[github chip] open-repo', {
+                      uid: s.uid,
+                      repo: s.github!.repoNameWithOwner,
+                    })
+                    void openUrl(s.github!.remoteUrl)
+                  }}
+                  title={tr('chrome:menus.openOnGithub', {
+                    repo: s.github.repoNameWithOwner,
+                  })}
+                  aria-label={tr('chrome:menus.openOnGithub', {
+                    repo: s.github.repoNameWithOwner,
+                  })}
+                  className="shrink-0 p-0 bg-transparent border-0 opacity-50 hover:opacity-100 hover:text-fg-1 leading-none cursor-pointer"
+                >
+                  <svg
+                    viewBox="0 0 16 16"
+                    className="w-3 h-3"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.75"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden
+                  >
+                    <path d="M6 4h6v6" />
+                    <path d="M11.5 4.5 4.5 11.5" />
+                  </svg>
+                </button>
               </span>
             )}
             <span
@@ -11813,6 +13330,13 @@ interface ComposerProps {
   pendingQuote?: { sourceMessageId: string; text: string }
   // Dismiss the pending quote (× button on the card).
   onClearQuote?: () => void
+  // _plans/2026-05-24-hide-bubbles.md Phase 8 follow-up. True when
+  // the source bubble for the pending quote is in the session's
+  // hiddenMessageIds. The card renders a small "(source hidden)"
+  // suffix so the user knows why the highlighted source isn't in
+  // the transcript anymore. The quote text itself stays valid —
+  // it was captured at quote time, not by reference.
+  quoteSourceHidden?: boolean
 }
 
 function Composer({
@@ -11843,6 +13367,7 @@ function Composer({
   imageVisionEnabled: composerVisionEnabled,
   pendingQuote,
   onClearQuote,
+  quoteSourceHidden,
 }: ComposerProps) {
   const { t: tr, i18n: composerI18n } = useTranslation(['chat', 'common'])
   // UI direction for the empty-textarea placeholder. When the user
@@ -12682,6 +14207,7 @@ function Composer({
               <AttachmentChip
                 key={a.uid}
                 attachment={a}
+                siblings={attachments}
                 onRemove={() => removeAttachment(a.uid)}
                 visionEnabled={composerVisionEnabled}
               />
@@ -12738,6 +14264,11 @@ function Composer({
             <div className="flex-1 min-w-0">
               <div className="text-[11px] font-semibold text-fg-2 mb-0.5">
                 {tr('chat:quote.cardHeader')}
+                {quoteSourceHidden && (
+                  <span className="ms-2 text-fg-3 font-normal text-[10px]">
+                    ({tr('chat:quote.sourceHidden')})
+                  </span>
+                )}
               </div>
               <div
                 className="text-xs text-fg-1 whitespace-pre-wrap break-words overflow-hidden"
@@ -13151,6 +14682,7 @@ function toPersistable(s: Session) {
     manuallyRenamed: s.manuallyRenamed,
     muted: s.muted,
     composerDraft: s.composerDraft,
+    hiddenMessageIds: s.hiddenMessageIds,
     messages: s.messages.map((m) => ({
       ...m,
       attachments: m.attachments?.map((a) => ({
@@ -13186,6 +14718,7 @@ function fromPersisted(raw: unknown): Session {
       ...m,
       attachments: m.attachments?.map((a) => ({ ...a, previewUrl: undefined })),
     })),
+    hiddenMessageIds: s.hiddenMessageIds ?? undefined,
     totalCost: s.totalCost ?? 0,
     totalTokens: s.totalTokens ?? { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
     model: s.model ?? '-',
@@ -13213,6 +14746,45 @@ function fromPersisted(raw: unknown): Session {
     muted: s.muted ?? false,
     composerDraft: s.composerDraft ?? '',
   }
+}
+
+// ─── Hide-bubble helper ────────────────────────────────────────────────
+// Resolves the set of message IDs that one Hide click should sweep,
+// based on the role of the starting message. See
+// _plans/2026-05-24-hide-bubbles.md "Coupled cleanup".
+//
+//   user  → the user msg + every subsequent non-user msg until the next
+//           user msg (catches the paired assistant turn and any tool /
+//           thinking / notice cards bound to it).
+//   else  → the starting msg + any immediately-following non-user,
+//           non-assistant cards (tool, thinking, notice, diff, shell)
+//           that belong to the same turn. Stops at the next user OR
+//           the next assistant text msg.
+//
+// Pure: takes the current messages array + opts, returns IDs only —
+// no React, no Session shape, no side effects.
+function resolveHideRange(
+  messages: ChatMessage[],
+  startId: string,
+  opts: { includeToolCards: boolean }
+): { ids: string[]; startRole: ChatMessage['role'] } | null {
+  const startIdx = messages.findIndex((m) => m.id === startId)
+  if (startIdx < 0) return null
+  const startRole = messages[startIdx].role
+  const ids: string[] = [startId]
+  for (let i = startIdx + 1; i < messages.length; i++) {
+    const m = messages[i]
+    if (startRole === 'user') {
+      // "Hide exchange" sweeps the whole turn unconditionally —
+      // includeToolCards only governs the assistant-hide path.
+      if (m.role === 'user') break
+    } else {
+      if (m.role === 'user' || m.role === 'assistant') break
+      if (!opts.includeToolCards) break
+    }
+    ids.push(m.id)
+  }
+  return { ids, startRole }
 }
 
 // ─── Cross-window archive broadcasters ─────────────────────────────────
@@ -13295,6 +14867,16 @@ interface PaneSurfaceHost {
   // Quote-reply (see _plans/2026-05-24-quote-reply.md)
   handleSetQuote: (paneUid: string, sourceMessageId: string, text: string) => void
   handleClearQuote: (paneUid: string) => void
+  // Hide-bubble (_plans/2026-05-24-hide-bubbles.md). Adds messageId
+  // (plus any coupled-cleanup IDs the handler resolves) to the
+  // session's hiddenMessageIds and pops the undo toast. The handler
+  // owns the role-based sweep — callers just pass the clicked id.
+  handleHideMessage: (paneUid: string, messageId: string) => void
+  // Restore a specific set of hidden IDs (used by the in-transcript
+  // gap pill's Show link). Independent of the undo-toast path, which
+  // carries its own snapshot — this one is the permanent-restore
+  // affordance for runs whose toast window has already closed.
+  handleRestoreHiddenIds: (paneUid: string, ids: string[]) => void
 
   // Toolbar callbacks
   // step-1 TODO: signatures use union literals inside App. Tighten when
@@ -13363,6 +14945,32 @@ interface PaneSurfaceHost {
   workspaceFiles: any
   glyphSettings: GlyphSettings
   updateGlyphSettings: (patch: Partial<GlyphSettings>) => void
+
+  // _plans/2026-05-25-per-tab-github-repo-pin.md: auto-detect pill
+  // wiring. The pill lives inline in the empty-state body of the
+  // active pane, so PaneSurface needs the candidate + the dismissal
+  // setters in its host bag.
+  pillCandidate: {
+    sessionUid: string
+    host: string
+    owner: string
+    repo: string
+    repoNameWithOwner: string
+    remoteUrl: string
+    defaultBranch: string | null
+  } | null
+  setPillCandidate: React.Dispatch<
+    React.SetStateAction<{
+      sessionUid: string
+      host: string
+      owner: string
+      repo: string
+      repoNameWithOwner: string
+      remoteUrl: string
+      defaultBranch: string | null
+    } | null>
+  >
+  setPillDismissedNotNow: React.Dispatch<React.SetStateAction<Set<string>>>
 }
 
 interface PaneSurfaceProps {
@@ -13395,6 +15003,7 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
   // are stable across renders even though the `host` bag itself isn't.
   const paneUid = pane?.uid
   const hostHandleSetQuote = host.handleSetQuote
+  const hostHandleHideMessage = host.handleHideMessage
   const hostOpenContextMenu = host.openContextMenu
   const hostTr = host.tr
   const stableOnQuote = useCallback(
@@ -13418,11 +15027,54 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
             label: hostTr('chat:quote.contextMenu'),
             action: () => hostHandleSetQuote(paneUid, msg.id, quoteText),
           },
+          {
+            id: 'hide-message',
+            label: hostTr('chat:hide.hideMessage'),
+            action: () => hostHandleHideMessage(paneUid, msg.id),
+          },
         ],
         'assistant-bubble'
       )
     },
-    [paneUid, hostHandleSetQuote, hostOpenContextMenu, hostTr]
+    [paneUid, hostHandleSetQuote, hostHandleHideMessage, hostOpenContextMenu, hostTr]
+  )
+  // Right-click on a user bubble. v1 menu is a single item — "Hide
+  // exchange" — kept symmetric with the hover button. Pending bubbles
+  // suppress this at the source (UserBubble checks `pending` before
+  // wiring onContextMenu).
+  const stableOnUserContextMenu = useCallback(
+    (e: React.MouseEvent, msg: ChatMessage) => {
+      if (!paneUid) return
+      hostOpenContextMenu(
+        e,
+        [
+          {
+            id: 'hide-exchange',
+            label: hostTr('chat:hide.hideExchange'),
+            action: () => hostHandleHideMessage(paneUid, msg.id),
+          },
+        ],
+        'user-bubble'
+      )
+    },
+    [paneUid, hostHandleHideMessage, hostOpenContextMenu, hostTr]
+  )
+  // Stable callback for the hover "Hide" button on bubbles. Matches
+  // the same pattern as stableOnQuote / stableOnAssistantContextMenu —
+  // without it, the chat-list .map() would pass an inline arrow as
+  // `onHide` to every ChatBubble, breaking AssistantBubble's memo
+  // shallow-compare every render and triggering selection loss.
+  // This is the third-time-burned pattern (commits 7e34df7, e47bf05,
+  // and now this) — the markdown-body split above is the structural
+  // guarantee, this is the per-prop discipline that matches the
+  // existing convention. If you add another callback prop to the
+  // bubble, add a stable wrapper here too.
+  const stableOnHide = useCallback(
+    (messageId: string) => {
+      if (!paneUid) return
+      hostHandleHideMessage(paneUid, messageId)
+    },
+    [paneUid, hostHandleHideMessage]
   )
   return (
     <>
@@ -13568,38 +15220,304 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
                 <p className="text-sm mt-2">{host.tr('chat:empty.body')}</p>
               </div>
             )}
-            {pane?.messages.map((m) => (
-              <ChatBubble
-                key={m.id}
-                message={m}
-                sessionUid={pane.uid}
-                onPendingAction={
-                  m.pending
-                    ? (action) => {
-                        if (action === 'fire') host.handleQueueFireNow(pane.uid, m.id)
-                        else host.handleQueueCancel(pane.uid, m.id)
+            {/* _plans/2026-05-25-per-tab-github-repo-pin.md: auto-detect
+                pill. Renders once per session when (a) the active session
+                matches this pane, (b) Glyph detected a GitHub-backed
+                origin in the cwd, (c) the binding is still empty, and
+                (d) the user hasn't dismissed the offer this session.
+                The "Don't ask for this folder" choice is persisted via
+                the Rust suppress list; "Not now" is in-memory only. */}
+            {pane &&
+              pane.messages.length === 0 &&
+              !pane.github &&
+              host.pillCandidate &&
+              host.pillCandidate.sessionUid === pane.uid && (
+                <div className="mx-auto max-w-2xl mt-2 mb-6 px-4 py-3 rounded-lg border border-default bg-surface-1 flex flex-col gap-3">
+                  <div className="flex items-start gap-3">
+                    <svg
+                      viewBox="0 0 16 16"
+                      className="w-5 h-5 mt-0.5 shrink-0 text-fg-2"
+                      fill="currentColor"
+                      aria-hidden
+                    >
+                      <path d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.39v-1.39c-2.22.48-2.69-1.07-2.69-1.07-.36-.92-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.72 1.23 1.88.87 2.34.67.07-.52.28-.87.51-1.07-1.77-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.22 2.2.82a7.62 7.62 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.74.54 1.49v2.21c0 .22.15.46.55.39A8 8 0 0 0 8 0z" />
+                    </svg>
+                    <p className="text-sm text-fg-1 leading-relaxed">
+                      {host.tr('chat:autoBindPill.message', {
+                        repo: host.pillCandidate.repoNameWithOwner,
+                      })}
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cwd = pane.workspaceCwd ?? ''
+                        const candidate = host.pillCandidate!
+                        console.info('[github auto-bind] pill dismissed', {
+                          uid: pane.uid,
+                          kind: 'dont-ask',
+                          cwd,
+                        })
+                        void invoke('glyph_github_autobind_suppress', { cwd })
+                          .catch((e) =>
+                            console.warn(
+                              '[github auto-bind] suppress error',
+                              String(e),
+                            ),
+                          )
+                        // Clear immediately so the pill disappears
+                        // without waiting for the next effect tick.
+                        if (
+                          host.pillCandidate?.sessionUid === pane.uid &&
+                          host.pillCandidate.repoNameWithOwner ===
+                            candidate.repoNameWithOwner
+                        ) {
+                          host.setPillCandidate(null)
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded text-xs text-fg-3 hover:text-fg-1"
+                    >
+                      {host.tr('chat:autoBindPill.dontAsk')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        console.info('[github auto-bind] pill dismissed', {
+                          uid: pane.uid,
+                          kind: 'not-now',
+                        })
+                        host.setPillDismissedNotNow((prev) => {
+                          const next = new Set(prev)
+                          next.add(pane.uid)
+                          return next
+                        })
+                        host.setPillCandidate(null)
+                      }}
+                      className="px-3 py-1.5 rounded text-xs text-fg-2 hover:text-fg-1"
+                    >
+                      {host.tr('chat:autoBindPill.notNow')}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const candidate = host.pillCandidate!
+                        console.info('[github auto-bind] pill accepted', {
+                          uid: pane.uid,
+                          repo: candidate.repoNameWithOwner,
+                        })
+                        void (async () => {
+                          try {
+                            const binding = await invoke<import('./App').GitHubBinding>(
+                              'glyph_github_validate_binding',
+                              {
+                                host: candidate.host,
+                                // The active gh account is the safest
+                                // default for auto-bind. If validation
+                                // 404s under that account, the user can
+                                // open the picker and try a different one.
+                                accountLogin: await (async () => {
+                                  try {
+                                    const accounts = await invoke<
+                                      { login: string; active: boolean }[]
+                                    >('glyph_github_list_accounts')
+                                    const a =
+                                      accounts.find((x) => x.active) ??
+                                      accounts[0] ??
+                                      null
+                                    return a?.login ?? ''
+                                  } catch {
+                                    return ''
+                                  }
+                                })(),
+                                repoNameWithOwner: candidate.repoNameWithOwner,
+                                cloneDir: pane.workspaceCwd ?? '',
+                                tokenSource: 'gh-oauth',
+                              },
+                            )
+                            console.info('[github pin] applied', {
+                              uid: pane.uid,
+                              repo: binding.repoNameWithOwner,
+                              source: 'autobind',
+                            })
+                            host.setSessions((prev) =>
+                              prev.map((s) =>
+                                s.uid === pane.uid
+                                  ? { ...s, github: binding }
+                                  : s,
+                              ),
+                            )
+                            host.setPillCandidate(null)
+                          } catch (e) {
+                            console.warn(
+                              '[github auto-bind] pill apply failed',
+                              String(e),
+                            )
+                            // Leave the pill up so the user can pick
+                            // "Not now" / "Don't ask" instead. The error
+                            // surfaces in the console for diagnostics.
+                          }
+                        })()
+                      }}
+                      className="px-3 py-1.5 rounded text-xs font-medium bg-fg-1 text-surface-0 hover:opacity-90"
+                    >
+                      {host.tr('chat:autoBindPill.pin')}
+                    </button>
+                  </div>
+                </div>
+              )}
+            {pane &&
+              (() => {
+                // Phase 5 (_plans/2026-05-24-hide-bubbles.md): group runs of
+                // consecutive hidden bubbles and render a "N hidden — Show"
+                // pill in their place. Pure scan over messages — no extra
+                // state; the run array resets every time we emit a visible
+                // bubble. Trailing run (hidden at the tail) gets a final
+                // flush after the loop.
+                const hidden = new Set(pane.hiddenMessageIds ?? [])
+                // chat.hide.showHiddenCount=false → render no pills at
+                // all. The bubbles still hide; the gap is silent. Only
+                // recovery path becomes the toast (if still visible).
+                const showPill =
+                  host.glyphSettings.chat?.hide?.showHiddenCount !== false
+                // _plans/2026-05-26-bubble-timestamps.md. Resolve once;
+                // pass to every ChatBubble and use locally to decide
+                // whether to inject a day-divider pill.
+                const tsResolved = resolveChatTimestamps(
+                  host.glyphSettings.chat?.timestamps
+                )
+                // Tracks the last *visible* bubble's ts so we know when
+                // the calendar day has rolled over and a divider should
+                // sit between two bubbles. Hidden runs do NOT advance
+                // this — a divider between two consecutive visible
+                // bubbles is still emitted even if a hidden gap pill
+                // landed between them.
+                let lastVisibleTs: number | undefined = undefined
+                const items: ReactNode[] = []
+                let run: string[] = []
+                const flushPill = (key: string) => {
+                  if (run.length === 0) return
+                  if (!showPill) {
+                    run = []
+                    return
+                  }
+                  const ids = [...run]
+                  const firstRestoredId = ids[0]
+                  items.push(
+                    <HiddenGapPill
+                      key={key}
+                      count={ids.length}
+                      onShow={() => {
+                        console.info('[glyph hide] gap pill restore', {
+                          sessionUid: pane.uid,
+                          count: ids.length,
+                          ids,
+                        })
+                        host.handleRestoreHiddenIds(pane.uid, ids)
+                        // After React commits the restore, scroll the
+                        // first restored bubble into view so the user
+                        // sees where the now-visible run landed. rAF
+                        // is enough — the IIFE re-runs on the next
+                        // frame with the bubble back in the DOM.
+                        if (firstRestoredId) {
+                          requestAnimationFrame(() => {
+                            const el = document.querySelector(
+                              `[data-message-id="${firstRestoredId}"]`
+                            )
+                            if (el instanceof HTMLElement) {
+                              el.scrollIntoView({
+                                block: 'center',
+                                behavior: 'smooth',
+                              })
+                            }
+                          })
+                        }
+                      }}
+                    />
+                  )
+                  run = []
+                }
+                for (const m of pane.messages) {
+                  if (hidden.has(m.id)) {
+                    run.push(m.id)
+                    continue
+                  }
+                  flushPill(`pill-before-${m.id}`)
+                  // _plans/2026-05-26-bubble-timestamps.md. Inject a day
+                  // pill before this bubble if the local calendar day
+                  // differs from the previous visible bubble's day.
+                  // First visible bubble of the session gets a pill too
+                  // (no prior ts → divider is the natural "session
+                  // started <day>" anchor). Skipped silently when the
+                  // current bubble has no ts (legacy message) — no
+                  // fake divider.
+                  if (tsResolved.dayDividers && m.ts !== undefined) {
+                    const needDivider =
+                      lastVisibleTs === undefined ||
+                      !isSameLocalDay(lastVisibleTs, m.ts)
+                    if (needDivider) {
+                      console.info('[bubble ts] day-divider emitted', {
+                        prevTs: lastVisibleTs,
+                        currTs: m.ts,
+                      })
+                      items.push(
+                        <DayDivider
+                          key={`day-${m.id}`}
+                          ts={m.ts}
+                          todayLabel={hostTr('chat:timestamps.today')}
+                          yesterdayLabel={hostTr('chat:timestamps.yesterday')}
+                        />
+                      )
+                    }
+                  }
+                  if (m.ts !== undefined) lastVisibleTs = m.ts
+                  items.push(
+                    <ChatBubble
+                      key={m.id}
+                      message={m}
+                      sessionUid={pane.uid}
+                      onPendingAction={
+                        m.pending
+                          ? (action) => {
+                              if (action === 'fire')
+                                host.handleQueueFireNow(pane.uid, m.id)
+                              else host.handleQueueCancel(pane.uid, m.id)
+                            }
+                          : undefined
                       }
-                    : undefined
+                      onShellTogglePrompt={
+                        m.role === 'shell'
+                          ? (messageId) =>
+                              host.handleShellTogglePrompt(pane.uid, messageId)
+                          : undefined
+                      }
+                      findHighlights={
+                        host.findOpen
+                          ? host.findHighlightsByMessage.get(m.id)
+                          : undefined
+                      }
+                      findActiveMatch={
+                        host.findOpen && host.findActiveMatch?.messageId === m.id
+                          ? host.findActiveMatch
+                          : null
+                      }
+                      findRegex={host.findOpen ? host.findPattern.regex : null}
+                      findOpts={host.findOpen ? host.findOpts : undefined}
+                      onQuote={stableOnQuote}
+                      onAssistantContextMenu={stableOnAssistantContextMenu}
+                      onUserContextMenu={stableOnUserContextMenu}
+                      onHide={
+                        m.role === 'user' || m.role === 'assistant'
+                          ? stableOnHide
+                          : undefined
+                      }
+                      timestamps={tsResolved}
+                    />
+                  )
                 }
-                onShellTogglePrompt={
-                  m.role === 'shell'
-                    ? (messageId) => host.handleShellTogglePrompt(pane.uid, messageId)
-                    : undefined
-                }
-                findHighlights={
-                  host.findOpen ? host.findHighlightsByMessage.get(m.id) : undefined
-                }
-                findActiveMatch={
-                  host.findOpen && host.findActiveMatch?.messageId === m.id
-                    ? host.findActiveMatch
-                    : null
-                }
-                findRegex={host.findOpen ? host.findPattern.regex : null}
-                findOpts={host.findOpen ? host.findOpts : undefined}
-                onQuote={stableOnQuote}
-                onAssistantContextMenu={stableOnAssistantContextMenu}
-              />
-            ))}
+                flushPill('pill-tail')
+                return items
+              })()}
             {/* In-chat "Claude is thinking…" indicator. Shown only when the
                 session is streaming AND there's nothing visibly in progress
                 at the tail of the transcript — i.e. user just sent, or just
@@ -13649,8 +15567,6 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
           </div>
         </div>
         {host.isScrolledUp && (
-          // "Show new messages" pill. Was bottom-4 — Yoav, 2026-05-24:
-          // "the הצג הודעות חדשות button is overlapped by some
           // elements". The pill sat right at the boundary between the
           // scroll area and the chrome toolbar below, so it looked
           // crowded / clipped against the chrome line. Raised to
@@ -13732,7 +15648,18 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
             host.setSessions((prev) =>
               prev.map((s) =>
                 s.uid === targetUid
-                  ? { ...s, accountId, claudeSessionId: null }
+                  ? {
+                      ...s,
+                      accountId,
+                      claudeSessionId: null,
+                      // _plans/2026-05-25-legacy-global-sessions-routing.md
+                      // Option E. Switching to a real account means the
+                      // user explicitly wants account-pinned routing
+                      // from here on. Clear the legacy-global flag so
+                      // the next turn takes the account branch, not
+                      // the global branch.
+                      legacyGlobal: undefined,
+                    }
                   : s,
               ),
             )
@@ -13820,6 +15747,21 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
           transient (only when a limit fires). Both auto-hide when
           empty — no layout shift on the common path. */}
       <McpServerChips servers={pane?.mcpServers ?? []} t={host.tr} />
+      {/* _plans/2026-05-25-lint-autosetup.md: lint auto-setup banner
+          sits ABOVE the rate-limit banner. Self-hides on every common
+          path (project already has ESLint, not a JS project, user
+          dismissed, setting OFF) so layout is stable. RateLimit
+          appears below it because rate-limit is transient and urgent;
+          when both are visible the eye lands on the closer-to-
+          composer band first. */}
+      <LintSetupBanner
+        cwd={host.cwd}
+        enabled={host.glyphSettings.linting?.autoSetupEnabled !== false}
+        previewConfigBeforeInstall={
+          host.glyphSettings.linting?.previewConfigBeforeInstall !== false
+        }
+        t={host.tr}
+      />
       {/* _plans/2026-05-22-claude-coverage-full-handling.md §2.3:
           rate-limit banner sits above the composer so users hitting
           the wall see why the next prompt isn't going through. The
@@ -13851,6 +15793,11 @@ function PaneSurface({ pane, host, onPaneContextMenu, onClosePane }: PaneSurface
         queuedCount={pane?.queue.length ?? 0}
         pendingQuote={pane?.pendingQuote}
         onClearQuote={() => pane && host.handleClearQuote(pane.uid)}
+        quoteSourceHidden={
+          pane?.pendingQuote != null &&
+          pane?.hiddenMessageIds?.includes(pane.pendingQuote.sourceMessageId) ===
+            true
+        }
         pendingInsert={host.pendingInsert}
         onInsertHandled={() => host.setPendingInsert(null)}
         pendingReplace={host.pendingReplace}
@@ -14175,6 +16122,87 @@ function ResizableLayout({
   return renderNode(tab.layout, false)
 }
 
+// ─── HideToast ────────────────────────────────────────────────────────
+// Transient bottom-end toast after a Hide click. Shows what got hidden
+// and offers Undo for ~5s. Coalesces successive hides within the same
+// session (timer resets, ids merge) so the user never loses recourse
+// while rapidly cleaning up. See _plans/2026-05-24-hide-bubbles.md.
+interface HideToastState {
+  sessionUid: string
+  // All message IDs the Undo should restore. Grows when successive
+  // hides coalesce into the same toast.
+  ids: string[]
+  // How many distinct Hide clicks were merged. Drives the label
+  // ("Hidden message" / "Hidden exchange" / "Hidden N items").
+  operations: number
+  // Variant of the most recent hide. Only consulted when operations
+  // === 1 — multi-op toasts use the count-based label regardless.
+  lastVariant: 'message' | 'exchange'
+  // Epoch ms of the latest hide. The auto-dismiss effect keys off
+  // this so coalescing resets the timer.
+  shownAt: number
+}
+
+// In-transcript gap pill that takes the place of one or more
+// consecutive hidden bubbles. The Show link clears those IDs from
+// hiddenMessageIds (independent of the undo toast, which owns its own
+// short-lived snapshot). Low-key by design — a border-only chip so it
+// doesn't compete with real chat content for the user's attention.
+// _plans/2026-05-24-hide-bubbles.md Phase 5.
+function HiddenGapPill({
+  count,
+  onShow,
+}: {
+  count: number
+  onShow: () => void
+}) {
+  const { t: tr } = useTranslation('chat')
+  return (
+    <div className="my-2 flex items-center justify-center" dir="auto">
+      <button
+        type="button"
+        onClick={onShow}
+        className="text-[11px] text-fg-3 hover:text-fg-1 px-3 py-1 rounded-full border border-default hover:bg-surface-1 transition focus:outline-none focus:ring-2 focus:ring-amber-300"
+      >
+        {tr('hide.gapPill', { count })}
+      </button>
+    </div>
+  )
+}
+
+function HideToast({
+  state,
+  onUndo,
+}: {
+  state: HideToastState
+  onUndo: () => void
+}) {
+  const { t: tr } = useTranslation('chat')
+  const label =
+    state.operations > 1
+      ? tr('hide.toastHiddenMany', { count: state.operations })
+      : state.lastVariant === 'exchange'
+        ? tr('hide.toastHiddenExchange')
+        : tr('hide.toastHidden')
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      dir="auto"
+      className="fixed bottom-6 end-6 z-[80] flex items-center gap-3 rounded-lg bg-fg-1/95 text-white shadow-lg px-4 py-2.5 text-sm backdrop-blur-sm border border-white/10"
+    >
+      <span>{label}</span>
+      <button
+        type="button"
+        onClick={onUndo}
+        className="text-xs font-semibold uppercase tracking-wide bg-white/15 hover:bg-white/25 rounded px-2 py-1 transition focus:outline-none focus:ring-2 focus:ring-white/60"
+      >
+        {tr('hide.toastUndo')}
+      </button>
+    </div>
+  )
+}
+
 function App() {
   // i18n hook: triggers re-render on languageChanged so the tray-sync
   // effect below picks up the new language. `tr` covers the few
@@ -14406,6 +16434,23 @@ function App() {
   // state.json alongside the open `sessions` array.
   const [archivedSessions, setArchivedSessions] = useState<Session[]>([])
   const [resumePickerOpen, setResumePickerOpen] = useState(false)
+  // _plans/2026-05-24-fork-session-handoff.md Phase 5. When the backend
+  // briefing call succeeds, this holds the result + the source session
+  // metadata so we can (a) render ForkReviewModal and (b) compose the
+  // new tab on Send with the correct account / cwd / model carry-over.
+  // Holds either a Glyph-archive source (`source: Session`) or a claude-
+  // native source (`sourceClaude: ClaudeSessionMeta`), never both.
+  const [pendingForkReview, setPendingForkReview] = useState<
+    | {
+        briefing: string
+        durationMs: number
+        modelUsed: string | null
+        sourceShortId: string
+        source?: Session
+        sourceClaude?: ClaudeSessionMeta
+      }
+    | null
+  >(null)
   const [activeUid, setActiveUid] = useState<string>(() => sessions[0].uid)
   // Observability for session switching (rule 14). Watch activeUid for
   // transitions — this keeps setActiveUid as a bare useState setter so
@@ -14576,6 +16621,13 @@ function App() {
     },
     [],
   )
+  // Hide-bubble toast (_plans/2026-05-24-hide-bubbles.md). Single
+  // instance, app-level. Coalesces successive hides within the same
+  // session so Undo always reaches everything hidden in the current
+  // 5s window. The restore handler takes the toast snapshot as an
+  // argument (rather than reading via ref) so it stays a stable
+  // useCallback — the JSX passes the latest hideToast at click time.
+  const [hideToast, setHideToast] = useState<HideToastState | null>(null)
   const [quickPicker, setQuickPicker] = useState<
     'model' | 'effort' | 'permissions' | null
   >(null)
@@ -14608,6 +16660,32 @@ function App() {
   // onCreate with a populated GitHubBinding which we wrap into a fresh
   // Session.
   const [githubNewSessionOpen, setGithubNewSessionOpen] = useState(false)
+  // _plans/2026-05-25-per-tab-github-repo-pin.md: after-the-fact pin
+  // picker. Holds the uid of the tab being pinned/changed (null when
+  // closed). Distinct from githubNewSessionOpen — that flow clones a
+  // fresh repo into a fresh session, this flow attaches a binding to
+  // a session that already exists.
+  const [pinRepoTargetUid, setPinRepoTargetUid] = useState<string | null>(null)
+  // _plans/2026-05-25-per-tab-github-repo-pin.md: auto-detect pill
+  // state. `pillCandidate` is the most recent successful detection
+  // result for the active session — null when no candidate exists
+  // (cwd isn't a git repo, origin isn't GitHub, or the user already
+  // dismissed). `pillDismissedNotNow` tracks per-tab "Not now"
+  // dismissals that last only for the app session (the persisted
+  // "Don't ask for this folder" choice lives in the Rust-side
+  // suppress list).
+  const [pillCandidate, setPillCandidate] = useState<{
+    sessionUid: string
+    host: string
+    owner: string
+    repo: string
+    repoNameWithOwner: string
+    remoteUrl: string
+    defaultBranch: string | null
+  } | null>(null)
+  const [pillDismissedNotNow, setPillDismissedNotNow] = useState<Set<string>>(
+    new Set(),
+  )
   // Phase E: workbench panel for the active session's bound repo.
   // Opened via the workspace context menu's "Open GitHub workbench"
   // entry; only visible when active.github is non-null.
@@ -16778,6 +18856,99 @@ function App() {
     }
   }, [])
 
+  // _plans/2026-05-26-todos.md PR2. Glyph-todo MCP bridge.
+  // ───────────────────────────────────────────────────────
+  // mcp.rs emits two Tauri events whenever the model fires a
+  // glyph_todo_* tool:
+  //   - `glyph:todo_mcp_set`            → { sessionUid, items[] }
+  //   - `glyph:todo_mcp_update_status`  → { sessionUid, content, status }
+  // We route each into the right session's todoList via the pure
+  // helpers from todoStore. Reconciliation rules (manual rows
+  // survive, parser rows get dropped, authoritativeSource flips to
+  // 'mcp') live in those helpers — this effect is just a router.
+  //
+  // Why two listen() registrations and not one combined: cleaner
+  // unlisten on unmount, lets each handler have its own narrow type.
+  useEffect(() => {
+    let unlistenSet: UnlistenFn | undefined
+    let unlistenStatus: UnlistenFn | undefined
+    ;(async () => {
+      try {
+        unlistenSet = await listen<{
+          sessionUid: string
+          items: Array<{
+            content: string
+            activeForm?: string
+            status?: GlyphTodoStatus
+          }>
+        }>('glyph:todo_mcp_set', (e) => {
+          const { sessionUid, items } = e.payload
+          console.info('[glyph todo mcp] set', {
+            sessionUid,
+            itemCount: items.length,
+          })
+          setSessions((prev) =>
+            prev.map((s) => {
+              if (s.uid !== sessionUid) return s
+              const base = s.todoList ?? createEmptyList(s.uid)
+              const next = mergeMcpUpdate(base, items)
+              return { ...s, todoList: next }
+            }),
+          )
+        })
+        unlistenStatus = await listen<{
+          sessionUid: string
+          content: string
+          status: GlyphTodoStatus
+        }>('glyph:todo_mcp_update_status', (e) => {
+          const { sessionUid, content, status } = e.payload
+          // Normalized match: case-insensitive, whitespace-collapsed.
+          // Mirrors the same normalization mergeMcpUpdate uses so the
+          // model can reference items it wrote earlier without
+          // worrying about exact whitespace.
+          const norm = (s: string) =>
+            s.trim().toLowerCase().replace(/\s+/g, ' ')
+          const target = norm(content)
+          setSessions((prev) =>
+            prev.map((s) => {
+              if (s.uid !== sessionUid) return s
+              const list = s.todoList
+              if (!list) {
+                console.warn('[glyph todo mcp] update_status with no list', {
+                  sessionUid,
+                })
+                return s
+              }
+              const item = list.items.find((t) => norm(t.content) === target)
+              if (!item) {
+                console.warn('[glyph todo mcp] update_status no match', {
+                  sessionUid,
+                  content,
+                  status,
+                  knownContents: list.items.map((t) => t.content),
+                })
+                return s
+              }
+              console.info('[glyph todo mcp] update_status', {
+                sessionUid,
+                id: item.id,
+                from: item.status,
+                to: status,
+              })
+              return { ...s, todoList: applyMcpStatusUpdate(list, item.id, status) }
+            }),
+          )
+        })
+      } catch (err) {
+        console.error('[glyph todo mcp] listen() setup failed:', err)
+      }
+    })()
+    return () => {
+      if (unlistenSet) unlistenSet()
+      if (unlistenStatus) unlistenStatus()
+    }
+  }, [])
+
   // Spare-claim listener. When this window is a pre-warmed spare being
   // CLAIMED by a tab tear-off, Rust emits `glyph:reload-session` to us
   // right before showing the window. The React app already mounted with
@@ -16874,6 +19045,97 @@ function App() {
     [sessions, activeUid]
   )
 
+  // _plans/2026-05-25-per-tab-github-repo-pin.md: auto-detect pill
+  // effect. Fires on tab switch / cwd change. Bails immediately when
+  // any precondition fails so we never run git or surprise the user
+  // mid-conversation:
+  //   - master switch off (settings.github.autoBindFromCwd = false)
+  //   - tab already has a binding (nothing to detect)
+  //   - tab has any messages (the moment to ask silently passed)
+  //   - tab has no workspaceCwd (no git to inspect)
+  //   - tab's session uid is in the per-app-session "Not now" set
+  //   - cwd is in the persisted "Don't ask for this folder" suppress list
+  // The detection itself is cheap (a `git remote get-url origin`); we
+  // still gate aggressively to avoid surprising spawns.
+  useEffect(() => {
+    if (!active) {
+      setPillCandidate(null)
+      return
+    }
+    const autoBindOn = glyphSettings.github?.autoBindFromCwd !== false
+    if (!autoBindOn) {
+      setPillCandidate(null)
+      return
+    }
+    if (active.github) {
+      setPillCandidate(null)
+      return
+    }
+    if (active.messages.length > 0) {
+      setPillCandidate(null)
+      return
+    }
+    const cwd = active.workspaceCwd
+    if (!cwd) {
+      setPillCandidate(null)
+      return
+    }
+    if (pillDismissedNotNow.has(active.uid)) {
+      setPillCandidate(null)
+      return
+    }
+    const activeUidLocal = active.uid
+    let cancelled = false
+    console.info('[github auto-bind] detect start', { uid: activeUidLocal, cwd })
+    void (async () => {
+      try {
+        const suppressed = await invoke<boolean>(
+          'glyph_github_autobind_is_suppressed',
+          { cwd },
+        )
+        if (cancelled) return
+        if (suppressed) {
+          console.info('[github auto-bind] detect result remote=null', {
+            reason: 'suppressed',
+            cwd,
+          })
+          setPillCandidate(null)
+          return
+        }
+        const detected = await invoke<{
+          host: string
+          owner: string
+          repo: string
+          repoNameWithOwner: string
+          remoteUrl: string
+          defaultBranch: string | null
+        } | null>('glyph_git_github_remote', { cwd })
+        if (cancelled) return
+        if (!detected) {
+          console.info('[github auto-bind] detect result remote=null', { cwd })
+          setPillCandidate(null)
+          return
+        }
+        console.info('[github auto-bind] detect result', {
+          cwd,
+          repo: detected.repoNameWithOwner,
+        })
+        setPillCandidate({ sessionUid: activeUidLocal, ...detected })
+      } catch (e) {
+        if (cancelled) return
+        console.warn('[github auto-bind] detect error', String(e))
+        setPillCandidate(null)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [
+    active,
+    glyphSettings.github?.autoBindFromCwd,
+    pillDismissedNotNow,
+  ])
+
   // ── In-session find - scan / scroll / global Ctrl+F ──────────────────
   // C3 extraction: see src/useFindBar.ts. The hook owns the state,
   // the four effects (scan / scroll-into-view / Ctrl+G / tab-switch
@@ -16908,6 +19170,7 @@ function App() {
   } = useFindBar({
     activeUid,
     messages: active?.messages ?? [],
+    hiddenMessageIds: active?.hiddenMessageIds,
     scrollRef,
   })
 
@@ -17118,6 +19381,15 @@ function App() {
           // binding the original session was started with - the github
           // field on Session is immutable for the session's lifetime.
           github: target.github ?? null,
+          // _plans/2026-05-25-legacy-global-sessions-routing.md Option E.
+          // Watchdog corrective must inherit the same routing the source
+          // turn used — a legacy-global session needs the corrective
+          // turn to ALSO take the global routing branch, otherwise
+          // claude won't find the JSONL and the corrective fails with
+          // "No conversation found". Same mechanism as `github`/
+          // `accountId` here: the field is immutable for the session's
+          // lifetime.
+          legacyGlobal: target.legacyGlobal ?? null,
         }).catch((e) => {
           console.error('[harness askUser watchdog fire failed]', e)
         })
@@ -17191,6 +19463,7 @@ function App() {
                     ...s.messages,
                     {
                       id: crypto.randomUUID(),
+                      ts: Date.now(),
                       role: 'notice' as Role,
                       text: '── Conversation summarized · ' +
                         new Date().toLocaleTimeString() +
@@ -17245,6 +19518,7 @@ function App() {
                     ...s.messages,
                     {
                       id: crypto.randomUUID(),
+                      ts: Date.now(),
                       role: 'notice' as Role,
                       text: `${arrow} hook ${name}${trailing}`,
                     },
@@ -17288,6 +19562,7 @@ function App() {
                     ...s.messages,
                     {
                       id: crypto.randomUUID(),
+                      ts: Date.now(),
                       role: 'notice' as Role,
                       text,
                     },
@@ -17315,9 +19590,19 @@ function App() {
       setSessions((prev) =>
         prev.map((s) => {
           if (s.uid !== payload.session_uid) return s
+          // _plans/2026-05-24-fork-session-handoff.md Phase 5b. Once
+          // we've observed an init event (claude has spawned and
+          // emitted a session_id), the --fork-session flag has done
+          // its job — clear the one-shot so the next turn uses plain
+          // --resume against the new ID. We clear regardless of
+          // whether the ID actually changed (e.g. cold spawn vs
+          // resumed branch) because the flag is per-spawn semantics.
+          const nextForkOnNextTurn =
+            s.forkOnNextTurn && payload.data?.session_id ? undefined : s.forkOnNextTurn
           return {
             ...s,
             claudeSessionId: payload.data?.session_id ?? s.claudeSessionId,
+            forkOnNextTurn: nextForkOnNextTurn,
             model: payload.data?.model ?? s.model,
             slashCommands:
               payload.data?.slash_commands && payload.data.slash_commands.length > 0
@@ -17429,6 +19714,7 @@ function App() {
               ...msgs,
               {
                 id: crypto.randomUUID(),
+                ts: Date.now(),
                 role: 'tool',
                 text: '',
                 tool: {
@@ -17504,6 +19790,7 @@ function App() {
                 ...msgs,
                 {
                   id: crypto.randomUUID(),
+                  ts: Date.now(),
                   role: 'tool',
                   text: '',
                   tool: {
@@ -17527,6 +19814,7 @@ function App() {
               ...s.messages,
               {
                 id: crypto.randomUUID(),
+                ts: Date.now(),
                 role: 'tool',
                 text: '',
                 tool: {
@@ -17642,7 +19930,7 @@ function App() {
             ...s,
             messages: [
               ...s.messages,
-              { id: crypto.randomUUID(), role: 'thinking', text: payload.text },
+              { id: crypto.randomUUID(), ts: Date.now(), role: 'thinking', text: payload.text },
             ],
           }
         })
@@ -17650,18 +19938,42 @@ function App() {
     })
 
     register<{ session_uid: string; text: string }>('sdk:assistant', (payload) => {
+      // _plans/2026-05-26-todos.md PR4. Parser fallback runs inside
+      // the same setSessions call as the message append so the two
+      // state updates land atomically. Suppressed automatically when
+      // the session's authoritativeSource is 'mcp' (applyParserUpdate
+      // enforces that). Deviates from the plan's "replace wholesale
+      // every message" rule: we only update todoList when the new
+      // message contains a checklist; prose follow-ups leave any
+      // previously-parsed rows alone so the user's plan doesn't
+      // vanish the moment the model stops listing.
+      const parsed = parseTodosFromAssistantMessage(payload.text)
       setSessions((prev) =>
         prev.map((s) => {
           if (s.uid !== payload.session_uid) return s
+          let nextTodoList = s.todoList
+          if (parsed.length > 0) {
+            const base = s.todoList ?? createEmptyList(s.uid)
+            const updated = applyParserUpdate(base, parsed)
+            if (updated !== base) {
+              nextTodoList = updated
+              console.info('[glyph todo parser] hit', {
+                sessionUid: s.uid,
+                parsedCount: parsed.length,
+                suppressed: base.authoritativeSource === 'mcp',
+              })
+            }
+          }
           return {
             ...s,
             messages: [
               ...s.messages,
-              { id: crypto.randomUUID(), role: 'assistant', text: payload.text },
+              { id: crypto.randomUUID(), ts: Date.now(), role: 'assistant', text: payload.text },
             ],
             // Phase 6a: the canonical full-text assistant message just
             // landed; the streaming ghost bubble is now stale.
             streamingAssistantText: undefined,
+            todoList: nextTodoList,
           }
         })
       )
@@ -17729,6 +20041,7 @@ function App() {
               ...s.messages,
               {
                 id: crypto.randomUUID(),
+                ts: Date.now(),
                 role: 'assistant',
                 text: s.streamingAssistantText,
               },
@@ -17764,9 +20077,6 @@ function App() {
             cacheRead: payload.cache_read_input_tokens ?? 0,
             cacheCreation: payload.cache_creation_input_tokens ?? 0,
           }
-          // Sweep any leftover 'running' tool bubbles to 'done' first
-          // (see sweepOrphanedRunningTools comment for full rationale)
-          // so the broader isSessionWorking() flag goes dark when the
           // turn is genuinely idle. Yoav, 2026-05-24: "now it shows
           // claude מגיב and the blinking orange dot all the time, even
           // when it's not doing anything" — the indicator was reading
@@ -17967,7 +20277,7 @@ function App() {
                 ...s,
                 messages: [
                   ...s.messages,
-                  { id: crypto.randomUUID(), role: 'notice' as Role, text },
+                  { id: crypto.randomUUID(), ts: Date.now(), role: 'notice' as Role, text },
                 ],
               }
         )
@@ -18007,6 +20317,7 @@ function App() {
                   ...s.messages,
                   {
                     id: crypto.randomUUID(),
+                    ts: Date.now(),
                     role: 'notice' as Role,
                     text,
                   },
@@ -18060,6 +20371,7 @@ function App() {
                     ...s.messages,
                     {
                       id: crypto.randomUUID(),
+                      ts: Date.now(),
                       role: 'notice' as Role,
                       text: `Glyph saw a stream-json event it doesn't recognize yet: ${payload.event_key}. Open the dev console for the raw payload.`,
                     },
@@ -18594,6 +20906,7 @@ function App() {
                   ...s.messages,
                   {
                     id: crypto.randomUUID(),
+                    ts: Date.now(),
                     role: 'notice' as Role,
                     text,
                   },
@@ -19563,6 +21876,7 @@ function App() {
                           ...s.messages,
                           {
                             id: crypto.randomUUID(),
+                            ts: Date.now(),
                             role: 'diff' as Role,
                             text: result.stdout,
                             diff: {
@@ -20622,6 +22936,14 @@ function App() {
   // can hydrate, the native one we can only --resume into an empty
   // chat). The native row is dropped so the user doesn't see the same
   // conversation twice with conflicting affordances.
+  // _plans/2026-05-25-legacy-global-sessions-routing.md Option E.
+  // Legacy `~/.claude/projects/` sessions (accountId === null) are
+  // hidden by default. The user opts in via Settings → Privacy after
+  // confirming a one-time consent dialog about the isolation tradeoff.
+  // Read with `=== true` (not truthy) so absent / undefined settings
+  // are treated as the safer "hidden" default.
+  const showLegacyGlobalSessions =
+    glyphSettings.sidebar?.showLegacyGlobalSessions === true
   const claudeNativeFiltered = useMemo(() => {
     const archivedClaudeIds = new Set(
       archivedSessions
@@ -20633,11 +22955,18 @@ function App() {
         .map((s) => s.claudeSessionId)
         .filter((id): id is string => !!id)
     )
-    return claudeNativeSessions.filter(
-      (m) =>
-        !archivedClaudeIds.has(m.sessionId) && !openClaudeIds.has(m.sessionId)
-    )
-  }, [archivedSessions, sessions, claudeNativeSessions])
+    return claudeNativeSessions.filter((m) => {
+      if (archivedClaudeIds.has(m.sessionId)) return false
+      if (openClaudeIds.has(m.sessionId)) return false
+      if (m.accountId === null && !showLegacyGlobalSessions) return false
+      return true
+    })
+  }, [
+    archivedSessions,
+    sessions,
+    claudeNativeSessions,
+    showLegacyGlobalSessions,
+  ])
 
   // Click on a Claude-native row. Order of precedence:
   // 1. If an open tab already has this claudeSessionId, just focus it.
@@ -20675,12 +23004,29 @@ function App() {
         return
       }
       sessionCounter.current += 1
+      const base = newSession(sessionCounter.current)
+      // _plans/2026-05-25-legacy-global-sessions-routing.md Option E.
+      // `meta.accountId === null` means the JSONL was found in the
+      // global `~/.claude/projects/` tree. That session can only be
+      // resumed if we route via the global wrapper (no
+      // CLAUDE_CONFIG_DIR pin). We mark the new tab so `start_session`
+      // picks the global branch AND so `inject_or_heal_account_id`
+      // leaves the accountId unstamped across reloads.
+      const isLegacy = meta.accountId === null
       const fresh: Session = {
-        ...newSession(sessionCounter.current),
+        ...base,
         title: meta.title || `claude ${meta.sessionId.slice(0, 8)}`,
         claudeSessionId: meta.sessionId,
+        accountId: meta.accountId ?? base.accountId,
+        legacyGlobal: isLegacy || undefined,
         manuallyRenamed: true,
       }
+      console.info('[glyph sessions claude] open native → fresh tab', {
+        sessionId: meta.sessionId,
+        sourceAccountId: meta.accountId,
+        resolvedAccountId: fresh.accountId,
+        legacyGlobal: fresh.legacyGlobal === true,
+      })
       setSessions((prev) => [...prev, fresh])
       setActiveUid(fresh.uid)
       addNotice(
@@ -20849,12 +23195,23 @@ function App() {
         screenPos,
       })
       sessionCounter.current += 1
+      const base = newSession(sessionCounter.current)
+      // Same legacy-global handling as handleOpenClaudeNative.
+      const isLegacy = meta.accountId === null
       const fresh: Session = {
-        ...newSession(sessionCounter.current),
+        ...base,
         title: meta.title || `claude ${meta.sessionId.slice(0, 8)}`,
         claudeSessionId: meta.sessionId,
+        accountId: meta.accountId ?? base.accountId,
+        legacyGlobal: isLegacy || undefined,
         manuallyRenamed: true,
       }
+      console.info('[glyph sessions claude] pop out → fresh tab', {
+        sessionId: meta.sessionId,
+        sourceAccountId: meta.accountId,
+        resolvedAccountId: fresh.accountId,
+        legacyGlobal: fresh.legacyGlobal === true,
+      })
       ;(async () => {
         try {
           const payload = toPersistable(fresh)
@@ -21237,6 +23594,217 @@ function App() {
     []
   )
 
+  // Hide a bubble (cosmetic — Claude's transcript untouched). Uses
+  // resolveHideRange to sweep coupled cleanup (paired assistant turn
+  // for a user-hide; trailing tool/thinking cards for an assistant-
+  // hide). Pops the undo toast; coalesces with any active toast on
+  // the same session so rapid hides stay recoverable.
+  // _plans/2026-05-24-hide-bubbles.md.
+  const handleHideMessage = useCallback(
+    (sessionUid: string, messageId: string) => {
+      const hideCfg = glyphSettings.chat?.hide ?? DEFAULT_CHAT_HIDE
+      const confirmFirst = hideCfg.confirmFirst === true
+      const includeToolCards = hideCfg.includeToolCards !== false
+      const undoSeconds =
+        hideCfg.undoSeconds ?? DEFAULT_CHAT_HIDE.undoSeconds ?? 5
+
+      if (confirmFirst) {
+        // Native confirm — small, modal, OS-styled, zero new UI to
+        // maintain. The body includes the cosmetic-only footnote
+        // (rule 12) so the user knows what they're actually opting
+        // into. Custom themed modal can land in v1.1 if desired.
+        console.info('[glyph hide] confirm shown', { sessionUid, messageId })
+        const ok = window.confirm(
+          i18n.t('chat:hide.confirmTitle') +
+            '\n\n' +
+            i18n.t('chat:hide.hideFootnote')
+        )
+        if (!ok) {
+          console.info('[glyph hide] confirm cancelled', {
+            sessionUid,
+            messageId,
+          })
+          return
+        }
+      }
+
+      let resolution: {
+        fresh: string[]
+        variant: 'message' | 'exchange'
+      } | null = null
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.uid !== sessionUid) return s
+          const range = resolveHideRange(s.messages, messageId, {
+            includeToolCards,
+          })
+          if (!range) return s
+          const already = new Set(s.hiddenMessageIds ?? [])
+          const fresh = range.ids.filter((id) => !already.has(id))
+          if (fresh.length === 0) return s
+          resolution = {
+            fresh,
+            variant: range.startRole === 'user' ? 'exchange' : 'message',
+          }
+          return {
+            ...s,
+            hiddenMessageIds: [...(s.hiddenMessageIds ?? []), ...fresh],
+          }
+        })
+      )
+      if (resolution) {
+        // Capture for TS narrowing below (closure-over-let in a callback
+        // confuses strict TS otherwise).
+        const r = resolution as {
+          fresh: string[]
+          variant: 'message' | 'exchange'
+        }
+        console.info('[glyph hide] applied', {
+          sessionUid,
+          messageId,
+          ids: r.fresh,
+          variant: r.variant,
+          count: r.fresh.length,
+          includeToolCards,
+        })
+        // undoSeconds = 0 → skip the toast entirely; the user opted
+        // into instant hides recoverable only via the gap pill.
+        if (undoSeconds > 0) {
+          setHideToast((prev) => {
+            const sameSession =
+              prev !== null && prev.sessionUid === sessionUid
+            return {
+              sessionUid,
+              ids: sameSession ? [...prev.ids, ...r.fresh] : r.fresh,
+              operations: (sameSession ? prev.operations : 0) + 1,
+              lastVariant: r.variant,
+              shownAt: Date.now(),
+            }
+          })
+        }
+      }
+    },
+    [glyphSettings.chat]
+  )
+
+  // Drop a set of IDs from a session's hiddenMessageIds. Shared core
+  // for both restore paths (toast Undo and gap-pill Show).
+  const handleRestoreHiddenIds = useCallback(
+    (sessionUid: string, ids: string[]) => {
+      if (ids.length === 0) return
+      const remove = new Set(ids)
+      setSessions((sessions) =>
+        sessions.map((s) => {
+          if (s.uid !== sessionUid) return s
+          if (!s.hiddenMessageIds || s.hiddenMessageIds.length === 0) return s
+          const next = s.hiddenMessageIds.filter((id) => !remove.has(id))
+          if (next.length === s.hiddenMessageIds.length) return s
+          return {
+            ...s,
+            hiddenMessageIds: next.length > 0 ? next : undefined,
+          }
+        })
+      )
+    },
+    []
+  )
+
+  // Restore the messages captured in a toast snapshot. Wired to the
+  // toast's Undo button; the JSX passes the current `hideToast` at
+  // click time so this callback stays referentially stable.
+  const handleRestoreHidden = useCallback(
+    (toast: HideToastState) => {
+      console.info('[glyph hide] undo', {
+        sessionUid: toast.sessionUid,
+        restoredIds: toast.ids,
+        count: toast.ids.length,
+      })
+      handleRestoreHiddenIds(toast.sessionUid, toast.ids)
+      setHideToast(null)
+    },
+    [handleRestoreHiddenIds]
+  )
+
+  // _plans/2026-05-26-todos.md PR3. Dispatcher for manual CRUD on the
+  // active session's todoList. Wraps the pure helpers from todoStore
+  // so the TasksSection in the right sidebar can stay React-state
+  // agnostic. Closes over `activeUid` (the focused tab) so the
+  // action lands on the right session even if the sidebar is
+  // showing data from a tab that just lost focus.
+  //
+  // Manual edits ALWAYS preserve the existing authoritativeSource —
+  // they don't flip it to 'mcp' or 'parsed'. That's intentional: a
+  // user editing the model's list is still editing the MODEL's list
+  // (mergeMcpUpdate will reconcile by content match next time the
+  // model writes), but a user adding a fresh row stays as
+  // source:'manual' (and survives the next mergeMcpUpdate as a
+  // dangling manual row).
+  const handleTodoAction = useCallback(
+    (action: TodoAction) => {
+      const sessionUid = activeUid
+      if (!sessionUid) {
+        console.warn('[glyph todo ui] dispatch with no active session', { action })
+        return
+      }
+      console.info('[glyph todo ui] dispatch', { sessionUid, kind: action.kind })
+      setSessions((prev) =>
+        prev.map((s) => {
+          if (s.uid !== sessionUid) return s
+          const base = s.todoList ?? createEmptyList(s.uid)
+          let next: GlyphTodoList
+          switch (action.kind) {
+            case 'add':
+              next = addTodo(base, {
+                content: action.content,
+                activeForm: action.activeForm,
+                source: 'manual',
+              })
+              break
+            case 'edit':
+              next = editContent(base, action.id, {
+                content: action.content,
+                activeForm: action.activeForm,
+              })
+              break
+            case 'delete':
+              next = deleteTodo(base, action.id)
+              break
+            case 'setStatus':
+              next = updateStatus(base, action.id, action.status)
+              break
+            case 'clearAll':
+              next = clearAllTodos(base)
+              break
+          }
+          return { ...s, todoList: next }
+        }),
+      )
+    },
+    [activeUid],
+  )
+
+  // Auto-dismiss the toast 5s after the most recent hide. The effect
+  // re-runs whenever `hideToast` changes (including coalescing, which
+  // updates shownAt), so each fresh hide cleanly resets the timer.
+  useEffect(() => {
+    if (!hideToast) return
+    const undoMs =
+      (glyphSettings.chat?.hide?.undoSeconds ??
+        DEFAULT_CHAT_HIDE.undoSeconds ??
+        5) * 1000
+    const elapsed = Date.now() - hideToast.shownAt
+    const remaining = Math.max(0, undoMs - elapsed)
+    const t = setTimeout(() => {
+      console.info('[glyph hide] toast expired', {
+        sessionUid: hideToast.sessionUid,
+        hiddenCount: hideToast.ids.length,
+        operations: hideToast.operations,
+      })
+      setHideToast(null)
+    }, remaining)
+    return () => clearTimeout(t)
+  }, [hideToast, glyphSettings.chat])
+
   // Append a submission to the composer history for the active workspace.
   // Bash-style dedupe: if the new entry matches the most recent one, we
   // refresh its timestamp rather than push a duplicate. Capped at
@@ -21464,6 +24032,7 @@ function App() {
               ...updatedMessages,
               {
                 id: crypto.randomUUID(),
+                ts: Date.now(),
                 role: 'user',
                 text: bubbleText,
                 attachments: attachments.length > 0 ? attachments : undefined,
@@ -21527,6 +24096,21 @@ function App() {
           // accountId stamped by save_sessions backstop.
           accountId: target.accountId ?? null,
           imagePaths,
+          // _plans/2026-05-24-fork-session-handoff.md Phase 5b. One-shot
+          // Branch flag — the picker sets target.forkOnNextTurn=true on
+          // tab creation, this propagates to the spawn so claude appends
+          // --fork-session and returns a new session ID. Cleared in the
+          // system/init handler once the new ID lands. Backend ignores
+          // it when resumeId is null (no source = nothing to fork from).
+          forkSession: target.forkOnNextTurn ?? null,
+          // _plans/2026-05-25-legacy-global-sessions-routing.md Option E.
+          // True for tabs opened from a pre-Glyph `~/.claude/projects/`
+          // session row (gated by the consent dialog). Backend routes
+          // through `glyph_claude_command_global` so claude reads
+          // `~/.claude/` instead of an account dir and can find the
+          // JSONL. Immutable for the session's lifetime — same shape
+          // as `accountId` / `github`.
+          legacyGlobal: target.legacyGlobal ?? null,
         })
       } catch (e) {
         const msg = String(e)
@@ -21593,6 +24177,7 @@ function App() {
                   ...s.messages,
                   {
                     id: messageId,
+                    ts: Date.now(),
                     role: 'shell' as Role,
                     text: command,
                     shell: {
@@ -21730,6 +24315,7 @@ function App() {
                 ...s.messages,
                 {
                   id: pendingId,
+                  ts: Date.now(),
                   role: 'user',
                   text,
                   attachments: attachments.length > 0 ? attachments : undefined,
@@ -22061,6 +24647,8 @@ function App() {
     handleQueueFireNow,
     handleSetQuote,
     handleClearQuote,
+    handleHideMessage,
+    handleRestoreHiddenIds,
     handleQueueCancel,
     handleShellTogglePrompt,
     handleModelChange,
@@ -22095,6 +24683,13 @@ function App() {
     workspaceFiles,
     glyphSettings,
     updateGlyphSettings,
+    // _plans/2026-05-25-per-tab-github-repo-pin.md auto-detect pill
+    // wiring. The pill itself renders inline in the empty-state body
+    // of the active pane (see PaneSurface), so pass the candidate +
+    // both setters through the host bag.
+    pillCandidate,
+    setPillCandidate,
+    setPillDismissedNotNow,
   }
 
   // Phase 4 + 5: derive the drift pill once per render so the JSX reads
@@ -22138,7 +24733,35 @@ function App() {
     prevDriftPillRef.current = driftPill
   }, [driftPill])
 
+  // ─── Attachment lightbox (per _plans/2026-05-26-attachment-preview.md) ───
+  // Single shared instance for the whole window. AttachmentChip calls
+  // `openLightbox` via context; closing the modal clears the state.
+  // The provider wraps the whole app so any chip in any pane / tab /
+  // composer can pop the preview without prop drilling.
+  const [lightboxState, setLightboxState] = useState<{
+    attachments: Attachment[]
+    initialIndex: number
+  } | null>(null)
+  const openLightbox = useCallback(
+    (attachments: Attachment[], initialIndex: number) => {
+      console.info('[glyph attachment lightbox open]', {
+        count: attachments.length,
+        initialIndex,
+      })
+      setLightboxState({ attachments, initialIndex })
+    },
+    [],
+  )
+  const closeLightbox = useCallback(() => {
+    setLightboxState(null)
+  }, [])
+  const lightboxCtxValue = useMemo(
+    () => ({ open: openLightbox }),
+    [openLightbox],
+  )
+
   return (
+    <AttachmentLightboxContext.Provider value={lightboxCtxValue}>
     <div className="h-full bg-surface-1 text-fg-1 flex flex-col">
       <StatusBar
         active={active}
@@ -22268,6 +24891,7 @@ function App() {
         onNew={handleNewSession}
         onClose={handleCloseSession}
         accountColorById={accountColorById}
+        showGithubChip={glyphSettings.github?.showPinnedChipInTab !== false}
         onContextMenu={(uid, e) => {
           const target = sessions.find((s) => s.uid === uid)
           if (!target) return
@@ -22276,7 +24900,86 @@ function App() {
           // panes that live inside split tabs.
           const targetTabIdx = tabSessions.findIndex((s) => s.uid === uid)
           const onlyOneLeft = tabSessions.length <= 1
+          // _plans/2026-05-25-per-tab-github-repo-pin.md: GitHub repo
+          // pin items at the top of the menu, separated from the
+          // existing tab actions by a divider so the binding-related
+          // group reads as its own unit.
+          const hasGhBinding = !!target.github
+          const githubItems: ContextMenuItem[] = hasGhBinding
+            ? [
+                {
+                  id: 'github-open',
+                  label: i18n.t('chrome:menus.openOnGithub', {
+                    repo: target.github!.repoNameWithOwner,
+                  }),
+                  action: () => {
+                    console.info('[github pin] open external', {
+                      uid: target.uid,
+                      repo: target.github!.repoNameWithOwner,
+                    })
+                    void openUrl(target.github!.remoteUrl)
+                  },
+                },
+                {
+                  id: 'github-change',
+                  label: i18n.t('chrome:menus.changePinnedRepo'),
+                  action: () => {
+                    console.info('[github pin] menu opened', {
+                      uid: target.uid,
+                      hasBinding: true,
+                    })
+                    setPinRepoTargetUid(target.uid)
+                  },
+                },
+                {
+                  id: 'github-unpin',
+                  label: i18n.t('chrome:menus.unpinRepo'),
+                  tone: 'danger',
+                  action: () => {
+                    const repoLabel = target.github!.repoNameWithOwner
+                    // Confirm before clearing — the user loses the
+                    // workbench scope + the system-prompt hint on the
+                    // next spawn. Cheap insurance against the misclick.
+                    const ok = window.confirm(
+                      i18n.t('chrome:menus.unpinConfirm', { repo: repoLabel }),
+                    )
+                    if (!ok) {
+                      console.info('[github pin] unpin cancelled', {
+                        uid: target.uid,
+                        repo: repoLabel,
+                      })
+                      return
+                    }
+                    console.info('[github pin] unpinned', {
+                      uid: target.uid,
+                      prevRepo: repoLabel,
+                    })
+                    setSessions((prev) =>
+                      prev.map((s) =>
+                        s.uid === target.uid
+                          ? { ...s, github: undefined }
+                          : s,
+                      ),
+                    )
+                  },
+                },
+              ]
+            : [
+                {
+                  id: 'github-pin',
+                  label: i18n.t('chrome:menus.pinRepo'),
+                  action: () => {
+                    console.info('[github pin] menu opened', {
+                      uid: target.uid,
+                      hasBinding: false,
+                    })
+                    setPinRepoTargetUid(target.uid)
+                  },
+                },
+              ]
           const items: ContextMenuItem[] = [
+            ...githubItems,
+            { kind: 'separator' },
             {
               id: 'rename',
               label: i18n.t('chrome:menus.rename'),
@@ -22893,6 +25596,9 @@ function App() {
             pinnedClaudeIds={pinnedClaudeIdsSet}
             onDragOutArchive={handleDragOutArchive}
             onDragOutClaude={handleDragOutClaude}
+            activeTodoList={active?.todoList ?? null}
+            activeSessionUid={activeUid}
+            onTodoAction={handleTodoAction}
           />
         </div>
       </div>
@@ -22988,6 +25694,7 @@ function App() {
           defaultTypography={DEFAULT_TYPOGRAPHY}
           defaultLayout={DEFAULT_LAYOUT}
           defaultComposer={DEFAULT_COMPOSER}
+          defaultChat={DEFAULT_CHAT}
           defaultSessionDefaults={DEFAULT_SESSION_DEFAULTS}
           defaultCodeViewer={DEFAULT_CODE_VIEWER}
           defaultWindow={DEFAULT_WINDOW}
@@ -23296,6 +26003,46 @@ function App() {
           }}
         />
       )}
+      {pinRepoTargetUid &&
+        (() => {
+          // _plans/2026-05-25-per-tab-github-repo-pin.md. Render the
+          // picker for whichever tab triggered the right-click. We
+          // look up the session here (rather than holding the whole
+          // Session in state) so the picker always sees the latest
+          // binding even if the user opened it, switched tabs, then
+          // re-opened it on a different tab.
+          const target = sessions.find((s) => s.uid === pinRepoTargetUid)
+          if (!target) {
+            // Tab closed under us; close the picker silently.
+            setPinRepoTargetUid(null)
+            return null
+          }
+          return (
+            <PinGitHubRepoModal
+              tabTitle={target.title}
+              cloneDir={target.workspaceCwd ?? ''}
+              currentBinding={target.github ?? null}
+              onClose={() => {
+                console.info('[github pin] picker closed', {
+                  uid: target.uid,
+                })
+                setPinRepoTargetUid(null)
+              }}
+              onApply={(binding) => {
+                console.info('[github pin] applied', {
+                  uid: target.uid,
+                  repo: binding.repoNameWithOwner,
+                  source: 'picker',
+                })
+                setSessions((prev) =>
+                  prev.map((s) =>
+                    s.uid === target.uid ? { ...s, github: binding } : s,
+                  ),
+                )
+              }}
+            />
+          )
+        })()}
       {startupTimelineOpen && (
         <Suspense fallback={null}>
           <StartupTimelineModal
@@ -23459,7 +26206,7 @@ function App() {
             setArchivedSessions((arch) => arch.filter((a) => a.uid !== uid))
           }}
           onResumeClaude={(entry) => {
-             
+
             console.info('[glyph resume] applying claude-native', {
               sessionId: entry.sessionId,
               cwd: entry.cwd,
@@ -23484,7 +26231,284 @@ function App() {
               i18n.t('chrome:notices2.resumeClaudeNative', { shortId: entry.sessionId?.slice(0, 8) ?? '-' })
             )
           }}
+          // _plans/2026-05-24-fork-session-handoff.md Phase 5a. Branch =
+          // claude's native --fork-session: same context, new session ID,
+          // source archive entry kept intact (the user wants to branch,
+          // not move). Mirrors onResume's tab-creation logic but sets
+          // forkOnNextTurn=true and SKIPS the archive removal.
+          onBranch={(entry) => {
+
+            console.info('[glyph fork] applying branch (archive)', {
+              uid: entry.uid,
+              claudeSessionId: entry.claudeSessionId,
+            })
+            const fresh: Session = {
+              ...newSession(sessionCounter.current + 1),
+              title: entry.title,
+              claudeSessionId: entry.claudeSessionId,
+              forkOnNextTurn: true,
+              messages: entry.messages.map((m) => ({ ...m, pending: false })),
+              totalCost: entry.totalCost,
+              totalTokens: entry.totalTokens,
+              model: entry.model,
+              selectedModel: entry.selectedModel,
+              permissionMode: entry.permissionMode,
+              effort: entry.effort,
+              goal: entry.goal,
+              addedDirs: entry.addedDirs,
+              slashCommands: entry.slashCommands,
+              skills: entry.skills,
+              agents: entry.agents,
+              plugins: entry.plugins,
+              mcpServers: entry.mcpServers,
+            }
+            sessionCounter.current += 1
+            setSessions((prev) => [...prev, fresh])
+            setActiveUid(fresh.uid)
+            // Intentionally NOT removing entry from archive — branch
+            // preserves the source as a diverge point.
+            setResumePickerOpen(false)
+            addNotice(
+              fresh.uid,
+              i18n.t('chrome:notices2.branchReplayed', {
+                shortId: entry.claudeSessionId?.slice(0, 8) ?? '-',
+              })
+            )
+          }}
+          onBranchClaude={(entry) => {
+
+            console.info('[glyph fork] applying branch (claude-native)', {
+              sessionId: entry.sessionId,
+              cwd: entry.cwd,
+            })
+            const fresh: Session = {
+              ...newSession(sessionCounter.current + 1),
+              title:
+                entry.cwd?.split(/[\\/]/).filter(Boolean).pop() ??
+                `claude ${entry.sessionId?.slice(0, 8) ?? ''}`.trim(),
+              claudeSessionId: entry.sessionId,
+              forkOnNextTurn: true,
+            }
+            sessionCounter.current += 1
+            setSessions((prev) => [...prev, fresh])
+            setActiveUid(fresh.uid)
+            setResumePickerOpen(false)
+            addNotice(
+              fresh.uid,
+              i18n.t('chrome:notices2.branchReplayed', {
+                shortId: entry.sessionId?.slice(0, 8) ?? '-',
+              })
+            )
+          }}
+          // _plans/2026-05-24-fork-session-handoff.md Phase 5a. Fork =
+          // generate AI briefing via glyph_fork_session_summary, then
+          // open ForkReviewModal so the user can scrub secrets / edit
+          // emphasis before the briefing lands as the first user message
+          // of a fresh session. Promise rejection surfaces inline on the
+          // picker row; success stores result for the review modal.
+          onFork={async (entry) => {
+            const sourceId = entry.claudeSessionId
+            if (!sourceId) {
+              throw new Error('no claude session ID on this entry')
+            }
+            const promptTemplate =
+              glyphSettings.harness?.fork?.promptTemplate?.trim() || FORK_HANDOFF_PROMPT_DEFAULT
+            const modelOverride =
+              glyphSettings.harness?.fork?.summaryModel?.trim() || null
+            const timeoutSeconds = glyphSettings.harness?.fork?.timeoutSeconds ?? null
+
+            console.info('[glyph fork] backend invoke glyph_fork_session_summary (archive)', {
+              sourceUid: entry.uid,
+              sourceClaudeSessionId: sourceId,
+              account: entry.accountId ?? null,
+              cwd: entry.workspaceCwd ?? null,
+              promptChars: promptTemplate.length,
+              modelOverride,
+              timeoutSeconds,
+            })
+            const result = await invoke<{
+              briefing: string
+              durationMs: number
+              modelUsed: string | null
+            }>('glyph_fork_session_summary', {
+              sourceClaudeSessionId: sourceId,
+              sourceAccountId: entry.accountId ?? null,
+              promptTemplate,
+              modelOverride,
+              cwd: entry.workspaceCwd ?? null,
+              timeoutSeconds,
+            })
+
+            console.info('[glyph fork] briefing received (archive)', {
+              briefingLength: result.briefing.length,
+              durationMs: result.durationMs,
+              modelUsed: result.modelUsed,
+            })
+            setPendingForkReview({
+              briefing: result.briefing,
+              durationMs: result.durationMs,
+              modelUsed: result.modelUsed,
+              sourceShortId: sourceId.slice(0, 8),
+              source: entry,
+            })
+            setResumePickerOpen(false)
+          }}
+          onForkClaude={async (entry) => {
+            const sourceId = entry.sessionId
+            if (!sourceId) {
+              throw new Error('no claude session ID on this entry')
+            }
+            const promptTemplate =
+              glyphSettings.harness?.fork?.promptTemplate?.trim() || FORK_HANDOFF_PROMPT_DEFAULT
+            const modelOverride =
+              glyphSettings.harness?.fork?.summaryModel?.trim() || null
+            const timeoutSeconds = glyphSettings.harness?.fork?.timeoutSeconds ?? null
+
+            console.info('[glyph fork] backend invoke glyph_fork_session_summary (claude-native)', {
+              sourceClaudeSessionId: sourceId,
+              cwd: entry.cwd ?? null,
+              promptChars: promptTemplate.length,
+              modelOverride,
+              timeoutSeconds,
+            })
+            const result = await invoke<{
+              briefing: string
+              durationMs: number
+              modelUsed: string | null
+            }>('glyph_fork_session_summary', {
+              sourceClaudeSessionId: sourceId,
+              // claude-native sessions don't carry a Glyph accountId.
+              // Fall back to the default account for the summary call;
+              // the user can pick a specific account later if needed.
+              sourceAccountId: null,
+              promptTemplate,
+              modelOverride,
+              cwd: entry.cwd ?? null,
+              timeoutSeconds,
+            })
+
+            console.info('[glyph fork] briefing received (claude-native)', {
+              briefingLength: result.briefing.length,
+              durationMs: result.durationMs,
+              modelUsed: result.modelUsed,
+            })
+            setPendingForkReview({
+              briefing: result.briefing,
+              durationMs: result.durationMs,
+              modelUsed: result.modelUsed,
+              sourceShortId: sourceId.slice(0, 8),
+              sourceClaude: entry,
+            })
+            setResumePickerOpen(false)
+          }}
           onClose={() => setResumePickerOpen(false)}
+        />
+      )}
+      {pendingForkReview && (
+        <ForkReviewModal
+          briefing={pendingForkReview.briefing}
+          sourceShortId={pendingForkReview.sourceShortId}
+          durationMs={pendingForkReview.durationMs}
+          modelUsed={pendingForkReview.modelUsed}
+          onCancel={() => {
+
+            console.info('[glyph fork] review cancel')
+            setPendingForkReview(null)
+          }}
+          onSend={(editedBriefing) => {
+            const pkg = pendingForkReview
+            const text = editedBriefing.trim()
+            if (!text) {
+
+              console.warn('[glyph fork] send blocked: empty briefing')
+              return
+            }
+            const wrapped = wrapHandoffBriefing(text)
+            // Resolve carry-over fields from the source. Glyph-archive
+            // gives us the full Session shape (account, cwd, model,
+            // permission, etc.); claude-native gives us only sessionId
+            // + cwd, so we fall back to defaults for the rest.
+            const carryOver: Partial<Session> = pkg.source
+              ? {
+                  title: pkg.source.title,
+                  accountId: pkg.source.accountId,
+                  workspaceCwd: pkg.source.workspaceCwd ?? null,
+                  selectedModel: pkg.source.selectedModel,
+                  permissionMode: pkg.source.permissionMode,
+                  effort: pkg.source.effort,
+                  goal: pkg.source.goal,
+                  addedDirs: pkg.source.addedDirs,
+                }
+              : {
+                  title:
+                    pkg.sourceClaude?.cwd?.split(/[\\/]/).filter(Boolean).pop() ??
+                    `claude ${pkg.sourceShortId}`.trim(),
+                  workspaceCwd: pkg.sourceClaude?.cwd ?? null,
+                }
+            const fresh: Session = {
+              ...newSession(sessionCounter.current + 1),
+              ...carryOver,
+              // Fresh session — no resume, no claudeSessionId. The
+              // briefing is the entire context claude sees on turn one.
+              claudeSessionId: null,
+            }
+            sessionCounter.current += 1
+
+            console.info('[glyph fork] send', {
+              newTabUid: fresh.uid,
+              briefingLength: text.length,
+              wrappedLength: wrapped.length,
+              hasSource: !!pkg.source,
+              sourceShortId: pkg.sourceShortId,
+            })
+            setSessions((prev) => [...prev, fresh])
+            setActiveUid(fresh.uid)
+            setPendingForkReview(null)
+            addNotice(
+              fresh.uid,
+              i18n.t('chrome:notices2.forkReplayed', { shortId: pkg.sourceShortId })
+            )
+            // Auto-fire the briefing as the first turn so claude reads
+            // the context before the user's next instruction. fireSend
+            // is captured from this component's scope; the just-added
+            // session is in `prev` by the time fireSend's setSessions
+            // callback runs (React batches our two state updates).
+            fireSend(fresh, wrapped, [])
+          }}
+          onRegenerate={async () => {
+            const pkg = pendingForkReview
+            if (!pkg) throw new Error('no pending fork to regenerate')
+            const promptTemplate =
+              glyphSettings.harness?.fork?.promptTemplate?.trim() || FORK_HANDOFF_PROMPT_DEFAULT
+            const modelOverride =
+              glyphSettings.harness?.fork?.summaryModel?.trim() || null
+            const timeoutSeconds = glyphSettings.harness?.fork?.timeoutSeconds ?? null
+            const sourceId = pkg.source?.claudeSessionId ?? pkg.sourceClaude?.sessionId
+            if (!sourceId) throw new Error('no source session ID')
+
+            console.info('[glyph fork] regenerate backend invoke', {
+              sourceShortId: pkg.sourceShortId,
+            })
+            const result = await invoke<{
+              briefing: string
+              durationMs: number
+              modelUsed: string | null
+            }>('glyph_fork_session_summary', {
+              sourceClaudeSessionId: sourceId,
+              sourceAccountId: pkg.source?.accountId ?? null,
+              promptTemplate,
+              modelOverride,
+              cwd: pkg.source?.workspaceCwd ?? pkg.sourceClaude?.cwd ?? null,
+              timeoutSeconds,
+            })
+            setPendingForkReview({
+              ...pkg,
+              briefing: result.briefing,
+              durationMs: result.durationMs,
+              modelUsed: result.modelUsed,
+            })
+            return result
+          }}
         />
       )}
       {branchPickerOpen && active && cwd && (
@@ -23527,6 +26551,7 @@ function App() {
                             ...s.messages,
                             {
                               id: crypto.randomUUID(),
+                              ts: Date.now(),
                               role: 'diff' as Role,
                               text: result.stdout || result.stderr,
                               diff: {
@@ -23629,6 +26654,12 @@ function App() {
         dir={i18n.dir()}
         onClose={() => setContextMenu(null)}
       />
+      {hideToast && (
+        <HideToast
+          state={hideToast}
+          onUndo={() => handleRestoreHidden(hideToast)}
+        />
+      )}
       {viewerState && (
         <Suspense fallback={null}>
           <FileViewerModal
@@ -23765,6 +26796,17 @@ function App() {
         )
       })()}
     </div>
+    {lightboxState && (
+      <AttachmentLightbox
+        attachments={lightboxState.attachments}
+        initialIndex={lightboxState.initialIndex}
+        onClose={() => {
+          console.info('[glyph attachment lightbox close]', { reason: 'state-clear' })
+          closeLightbox()
+        }}
+      />
+    )}
+    </AttachmentLightboxContext.Provider>
   )
 }
 

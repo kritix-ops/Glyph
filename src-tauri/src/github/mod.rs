@@ -57,6 +57,10 @@ pub mod commands;
 pub mod fgpat;
 pub mod gh_cli;
 pub mod inject;
+// _plans/2026-05-25-per-tab-github-repo-pin.md: wraps `git remote
+// get-url origin` + URL parser so the frontend can offer a one-click
+// auto-bind pill when a tab's cwd is a GitHub-backed checkout.
+pub mod remote;
 
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};

@@ -51,6 +51,12 @@ import {
 // needed - the section talks to the backend directly via Tauri commands.
 import { GitHubAccountsSection } from './components/GitHubAccountsSection'
 
+// _plans/2026-05-25-claude-code-config-ui.md PR 1: per-account
+// settings.json editor. Same self-contained pattern as
+// GitHubAccountsSection — owns its account-picker state and talks to
+// the backend directly via Tauri commands.
+import { ClaudeConfigCategory } from './components/claudeConfig/ClaudeConfigCategory'
+
 // Re-declared here to keep SettingsView self-contained - the App.tsx
 // types aren't exported (they're inline in a 16k-line file). The shapes
 // are intentionally narrow: SettingsView only reads what it renders.
@@ -169,6 +175,9 @@ export interface GlyphSettingsShape {
   typography?: TypographySettingsShape
   layout?: LayoutSettingsShape
   composer?: ComposerSettingsShape
+  // _plans/2026-05-24-hide-bubbles.md Phase 7. Transcript / hide
+  // behavior. Mirrors the App-side ChatSettings.
+  chat?: ChatSettingsShape
   defaults?: SessionDefaultsShape
   codeViewer?: CodeViewerShape
   window?: WindowShape
@@ -181,9 +190,64 @@ export interface GlyphSettingsShape {
   // re-declared minimally here. New keys land alongside the existing one
   // when Phase 4 ships the drift detector.
   harness?: HarnessSettingsShape
+  // _plans/2026-05-25-lint-autosetup.md. Mirror of the App-side
+  // LintingSettings shape. Both fields default ON (read with `!== false`).
+  linting?: LintingSettingsShape
   // Phase 1 startup-perf. Mirror of the App-side DeveloperSettings;
   // single field today. Optional so older saved files merge forward.
   developer?: DeveloperSettingsShape
+  // _plans/2026-05-25-legacy-global-sessions-routing.md Option E.
+  // Mirror of the App-side SidebarSettings. Default for
+  // showLegacyGlobalSessions is FALSE — legacy `~/.claude/projects/`
+  // sessions are hidden from the sidebar until the user opts in via a
+  // one-time consent dialog. `legacyGlobalAcknowledged` tracks the
+  // consent so toggling off-then-on doesn't re-prompt.
+  sidebar?: SidebarSettingsShape
+  // _plans/2026-05-25-per-tab-github-repo-pin.md. Mirror of the App-
+  // side GithubBehaviorSettings. All three fields default ON (read
+  // with `!== false`) so a missing or partial entry behaves the same
+  // as an explicit `true`.
+  github?: GithubBehaviorSettingsShape
+}
+
+export interface GithubBehaviorSettingsShape {
+  autoBindFromCwd?: boolean
+  injectRepoInSystemPrompt?: boolean
+  showPinnedChipInTab?: boolean
+}
+
+export interface SidebarSettingsShape {
+  showLegacyGlobalSessions?: boolean
+  legacyGlobalAcknowledged?: boolean
+}
+
+// _plans/2026-05-25-lint-autosetup.md. Auto-detect missing ESLint and
+// offer a one-click install. Both toggles default ON.
+export interface LintingSettingsShape {
+  autoSetupEnabled?: boolean
+  previewConfigBeforeInstall?: boolean
+}
+
+// _plans/2026-05-24-hide-bubbles.md Phase 7. Mirror of the App-side
+// ChatSettings / ChatHideSettings. All fields optional so older saved
+// files merge forward and pick up the App-side defaults.
+export interface ChatHideSettingsShape {
+  confirmFirst?: boolean
+  undoSeconds?: number
+  showHiddenCount?: boolean
+  includeToolCards?: boolean
+}
+// _plans/2026-05-26-bubble-timestamps.md. Mirrors App-side
+// ChatTimestampSettings. All fields optional for forward-compat.
+export type ChatTimestampFormatShape = 'auto' | '12h' | '24h'
+export interface ChatTimestampSettingsShape {
+  enabled?: boolean
+  dayDividers?: boolean
+  format?: ChatTimestampFormatShape
+}
+export interface ChatSettingsShape {
+  hide?: ChatHideSettingsShape
+  timestamps?: ChatTimestampSettingsShape
 }
 
 export interface HarnessSettingsShape {
@@ -192,6 +256,9 @@ export interface HarnessSettingsShape {
   // _plans/2026-05-22-claude-coverage-full-handling.md §2.3.
   rateLimit?: HarnessRateLimitShape
   versionMismatch?: HarnessVersionMismatchShape
+  // 2026-05-24: load ~/.claude/CLAUDE.md (+ @-imports + rules/*.md)
+  // and prepend to every spawn's --append-system-prompt. Default on.
+  loadUserMemory?: boolean
   // v0.2 #3 (2026-05-21): observe user-configured hook events. Default off.
   includeHookEvents?: boolean
   // v0.2 #6 (2026-05-21): expose char-by-char message deltas. Default off.
@@ -199,6 +266,15 @@ export interface HarnessSettingsShape {
   // Phase 6b: send attached images as base64 vision blocks. Default on.
   imageVision?: HarnessImageVisionShape
   fixtureCapture?: HarnessFixtureCaptureShape
+  // _plans/2026-05-24-fork-session-handoff.md Phase 6. Fork (briefing)
+  // tunables. Mirrors HarnessForkSettings on the App side.
+  fork?: HarnessForkSettingsShape
+}
+
+export interface HarnessForkSettingsShape {
+  summaryModel?: string
+  timeoutSeconds?: number
+  promptTemplate?: string
 }
 
 export interface HarnessImageVisionShape {
@@ -280,6 +356,11 @@ export type SettingsCategoryId =
   | 'typography'
   | 'layout'
   | 'composer'
+  // _plans/2026-05-24-hide-bubbles.md Phase 7. Transcript-display
+  // toggles (hide bubbles, undo window, gap trace). Sits next to
+  // 'composer' because both are about the chat surface; composer
+  // governs input, chat governs how the transcript renders.
+  | 'chat'
   | 'defaults'
   | 'codeViewer'
   | 'window'
@@ -290,11 +371,21 @@ export type SettingsCategoryId =
   // next to diagnostics (both app-level not preference-level) and before
   // accounts (which is the most app-level pane).
   | 'privacy'
+  // _plans/2026-05-25-claude-code-config-ui.md PR 1: per-account
+  // settings.json editor (Permissions, apiKeyHelper today; Hooks land
+  // in PR 2). Sits before claudeCoverage because it's user-facing
+  // claude config (every user touches it), while coverage is
+  // experimental harness behavior.
+  | 'claudeConfig'
   // Phase 3 of _plans/2026-05-20-claude-harness-coverage-infrastructure.md.
   // Single toggle today (harness.useNewPipeline); Phase 4 adds drift
   // detector keys (drift.enabled, drift.banner, drift.changelogFetch,
   // recovery.defaultAction, versionMismatch.warn) to the same group.
   | 'claudeCoverage'
+  // _plans/2026-05-25-lint-autosetup.md. Sits next to Claude Coverage
+  // because both panes are about Claude's runtime behavior in user
+  // projects (coverage = events; code-review = lint tooling).
+  | 'codeReview'
   | 'accounts'
   // _plans/2026-05-23-github-management.md Phase C: GitHub accounts +
   // sign-in flow. Sits next to (Glyph) accounts because both panels
@@ -334,6 +425,7 @@ function useCategories(t: (key: string) => string): ReadonlyArray<CategoryDef> {
       { id: 'typography', label: t('categories.typography.label'), hint: t('categories.typography.hint') },
       { id: 'layout', label: t('categories.layout.label'), hint: t('categories.layout.hint') },
       { id: 'composer', label: t('categories.composer.label'), hint: t('categories.composer.hint') },
+      { id: 'chat', label: t('categories.chat.label'), hint: t('categories.chat.hint') },
       { id: 'defaults', label: t('categories.defaults.label'), hint: t('categories.defaults.hint') },
       { id: 'codeViewer', label: t('categories.codeViewer.label'), hint: t('categories.codeViewer.hint') },
       { id: 'window', label: t('categories.window.label'), hint: t('categories.window.hint') },
@@ -353,12 +445,29 @@ function useCategories(t: (key: string) => string): ReadonlyArray<CategoryDef> {
         hint: t('categories.privacy.hint'),
       },
       {
+        // _plans/2026-05-25-claude-code-config-ui.md PR 1. Sits before
+        // claudeCoverage because Permissions / apiKeyHelper are
+        // user-facing config every user touches; coverage is debug.
+        id: 'claudeConfig',
+        label: t('categories.claudeConfig.label'),
+        hint: t('categories.claudeConfig.hint'),
+      },
+      {
         // Phase 3 of _plans/2026-05-20-claude-harness-coverage-infrastructure.md.
         // Sits between privacy and accounts because it's a Claude-platform
         // setting (not a Glyph preference) but not an account-level one.
         id: 'claudeCoverage',
         label: t('categories.claudeCoverage.label'),
         hint: t('categories.claudeCoverage.hint'),
+      },
+      {
+        // _plans/2026-05-25-lint-autosetup.md. Next to claudeCoverage
+        // because both panes shape how Claude behaves in user projects;
+        // this one controls the ESLint auto-setup banner + the
+        // suppressed-projects list.
+        id: 'codeReview',
+        label: t('categories.codeReview.label'),
+        hint: t('categories.codeReview.hint'),
       },
       {
         // Phase 0.5: multi-account. Listed last because it's the most
@@ -407,6 +516,9 @@ interface SettingsViewProps {
   defaultTypography: TypographySettingsShape
   defaultLayout: LayoutSettingsShape
   defaultComposer: ComposerSettingsShape
+  // _plans/2026-05-24-hide-bubbles.md Phase 7. Default chat /
+  // transcript settings.
+  defaultChat: ChatSettingsShape
   // PR-3 defaults - passed in so SettingsView stays decoupled.
   defaultSessionDefaults: SessionDefaultsShape
   defaultCodeViewer: CodeViewerShape
@@ -553,6 +665,7 @@ export function SettingsView({
   defaultTypography,
   defaultLayout,
   defaultComposer,
+  defaultChat,
   defaultSessionDefaults,
   defaultCodeViewer,
   defaultWindow,
@@ -768,6 +881,13 @@ export function SettingsView({
                 defaultComposer={defaultComposer}
               />
             )}
+            {activeCategory === 'chat' && (
+              <ChatSection
+                settings={settings}
+                onPatch={onPatch}
+                defaultChat={defaultChat}
+              />
+            )}
             {activeCategory === 'defaults' && (
               <DefaultsSection
                 settings={settings}
@@ -810,6 +930,7 @@ export function SettingsView({
                 defaultPrivacy={defaultPrivacy}
               />
             )}
+            {activeCategory === 'claudeConfig' && <ClaudeConfigCategory />}
             {activeCategory === 'claudeCoverage' && (
               <ClaudeCoverageSection
                 settings={settings}
@@ -820,8 +941,23 @@ export function SettingsView({
                 claudeVersionInfo={claudeVersionInfo}
               />
             )}
+            {activeCategory === 'codeReview' && (
+              <CodeReviewSection settings={settings} onPatch={onPatch} />
+            )}
             {activeCategory === 'accounts' && <AccountsSection />}
-            {activeCategory === 'github' && <GitHubAccountsSection />}
+            {activeCategory === 'github' && (
+              <>
+                {/* _plans/2026-05-25-per-tab-github-repo-pin.md.
+                    Behavior toggles sit above the accounts list so
+                    the user finds the per-tab pinning controls and
+                    the multi-account management in one place. */}
+                <GithubBehaviorSection
+                  settings={settings}
+                  onPatch={onPatch}
+                />
+                <GitHubAccountsSection />
+              </>
+            )}
             {activeCategory === 'developer' && (
               <DeveloperSection
                 settings={settings}
@@ -2070,6 +2206,219 @@ function ComposerSection({ settings, onPatch, defaultComposer }: ComposerSection
   )
 }
 
+// ──────────────────────────────────────────────────────────────────────
+// Chat transcript section (_plans/2026-05-24-hide-bubbles.md Phase 7)
+// ──────────────────────────────────────────────────────────────────────
+interface ChatSectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+  defaultChat: ChatSettingsShape
+}
+
+function ChatSection({ settings, onPatch, defaultChat }: ChatSectionProps) {
+  const { t } = useTranslation('settings')
+  const currentChat = settings.chat ?? defaultChat
+  const defaultHide = defaultChat.hide ?? {}
+  const currentHide = currentChat.hide ?? defaultHide
+
+  const patchHide = useCallback(
+    (patch: Partial<ChatHideSettingsShape>) => {
+      console.info('[glyph settings] chat.hide changed', { patch })
+      onPatch({
+        chat: {
+          ...currentChat,
+          hide: { ...currentHide, ...patch },
+        },
+      })
+    },
+    [currentChat, currentHide, onPatch]
+  )
+
+  // Resolve current values with App-side defaults as fallbacks.
+  const confirmFirst = currentHide.confirmFirst === true
+  const undoSeconds = currentHide.undoSeconds ?? defaultHide.undoSeconds ?? 5
+  const showHiddenCount = currentHide.showHiddenCount !== false
+  const includeToolCards = currentHide.includeToolCards !== false
+
+  // _plans/2026-05-26-bubble-timestamps.md. Per-bubble HH:MM stamp +
+  // floating day pills between days. Defaults mirror App-side
+  // DEFAULT_CHAT_TIMESTAMPS — `enabled` and `dayDividers` default ON,
+  // `format` defaults to 'auto' (locale-driven).
+  const defaultTimestamps = defaultChat.timestamps ?? {}
+  const currentTimestamps = currentChat.timestamps ?? defaultTimestamps
+  const tsEnabled = currentTimestamps.enabled !== false
+  const tsDayDividers = currentTimestamps.dayDividers !== false
+  const tsFormat: ChatTimestampFormatShape = currentTimestamps.format ?? 'auto'
+  const defaultTsFormat: ChatTimestampFormatShape =
+    defaultTimestamps.format ?? 'auto'
+  const patchTimestamps = (patch: Partial<ChatTimestampSettingsShape>) => {
+    console.info('[glyph settings] chat.timestamps changed', { patch })
+    onPatch({
+      chat: {
+        ...currentChat,
+        timestamps: { ...currentTimestamps, ...patch },
+      },
+    })
+  }
+
+  return (
+    <section aria-labelledby="settings-chat-heading">
+      <header className="mb-5">
+        <h2 id="settings-chat-heading" className="text-lg font-semibold text-fg-1">
+          {t('chatSection.title')}
+        </h2>
+        <p className="text-sm text-fg-2 mt-1">{t('chatSection.subtitle')}</p>
+      </header>
+
+      <h3 className="text-sm font-semibold text-fg-1 mb-2">
+        {t('chatSection.hideGroupTitle')}
+      </h3>
+      <div className="rounded-lg border border-default bg-surface-0">
+        <SettingRow
+          label={t('chatSection.confirmFirst')}
+          hint={t('chatSection.confirmFirstHint')}
+          resetDisabled={confirmFirst === (defaultHide.confirmFirst === true)}
+          onReset={() =>
+            patchHide({ confirmFirst: defaultHide.confirmFirst === true })
+          }
+        >
+          <ToggleSwitch
+            checked={confirmFirst}
+            onChange={(v) => patchHide({ confirmFirst: v })}
+            label={confirmFirst ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label={t('chatSection.undoSeconds')}
+          hint={t('chatSection.undoSecondsHint')}
+          resetDisabled={
+            undoSeconds === (defaultHide.undoSeconds ?? 5)
+          }
+          onReset={() =>
+            patchHide({ undoSeconds: defaultHide.undoSeconds ?? 5 })
+          }
+        >
+          <NumberStepper
+            value={undoSeconds}
+            min={0}
+            max={30}
+            step={1}
+            unit="s"
+            onChange={(v) => patchHide({ undoSeconds: v })}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label={t('chatSection.showHiddenCount')}
+          hint={t('chatSection.showHiddenCountHint')}
+          resetDisabled={
+            showHiddenCount === (defaultHide.showHiddenCount !== false)
+          }
+          onReset={() =>
+            patchHide({
+              showHiddenCount: defaultHide.showHiddenCount !== false,
+            })
+          }
+        >
+          <ToggleSwitch
+            checked={showHiddenCount}
+            onChange={(v) => patchHide({ showHiddenCount: v })}
+            label={showHiddenCount ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label={t('chatSection.includeToolCards')}
+          hint={t('chatSection.includeToolCardsHint')}
+          resetDisabled={
+            includeToolCards === (defaultHide.includeToolCards !== false)
+          }
+          onReset={() =>
+            patchHide({
+              includeToolCards: defaultHide.includeToolCards !== false,
+            })
+          }
+        >
+          <ToggleSwitch
+            checked={includeToolCards}
+            onChange={(v) => patchHide({ includeToolCards: v })}
+            label={includeToolCards ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+      </div>
+
+      {/* _plans/2026-05-26-bubble-timestamps.md. Bubble timestamps +
+          day-divider pills + 12h/24h override. */}
+      <h3 className="text-sm font-semibold text-fg-1 mt-6 mb-2">
+        {t('chatSection.timestampsGroupTitle')}
+      </h3>
+      <div className="rounded-lg border border-default bg-surface-0">
+        <SettingRow
+          label={t('chatSection.tsEnabled')}
+          hint={t('chatSection.tsEnabledHint')}
+          resetDisabled={tsEnabled === (defaultTimestamps.enabled !== false)}
+          onReset={() =>
+            patchTimestamps({
+              enabled: defaultTimestamps.enabled !== false,
+            })
+          }
+        >
+          <ToggleSwitch
+            checked={tsEnabled}
+            onChange={(v) => patchTimestamps({ enabled: v })}
+            label={tsEnabled ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label={t('chatSection.tsDayDividers')}
+          hint={t('chatSection.tsDayDividersHint')}
+          resetDisabled={
+            tsDayDividers === (defaultTimestamps.dayDividers !== false)
+          }
+          onReset={() =>
+            patchTimestamps({
+              dayDividers: defaultTimestamps.dayDividers !== false,
+            })
+          }
+        >
+          <ToggleSwitch
+            checked={tsDayDividers}
+            onChange={(v) => patchTimestamps({ dayDividers: v })}
+            label={tsDayDividers ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+
+        <SettingRow
+          label={t('chatSection.tsFormat')}
+          hint={t('chatSection.tsFormatHint')}
+          resetDisabled={tsFormat === defaultTsFormat}
+          onReset={() => patchTimestamps({ format: defaultTsFormat })}
+        >
+          {/* Native <select>: matches the existing SessionDefaults
+              dropdowns (rounded border, surface-0 bg, dark-mode
+              friendly via colorScheme). */}
+          <select
+            value={tsFormat}
+            onChange={(e) =>
+              patchTimestamps({
+                format: e.target.value as ChatTimestampFormatShape,
+              })
+            }
+            className="rounded-md border border-strong bg-surface-0 text-fg-1 px-2 py-1.5 text-sm focus:outline-none focus:border-strong"
+            style={{ colorScheme: 'light dark' }}
+          >
+            <option value="auto">{t('chatSection.tsFormatAuto')}</option>
+            <option value="12h">{t('chatSection.tsFormat12h')}</option>
+            <option value="24h">{t('chatSection.tsFormat24h')}</option>
+          </select>
+        </SettingRow>
+      </div>
+    </section>
+  )
+}
+
 // Simple on/off pill toggle. Keeps the affordance obvious - a click on
 // the pill flips state; the label inside reads as the current value.
 interface ToggleSwitchProps {
@@ -2543,6 +2892,49 @@ function PrivacySection({
     },
     [current, onPatch]
   )
+
+  // _plans/2026-05-25-legacy-global-sessions-routing.md Option E.
+  // Toggle for showing pre-Glyph `~/.claude/projects/` sessions in the
+  // right sidebar. Flipping the toggle from OFF → ON the FIRST time
+  // (acknowledged !== true) opens a consent modal that explains the
+  // isolation tradeoff — confirming the modal persists
+  // `legacyGlobalAcknowledged: true` so subsequent flips don't re-prompt.
+  const sidebarSettings = settings.sidebar ?? {}
+  const showLegacy = sidebarSettings.showLegacyGlobalSessions === true
+  const legacyAcknowledged = sidebarSettings.legacyGlobalAcknowledged === true
+  const [legacyConsentOpen, setLegacyConsentOpen] = useState(false)
+  const patchSidebar = useCallback(
+    (patch: Partial<SidebarSettingsShape>) => {
+      console.info('[glyph privacy] sidebar changed', { patch })
+      onPatch({ sidebar: { ...sidebarSettings, ...patch } })
+    },
+    [sidebarSettings, onPatch]
+  )
+  const onLegacyToggleChange = useCallback(
+    (next: boolean) => {
+      if (next && !legacyAcknowledged) {
+        // First time turning it on — gate on consent.
+        console.info('[glyph privacy] legacy-global toggle requires consent')
+        setLegacyConsentOpen(true)
+        return
+      }
+      // Turning off OR turning on after prior consent — flip directly.
+      patchSidebar({ showLegacyGlobalSessions: next })
+    },
+    [legacyAcknowledged, patchSidebar]
+  )
+  const onLegacyConsentConfirm = useCallback(() => {
+    console.info('[glyph privacy] legacy-global consent granted')
+    patchSidebar({
+      showLegacyGlobalSessions: true,
+      legacyGlobalAcknowledged: true,
+    })
+    setLegacyConsentOpen(false)
+  }, [patchSidebar])
+  const onLegacyConsentCancel = useCallback(() => {
+    console.info('[glyph privacy] legacy-global consent cancelled')
+    setLegacyConsentOpen(false)
+  }, [])
   const APPLY_VALUES: ReadonlyArray<AutoUpdateApplyShape> = [
     'never',
     'ask',
@@ -3018,7 +3410,102 @@ function PrivacySection({
           )}
         </div>
       </div>
+
+      {/* _plans/2026-05-25-legacy-global-sessions-routing.md Option E.
+       *  Sidebar visibility for pre-Glyph terminal sessions. Lives in
+       *  Privacy because turning it ON is a credential-isolation
+       *  tradeoff (the resulting spawns don't use the bound account's
+       *  CLAUDE_CONFIG_DIR). Default OFF; first-time enable opens
+       *  LegacyGlobalConsentModal so the tradeoff is explicit. */}
+      <div className="mt-6 mb-2">
+        <h3 className="text-sm font-semibold text-fg-1">
+          {t('privacySection.legacyGlobalHeading')}
+        </h3>
+      </div>
+      <div className="rounded-lg border border-default bg-surface-0">
+        <SettingRow
+          label={t('privacySection.legacyGlobalToggle')}
+          hint={t('privacySection.legacyGlobalToggleHint')}
+        >
+          <ToggleSwitch
+            checked={showLegacy}
+            onChange={onLegacyToggleChange}
+            label={showLegacy ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+      </div>
+
+      {legacyConsentOpen && (
+        <LegacyGlobalConsentModal
+          onConfirm={onLegacyConsentConfirm}
+          onCancel={onLegacyConsentCancel}
+        />
+      )}
     </section>
+  )
+}
+
+// _plans/2026-05-25-legacy-global-sessions-routing.md Option E.
+// Inline consent modal for the legacy-global sessions toggle. Modelled
+// on BypassConfirmModal (PermissionFlow.tsx) but without typed
+// confirmation — the tradeoff is real but lower-blast-radius than
+// permission bypass (the user can still cancel any session that
+// surfaces; nothing irreversible happens at toggle time).
+//
+// The copy spells out the isolation tradeoff in plain language:
+// claude reads `~/.claude/`, not the selected account dir, when
+// resuming a legacy session. The user names the file path so they
+// know exactly which credential is in play.
+function LegacyGlobalConsentModal({
+  onConfirm,
+  onCancel,
+}: {
+  onConfirm: () => void
+  onCancel: () => void
+}) {
+  const { t } = useTranslation('settings')
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onCancel()
+      if (e.key === 'Enter') onConfirm()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onConfirm, onCancel])
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <div className="max-w-md w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden">
+        <div className="px-6 py-4 border-b border-default">
+          <h2 className="text-lg font-semibold text-fg-1">
+            {t('privacySection.legacyGlobalConsent.title')}
+          </h2>
+        </div>
+        <div className="px-6 py-4 space-y-3 text-sm text-fg-1">
+          <p>{t('privacySection.legacyGlobalConsent.body1')}</p>
+          <p>{t('privacySection.legacyGlobalConsent.body2')}</p>
+          <p className="text-fg-2 text-[12px]">
+            {t('privacySection.legacyGlobalConsent.body3')}
+          </p>
+        </div>
+        <div className="bg-surface-1 px-6 py-3 flex gap-2 justify-end border-t border-default">
+          <button
+            type="button"
+            onClick={onCancel}
+            className="px-4 py-2 rounded-lg text-fg-1 hover:bg-surface-3"
+          >
+            {t('privacySection.legacyGlobalConsent.cancel')}
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            autoFocus
+            className="px-4 py-2 rounded-lg bg-fg-1 text-white hover:opacity-90"
+          >
+            {t('privacySection.legacyGlobalConsent.confirm')}
+          </button>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -3340,6 +3827,31 @@ function ClaudeCoverageSection({
           {t('claudeCoverageSection.controlsHeading')}
         </h3>
         <SettingRow
+          label={t('claudeCoverageSection.loadUserMemory')}
+          hint={t('claudeCoverageSection.loadUserMemoryHint')}
+        >
+          <ToggleSwitch
+            checked={settings.harness?.loadUserMemory !== false}
+            onChange={(next) => {
+              console.info(
+                '[settings claude-coverage] toggle loadUserMemory',
+                { next }
+              )
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  loadUserMemory: next,
+                },
+              })
+            }}
+            label={
+              settings.harness?.loadUserMemory !== false
+                ? t('common.enabled')
+                : t('common.disabled')
+            }
+          />
+        </SettingRow>
+        <SettingRow
           label={t('claudeCoverageSection.includeHookEvents')}
           hint={t('claudeCoverageSection.includeHookEventsHint')}
         >
@@ -3543,6 +4055,134 @@ function ClaudeCoverageSection({
           {t('claudeCoverageSection.restartNote')}
         </p>
       </div>
+      {/* _plans/2026-05-24-fork-session-handoff.md Phase 6. Fork (briefing)
+          tunables. All three are optional overrides — handlers fall back
+          to sensible defaults baked into App.tsx. */}
+      <div className="space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="text-sm font-semibold text-fg-1">
+            {t('claudeCoverageSection.forkHeading')}
+          </h3>
+        </div>
+        <p className="text-xs text-fg-2 leading-relaxed">
+          {t('claudeCoverageSection.forkSubtitle')}
+        </p>
+        <SettingRow
+          label={t('claudeCoverageSection.forkSummaryModel')}
+          hint={t('claudeCoverageSection.forkSummaryModelHint')}
+        >
+          <input
+            type="text"
+            dir="ltr"
+            value={settings.harness?.fork?.summaryModel ?? ''}
+            placeholder="claude-haiku-4-5-20251001"
+            onChange={(e) => {
+              const next = e.target.value
+              console.info('[settings claude-coverage] set fork.summaryModel', {
+                next,
+              })
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  fork: {
+                    ...(settings.harness?.fork ?? {}),
+                    summaryModel: next,
+                  },
+                },
+              })
+            }}
+            className="h-9 w-full max-w-[18rem] rounded-md border border-strong px-2 text-sm font-mono focus:outline-none focus:border-strong"
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('claudeCoverageSection.forkTimeoutSeconds')}
+          hint={t('claudeCoverageSection.forkTimeoutSecondsHint')}
+        >
+          <input
+            type="text"
+            inputMode="numeric"
+            dir="ltr"
+            value={settings.harness?.fork?.timeoutSeconds ?? ''}
+            placeholder="60"
+            onChange={(e) => {
+              const raw = e.target.value.trim()
+              const parsed = raw === '' ? undefined : Number(raw)
+              if (parsed !== undefined && (!Number.isFinite(parsed) || parsed < 5 || parsed > 600)) {
+                // Invalid input: keep the raw text in the field but
+                // don't push a bad number into settings. The backend
+                // clamps to [5, 600] but it's nicer to reject early.
+                console.warn('[settings claude-coverage] fork.timeoutSeconds out of range', {
+                  raw,
+                })
+                return
+              }
+              console.info('[settings claude-coverage] set fork.timeoutSeconds', {
+                next: parsed,
+              })
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  fork: {
+                    ...(settings.harness?.fork ?? {}),
+                    timeoutSeconds: parsed,
+                  },
+                },
+              })
+            }}
+            className="h-9 w-24 rounded-md border border-strong px-2 text-sm font-mono text-center focus:outline-none focus:border-strong"
+          />
+        </SettingRow>
+        <details className="rounded-md border border-default bg-surface-0 p-3">
+          <summary className="text-sm font-medium text-fg-1 cursor-pointer select-none">
+            {t('claudeCoverageSection.forkPromptTemplateSummary')}
+          </summary>
+          <p className="text-xs text-fg-2 leading-relaxed mt-2 mb-2">
+            {t('claudeCoverageSection.forkPromptTemplateHint')}
+          </p>
+          <textarea
+            value={settings.harness?.fork?.promptTemplate ?? ''}
+            placeholder={t('claudeCoverageSection.forkPromptTemplatePlaceholder')}
+            rows={10}
+            dir="auto"
+            onChange={(e) => {
+              const next = e.target.value
+              console.info('[settings claude-coverage] set fork.promptTemplate', {
+                length: next.length,
+              })
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  fork: {
+                    ...(settings.harness?.fork ?? {}),
+                    promptTemplate: next,
+                  },
+                },
+              })
+            }}
+            className="w-full rounded-md border border-strong bg-surface-1 p-2 text-xs font-mono focus:outline-none focus:border-strong"
+          />
+          {settings.harness?.fork?.promptTemplate && (
+            <button
+              type="button"
+              onClick={() => {
+                console.info('[settings claude-coverage] reset fork.promptTemplate')
+                onPatch({
+                  harness: {
+                    ...(settings.harness ?? {}),
+                    fork: {
+                      ...(settings.harness?.fork ?? {}),
+                      promptTemplate: undefined,
+                    },
+                  },
+                })
+              }}
+              className="mt-2 text-xs underline text-fg-2 hover:text-fg-1"
+            >
+              {t('claudeCoverageSection.forkPromptTemplateReset')}
+            </button>
+          )}
+        </details>
+      </div>
       <div className="space-y-4">
         <div className="flex items-center justify-between gap-3">
           <h3 className="text-sm font-semibold text-fg-1">
@@ -3689,6 +4329,263 @@ function ClaudeCoverageSection({
             </div>
           )
         )}
+      </div>
+    </section>
+  )
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// Code review tooling section.
+//
+// _plans/2026-05-25-lint-autosetup.md.
+//
+// Two toggles plus a managed list of "projects you dismissed". The
+// list loads on demand (only when the user opens this section) so
+// users with empty stores pay nothing.
+// ──────────────────────────────────────────────────────────────────────
+interface CodeReviewSectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+}
+
+function CodeReviewSection({ settings, onPatch }: CodeReviewSectionProps) {
+  const { t } = useTranslation('settings')
+  const autoSetupEnabled = settings.linting?.autoSetupEnabled !== false
+  const previewConfig = settings.linting?.previewConfigBeforeInstall !== false
+
+  const [suppressed, setSuppressed] = useState<string[] | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+
+  const refresh = useCallback(async () => {
+    try {
+      const list = await invoke<string[]>('glyph_lint_list_suppressed')
+      console.info('[settings code-review] list suppressed', {
+        count: list.length,
+      })
+      setSuppressed(list)
+      setLoadError(null)
+    } catch (err) {
+      const text = typeof err === 'string' ? err : String(err)
+      console.warn('[settings code-review] list suppressed failed', { err: text })
+      setLoadError(text)
+      setSuppressed([])
+    }
+  }, [])
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: mount-time RPC fetch for the suppression list; same pattern as the update-check and crash-log effects above (lines 2638, 2670). The list is owned by the Rust suppression store, this effect mirrors it into local state.
+    void refresh()
+  }, [refresh])
+
+  const unsuppress = useCallback(
+    async (cwd: string) => {
+      console.info('[settings code-review] unsuppress', { cwd })
+      try {
+        await invoke('glyph_lint_unsuppress', { cwd })
+        await refresh()
+      } catch (err) {
+        console.warn('[settings code-review] unsuppress failed', { cwd, err })
+      }
+    },
+    [refresh],
+  )
+
+  return (
+    <section
+      aria-labelledby="settings-code-review"
+      className="space-y-6"
+    >
+      <header className="space-y-1">
+        <h2
+          id="settings-code-review"
+          className="text-base font-semibold text-fg-1"
+        >
+          {t('codeReviewSection.title')}
+        </h2>
+        <p className="text-xs text-fg-2 leading-relaxed">
+          {t('codeReviewSection.subtitle')}
+        </p>
+      </header>
+
+      <div className="space-y-4">
+        <SettingRow
+          label={t('codeReviewSection.autoSetupEnabled')}
+          hint={t('codeReviewSection.autoSetupEnabledHint')}
+        >
+          <ToggleSwitch
+            checked={autoSetupEnabled}
+            onChange={(next) => {
+              console.info('[settings code-review] toggle autoSetupEnabled', {
+                next,
+              })
+              onPatch({
+                linting: {
+                  ...(settings.linting ?? {}),
+                  autoSetupEnabled: next,
+                },
+              })
+            }}
+            label={autoSetupEnabled ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('codeReviewSection.previewConfig')}
+          hint={t('codeReviewSection.previewConfigHint')}
+        >
+          <ToggleSwitch
+            checked={previewConfig}
+            onChange={(next) => {
+              console.info('[settings code-review] toggle previewConfig', {
+                next,
+              })
+              onPatch({
+                linting: {
+                  ...(settings.linting ?? {}),
+                  previewConfigBeforeInstall: next,
+                },
+              })
+            }}
+            label={previewConfig ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+      </div>
+
+      <div className="space-y-3">
+        <h3 className="text-sm font-semibold text-fg-1">
+          {t('codeReviewSection.suppressedHeading')}
+        </h3>
+        {loadError && (
+          <p className="text-xs text-red-600 dark:text-red-400">{loadError}</p>
+        )}
+        {suppressed === null ? (
+          <p className="text-xs text-fg-3">{t('common.loading')}</p>
+        ) : suppressed.length === 0 ? (
+          <p className="text-xs text-fg-3">
+            {t('codeReviewSection.suppressedEmpty')}
+          </p>
+        ) : (
+          <ul className="space-y-1.5">
+            {suppressed.map((cwd) => (
+              <li
+                key={cwd}
+                className="flex items-center justify-between gap-3 rounded-md border border-default px-3 py-2"
+              >
+                <code
+                  dir="ltr"
+                  className="text-[12px] font-mono text-fg-2 truncate"
+                  title={cwd}
+                >
+                  {cwd}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void unsuppress(cwd)
+                  }}
+                  title={t('codeReviewSection.suppressedRemoveTitle')}
+                  className="shrink-0 text-[12px] text-fg-1 hover:underline"
+                >
+                  {t('codeReviewSection.suppressedRemoveButton')}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </section>
+  )
+}
+
+// ──────────────────────────────────────────────────────────────────────
+// GitHub behavior section
+//
+// _plans/2026-05-25-per-tab-github-repo-pin.md. Three toggles that
+// gate the per-tab pinning UX, all default ON. Rendered ABOVE the
+// existing GitHubAccountsSection so the binding-behavior controls
+// sit next to the account-management ones — the user finds both
+// pieces of the GitHub story in one place.
+// ──────────────────────────────────────────────────────────────────────
+interface GithubBehaviorSectionProps {
+  settings: GlyphSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+}
+
+function GithubBehaviorSection({
+  settings,
+  onPatch,
+}: GithubBehaviorSectionProps) {
+  const { t } = useTranslation('settings')
+  const current = settings.github ?? {}
+  const autoBind = current.autoBindFromCwd !== false
+  const inject = current.injectRepoInSystemPrompt !== false
+  const chip = current.showPinnedChipInTab !== false
+  return (
+    <section
+      aria-labelledby="settings-github-behavior"
+      className="space-y-6 mb-8"
+    >
+      <header className="space-y-1">
+        <h2
+          id="settings-github-behavior"
+          className="text-base font-semibold text-fg-1"
+        >
+          {t('githubBehaviorSection.title')}
+        </h2>
+        <p className="text-xs text-fg-2 leading-relaxed">
+          {t('githubBehaviorSection.subtitle')}
+        </p>
+      </header>
+      <div className="rounded-lg border border-default bg-surface-0">
+        <SettingRow
+          label={t('githubBehaviorSection.autoBindFromCwd')}
+          hint={t('githubBehaviorSection.autoBindFromCwdHint')}
+        >
+          <ToggleSwitch
+            checked={autoBind}
+            onChange={(next) => {
+              console.info('[settings github] toggle autoBindFromCwd', { next })
+              onPatch({
+                github: { ...current, autoBindFromCwd: next },
+              })
+            }}
+            label={autoBind ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('githubBehaviorSection.injectRepoInSystemPrompt')}
+          hint={t('githubBehaviorSection.injectRepoInSystemPromptHint')}
+        >
+          <ToggleSwitch
+            checked={inject}
+            onChange={(next) => {
+              console.info(
+                '[settings github] toggle injectRepoInSystemPrompt',
+                { next },
+              )
+              onPatch({
+                github: { ...current, injectRepoInSystemPrompt: next },
+              })
+            }}
+            label={inject ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('githubBehaviorSection.showPinnedChipInTab')}
+          hint={t('githubBehaviorSection.showPinnedChipInTabHint')}
+        >
+          <ToggleSwitch
+            checked={chip}
+            onChange={(next) => {
+              console.info('[settings github] toggle showPinnedChipInTab', {
+                next,
+              })
+              onPatch({
+                github: { ...current, showPinnedChipInTab: next },
+              })
+            }}
+            label={chip ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
       </div>
     </section>
   )

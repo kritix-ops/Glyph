@@ -5,6 +5,10 @@
 mod boot;
 mod boot_manifest;
 mod changelog_probe;
+// Per-account Claude Code config editor: Permissions, apiKeyHelper,
+// (PR 2: Hooks). User-level Skills + Agents land in PR 3. See
+// _plans/2026-05-25-claude-code-config-ui.md.
+mod claude_config;
 pub mod dispatch;
 mod drift;
 // GitHub integration subsystem. See _plans/2026-05-23-github-management.md
@@ -14,7 +18,11 @@ mod drift;
 // cross the IPC boundary into the renderer.
 mod github;
 mod harness;
+// Lint auto-setup: detect projects with no ESLint installed and offer
+// a one-click install. See _plans/2026-05-25-lint-autosetup.md.
+mod lint_setup;
 mod mcp;
+mod user_memory;
 mod vision;
 
 use mcp::{McpPendingRequests, McpServerInfo};
@@ -269,6 +277,25 @@ async fn start_session(
     // still spawns. None means "no GitHub binding" - the workspace
     // was picked via Local folder, not From GitHub.
     github: Option<github::GhSessionBinding>,
+    // _plans/2026-05-24-fork-session-handoff.md Phase 1b: when true AND
+    // `resume_id` is set, append claude's native --fork-session flag so
+    // the spawn writes a NEW session ID instead of continuing the
+    // source one. Used by the "Branch (keep context)" action in the
+    // /resume picker. The frontend sets this on a per-turn basis: true
+    // on the first send after Branch, then cleared so subsequent turns
+    // use plain --resume against the new session ID claude returned.
+    // Ignored when resume_id is None (nothing to fork from).
+    fork_session: Option<bool>,
+    // _plans/2026-05-25-legacy-global-sessions-routing.md Option E.
+    // When true, route this spawn via `glyph_claude_command_global` so
+    // claude reads `~/.claude/` (no `CLAUDE_CONFIG_DIR` pin) and can
+    // resume JSONLs that live there. Overrides `account_id` — if both
+    // are set, legacy_global wins and account_id is ignored with a
+    // log warning so the unexpected combination is visible.
+    // Trade-off: this spawn does NOT use the bound account's
+    // credential or `--settings <path>`. Gated frontend-side behind a
+    // one-time consent dialog (sidebar.legacyGlobalAcknowledged).
+    legacy_global: Option<bool>,
 ) -> Result<(), String> {
     tokio::spawn(async move {
         // Phase 0.3 step 2: route every claude spawn through
@@ -278,9 +305,34 @@ async fn start_session(
         // isolation. PR4: if the session carries an explicit accountId,
         // honor it (per-tab account routing). Otherwise fall back to
         // the default-account wrapper for legacy compatibility.
-        let cmd_result = match account_id.as_deref() {
-            Some(id) if !id.is_empty() => glyph_claude_command_for(&app, id),
-            _ => glyph_claude_command(&app),
+        //
+        // _plans/2026-05-25-legacy-global-sessions-routing.md Option E:
+        // legacy_global=true is the explicit escape hatch that lets
+        // pre-Glyph `~/.claude/projects/` sessions resume in-app. It
+        // takes the unauthenticated wrapper (no CLAUDE_CONFIG_DIR pin,
+        // no --settings) so claude reads ~/.claude/ as it would in a
+        // terminal spawn. This is gated frontend-side behind a one-time
+        // consent dialog — a user who reaches this branch has
+        // explicitly opted into the isolation tradeoff.
+        let is_legacy_global = legacy_global.unwrap_or(false);
+        if is_legacy_global && account_id.as_deref().map(|s| !s.is_empty()).unwrap_or(false) {
+            log::warn!(
+                "[stream spawn] legacy_global=true overrides account_id={:?}; using global routing",
+                account_id.as_deref()
+            );
+        }
+        let cmd_result: Result<Command, String> = if is_legacy_global {
+            log::info!("[stream spawn] route=global (legacy ~/.claude session)");
+            Ok(glyph_claude_command_global())
+        } else {
+            log::info!(
+                "[stream spawn] route=account account_id={:?}",
+                account_id.as_deref()
+            );
+            match account_id.as_deref() {
+                Some(id) if !id.is_empty() => glyph_claude_command_for(&app, id),
+                _ => glyph_claude_command(&app),
+            }
         };
         let mut cmd = match cmd_result {
             Ok(c) => c,
@@ -344,8 +396,22 @@ async fn start_session(
         // waiting for the user. The model was guessing the tool had
         // failed. This nudge tells claude to trust the wait — the user
         // controls timing and may take seconds, minutes, or hours.
-        cmd.arg("--append-system-prompt").arg(
-            "CRITICAL TOOL BEHAVIOR (Glyph harness):\n\
+        //
+        // User-memory loader (2026-05-24): Glyph's `--setting-sources
+        // project,local` strips `~/.claude/CLAUDE.md` from every spawn.
+        // The loader reads it (+ `@`-imports + `rules/*.md`) ourselves
+        // and prepends to the harness nudge so both arrive in one
+        // `--append-system-prompt` call. Gated by harness.loadUserMemory
+        // (default ON). See _plans/2026-05-24-global-claude-md-loading.md.
+        let load_user_memory =
+            read_glyph_bool_setting(&app, "harness.loadUserMemory", true);
+        let user_memory = if load_user_memory {
+            user_memory::load_user_memory_prompt(&app)
+        } else {
+            log::info!("[user-memory] load skipped (setting harness.loadUserMemory=false)");
+            None
+        };
+        let harness_nudge = "CRITICAL TOOL BEHAVIOR (Glyph harness):\n\
              \n\
              AskUserQuestion is host-rendered by Glyph. The Glyph UI \
              shows the form, the user picks answers, and the answer \
@@ -390,8 +456,92 @@ async fn start_session(
              user must still explicitly click to choose. Multi-select \
              questions (multiSelect: true) may omit the suffix since \
              the user picks multiple. Never put \"(Recommended)\" on \
-             more than one option per single-select question.",
-        );
+             more than one option per single-select question.";
+        // _plans/2026-05-25-per-tab-github-repo-pin.md: tell Claude
+        // which GitHub repo this tab is bound to so the model stops
+        // asking mid-conversation. Gated by the
+        // `github.injectRepoInSystemPrompt` setting (default ON).
+        // Falls back to None when there's no binding, the setting
+        // is off, or the helper returns None — folded into the
+        // block assembly below so the order stays explicit.
+        let inject_gh_binding =
+            read_glyph_bool_setting(&app, "github.injectRepoInSystemPrompt", true);
+        let github_block = if inject_gh_binding {
+            github::inject::build_system_prompt_block(github.as_ref())
+        } else {
+            None
+        };
+        // _plans/2026-05-26-todos.md PR2. Nudge so the model uses the
+        // Glyph-managed todo MCP tools when planning multi-step work.
+        // Gated by `chat.todos.systemPromptNudge` (default ON). The
+        // text is intentionally directive about WHEN to use the tool
+        // ("3+ steps" rule of thumb) so the model doesn't spam the
+        // list for trivial requests. Text matches what's in
+        // _plans/2026-05-26-todos.md so future contributors can audit
+        // the prompt against the plan.
+        let inject_todo_nudge =
+            read_glyph_bool_setting(&app, "chat.todos.systemPromptNudge", true);
+        let todo_block: Option<String> = if inject_todo_nudge {
+            Some(
+                "[glyph todo]\n\
+                 You have access to a Glyph-managed todo list for this session.\n\
+                 \n\
+                 When the user's request involves a multi-step plan (~3+ steps, \
+                 or any task where progress tracking is useful), call the \
+                 `glyph_todo_set` MCP tool to record the plan. Each item:\n\
+                 - `content`: imperative form (\"Run tests\", \"Wire backend\")\n\
+                 - `activeForm` (optional but recommended): present continuous \
+                 (\"Running tests\", \"Wiring backend\") — Glyph swaps to this \
+                 while the row is in_progress\n\
+                 - `status` (optional, defaults to \"pending\"): one of \
+                 \"pending\" | \"in_progress\" | \"completed\" | \"failed\"\n\
+                 \n\
+                 As you progress, call `glyph_todo_update_status` to flip an \
+                 item's status by its content text:\n\
+                 - \"pending\" -> \"in_progress\" when you start a step\n\
+                 - \"in_progress\" -> \"completed\" when done\n\
+                 - any -> \"failed\" if blocked\n\
+                 \n\
+                 Skip this for trivial one-step requests. The list is per- \
+                 session and the user can edit it manually from the Glyph \
+                 sidebar."
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
+        // Assemble the final `--append-system-prompt` payload from
+        // (a) user-memory, (b) github binding, (c) harness nudge,
+        // (d) glyph-todo nudge in that order. User-memory first so the
+        // user's standing rules win over any block Glyph itself
+        // injects; harness nudge before the todo nudge because the
+        // harness one is load-bearing for tool routing and should
+        // come first among Glyph-authored blocks.
+        let mut blocks: Vec<String> = Vec::new();
+        if let Some(mem) = user_memory {
+            log::info!("[stream spawn] user-memory injected bytes={}", mem.len());
+            blocks.push(mem);
+        }
+        if let Some(gh) = github_block {
+            log::info!(
+                "[github inject] system_prompt_block injected session_uid={} bytes={}",
+                session_uid,
+                gh.len()
+            );
+            blocks.push(gh);
+        }
+        blocks.push(harness_nudge.to_string());
+        if let Some(todo) = todo_block {
+            log::info!(
+                "[todo inject] system_prompt_block injected session_uid={} bytes={}",
+                session_uid,
+                todo.len()
+            );
+            blocks.push(todo);
+        }
+        let combined_system_prompt = blocks.join("\n\n---\n\n");
+        cmd.arg("--append-system-prompt").arg(&combined_system_prompt);
 
         // Phase 1.5: route every permission check through the in-process
         // MCP bridge so claude's --print auto-deny for interactive harness
@@ -407,14 +557,40 @@ async fn start_session(
             slot.clone()
         };
         if let Some(data) = mcp_data_opt {
+            // claude's MCP client enforces its OWN tool-call timeout
+            // independent of our bridge. The default (~15-30s on recent
+            // claude builds) is what makes AskUserQuestion look like it
+            // auto-answered after the user takes a few seconds: claude
+            // times out the permission request, tears down the call, and
+            // the model proceeds as if it got back a denial. The fix is
+            // a per-server `timeout` (ms) inside `--mcp-config`, which
+            // overrides MCP_TOOL_TIMEOUT for our server only. We set the
+            // env var too so older claude builds that miss the config
+            // field still honor the override. 7 days is "effectively
+            // forever" for a human-answered question while staying well
+            // under any int parser ceiling. The card must wait as long
+            // as the user needs, even all night — non-negotiable, see
+            // memory/feedback_askuser_no_autosubmit.md and Yoav's
+            // repeat asks (2026-05-20, 2026-05-24, 2026-05-25).
+            const PERMISSION_WAIT_MS: u64 = 7 * 24 * 60 * 60 * 1000;
             let mcp_config = serde_json::json!({
                 "mcpServers": {
                     "glyph": {
                         "type": "http",
                         "url": format!("http://127.0.0.1:{}/", data.port),
                         "headers": {
-                            "Authorization": format!("Bearer {}", data.auth_token)
-                        }
+                            "Authorization": format!("Bearer {}", data.auth_token),
+                            // _plans/2026-05-26-todos.md PR2. Per-session
+                            // routing tag the MCP handler reads when the
+                            // model calls glyph_todo_* — lets the server
+                            // emit Tauri events to the right tab without
+                            // any wire-format changes. `decide` ignores
+                            // this header (permission requests are global,
+                            // one card at a time). See mcp.rs:
+                            // SESSION_UID_HEADER + handle_glyph_todo_*.
+                            "X-Glyph-Session-Uid": &session_uid,
+                        },
+                        "timeout": PERMISSION_WAIT_MS,
                     }
                 }
             });
@@ -422,9 +598,27 @@ async fn start_session(
                 .arg(mcp_config.to_string())
                 .arg("--permission-prompt-tool")
                 .arg("mcp__glyph__decide");
+            cmd.env("MCP_TOOL_TIMEOUT", PERMISSION_WAIT_MS.to_string());
+            // Belt #3: claude v2.1.84+ has a stream-idle watchdog that
+            // kills the wrapping stream if nothing has been emitted for
+            // CLAUDE_STREAM_IDLE_TIMEOUT_MS. While the user is sitting on
+            // an AskUserQuestion card, claude is genuinely silent — no
+            // tokens, no tool events — so a low idle window can trip and
+            // tear down the turn even though the MCP request itself is
+            // honored. Raise it to the same 7-day ceiling so the stream
+            // is patient enough to outlast any human read time.
+            cmd.env("CLAUDE_STREAM_IDLE_TIMEOUT_MS", PERMISSION_WAIT_MS.to_string());
+            // Bash tools claude spawns internally inherit BASH_DEFAULT_TIMEOUT_MS
+            // and BASH_MAX_TIMEOUT_MS, but those don't apply here. The two
+            // env vars above + the per-server config field are the full
+            // surface area for the AskUserQuestion wait. If a future
+            // claude build adds another watchdog, add it here too — do
+            // NOT add a ceiling that re-introduces an auto-deny.
             log::info!(
-                "[stream spawn] permission bridge port={} (authenticated)",
-                data.port
+                "[stream spawn] permission bridge port={} (authenticated, tool_timeout_ms={}, stream_idle_ms={})",
+                data.port,
+                PERMISSION_WAIT_MS,
+                PERMISSION_WAIT_MS
             );
         } else {
             log::warn!("[stream spawn] MCP server not ready; spawning without permission bridge");
@@ -524,6 +718,30 @@ async fn start_session(
         }
         if let Some(sid) = resume_id.as_deref() {
             cmd.arg("--resume").arg(sid);
+            // Diagnostic: print the resume id alongside the account we
+            // routed to and the cwd we set. Pairs with the
+            // "[glyph auth] using config dir=…" line emitted upstream by
+            // glyph_claude_command_for. On a "No conversation found with
+            // session ID: …" failure, these two lines together tell you
+            // whether the JSONL was looked for under the right
+            // CLAUDE_CONFIG_DIR — the cross-account routing mismatch is
+            // the dominant cause and was previously only inferable.
+            log::info!(
+                "[stream spawn] --resume sid={} account={:?} cwd={:?}",
+                sid.get(..8).unwrap_or(sid),
+                account_id.as_deref(),
+                cwd.as_deref()
+            );
+            // Branch (fork-session) only makes sense when we're resuming
+            // something; the flag is a no-op without --resume per claude's
+            // help text. Frontend gates this on the picker's Branch action.
+            if fork_session.unwrap_or(false) {
+                cmd.arg("--fork-session");
+                log::info!(
+                    "[stream spawn] --fork-session=true source={}",
+                    sid.get(..8).unwrap_or(sid)
+                );
+            }
         }
 
         // Pass the prompt via stdin instead of a positional arg. This avoids the
@@ -1263,6 +1481,22 @@ fn inject_or_heal_account_id(
     let stamp_arr = |arr: &mut Vec<Value>| {
         for session in arr.iter_mut() {
             if let Some(obj) = session.as_object_mut() {
+                // _plans/2026-05-25-legacy-global-sessions-routing.md
+                // Option E: sessions that route via global ~/.claude/
+                // must NOT be stamped with an accountId — the next
+                // resume needs to reach the global routing branch in
+                // start_session, which keys on
+                // `legacy_global=true && account_id is None/empty`.
+                // Stamping would silently flip them to account-pinned
+                // routing on the next save, and claude would fail to
+                // find the JSONL because it'd look in the wrong tree.
+                let is_legacy = obj
+                    .get("legacyGlobal")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if is_legacy {
+                    continue;
+                }
                 let current = obj
                     .get("accountId")
                     .and_then(|v| v.as_str())
@@ -2934,6 +3168,22 @@ async fn glyph_oneshot_prompt(
         .arg("--output-format")
         .arg("text")
         .arg("--no-session-persistence");
+    // User-memory injection (see start_session for the rationale and
+    // _plans/2026-05-24-global-claude-md-loading.md). Oneshot prompts
+    // are used for auto-title generation and similar internal flows;
+    // the user's standing CLAUDE.md rules apply to them too.
+    let oneshot_load_user_memory =
+        read_glyph_bool_setting(&app, "harness.loadUserMemory", true);
+    if oneshot_load_user_memory {
+        if let Some(mem) = user_memory::load_user_memory_prompt(&app) {
+            log::info!("[oneshot spawn] user-memory injected bytes={}", mem.len());
+            cmd.arg("--append-system-prompt").arg(&mem);
+        }
+    } else {
+        log::info!(
+            "[oneshot spawn] user-memory skipped (setting harness.loadUserMemory=false)"
+        );
+    }
     if let Some(c) = cwd.as_deref() {
         if !c.is_empty() {
             cmd.current_dir(c);
@@ -2959,6 +3209,164 @@ async fn glyph_oneshot_prompt(
         ));
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+// _plans/2026-05-24-fork-session-handoff.md Phase 1a. Generates an AI-
+// written briefing of a previous claude session so the frontend can
+// open a NEW session pre-seeded with the summary (the "Fork (briefing)"
+// action on each /resume picker row). Distinct from claude's native
+// --fork-session, which inherits FULL context — see start_session's
+// fork_session param for that path.
+//
+// Implementation mirrors glyph_oneshot_prompt above: --print + text
+// output, account-scoped via glyph_claude_command_for, --no-session-
+// persistence so the summary spawn doesn't litter ~/.claude/sessions/.
+// The single new piece is --resume <source>, which makes claude load
+// the source session's full context before running the prompt.
+//
+// Timeout is wall-clock via tokio::time::timeout; on expiry we drop
+// the future and surface a clear error. The actual claude child is
+// reaped by Tokio's Drop impl on Command — we don't need to kill()
+// explicitly here because the parent process exiting is enough on
+// Windows (cf. the longer story in start_session's writer task).
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ForkSummaryResult {
+    briefing: String,
+    duration_ms: u64,
+    model_used: Option<String>,
+}
+
+#[tauri::command]
+async fn glyph_fork_session_summary(
+    app: AppHandle,
+    source_claude_session_id: String,
+    source_account_id: Option<String>,
+    prompt_template: String,
+    model_override: Option<String>,
+    cwd: Option<String>,
+    timeout_seconds: Option<u64>,
+) -> Result<ForkSummaryResult, String> {
+    let short_sid = source_claude_session_id
+        .get(..8)
+        .unwrap_or(&source_claude_session_id)
+        .to_string();
+    let timeout_secs = timeout_seconds.unwrap_or(60).clamp(5, 600);
+    let started = Instant::now();
+
+    log::info!(
+        "[fork] summary start source_session_id={} account={:?} model={:?} timeout={}s prompt_chars={}",
+        short_sid,
+        source_account_id,
+        model_override,
+        timeout_secs,
+        prompt_template.len()
+    );
+
+    let mut cmd = match source_account_id.as_deref() {
+        Some(id) if !id.is_empty() => glyph_claude_command_for(&app, id)?,
+        _ => glyph_claude_command(&app)?,
+    };
+
+    cmd.arg("--print")
+        .arg("--output-format")
+        .arg("text")
+        .arg("--no-session-persistence")
+        .arg("--resume")
+        .arg(&source_claude_session_id);
+
+    // User-memory injection (see start_session for the rationale and
+    // _plans/2026-05-24-global-claude-md-loading.md). The briefing
+    // generator runs against the user's resumed session, so the
+    // user's standing CLAUDE.md rules apply here too.
+    let fork_load_user_memory =
+        read_glyph_bool_setting(&app, "harness.loadUserMemory", true);
+    if fork_load_user_memory {
+        if let Some(mem) = user_memory::load_user_memory_prompt(&app) {
+            log::info!("[fork spawn] user-memory injected bytes={}", mem.len());
+            cmd.arg("--append-system-prompt").arg(&mem);
+        }
+    } else {
+        log::info!(
+            "[fork spawn] user-memory skipped (setting harness.loadUserMemory=false)"
+        );
+    }
+
+    if let Some(c) = cwd.as_deref() {
+        if !c.is_empty() {
+            cmd.current_dir(c);
+        }
+    }
+
+    if let Some(m) = model_override.as_deref() {
+        if !m.is_empty() {
+            cmd.arg("--model").arg(m);
+        }
+    }
+
+    // Match glyph_oneshot_prompt's positional-arg pattern. Stdin is
+    // available but unnecessary here — the prompt is plain text the
+    // frontend composed, no @-paths or backslash hazards.
+    cmd.arg(&prompt_template);
+
+    let output_result =
+        tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output()).await;
+
+    let output = match output_result {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => {
+            log::warn!(
+                "[fork] summary spawn failed source_session_id={} error={}",
+                short_sid,
+                e
+            );
+            return Err(format!("failed to spawn claude: {}", e));
+        }
+        Err(_) => {
+            log::warn!(
+                "[fork] summary timeout source_session_id={} after_ms={}",
+                short_sid,
+                started.elapsed().as_millis()
+            );
+            return Err(format!(
+                "summary generation exceeded {}s timeout",
+                timeout_secs
+            ));
+        }
+    };
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr_truncated: String = stderr.chars().take(500).collect();
+        log::warn!(
+            "[fork] summary failed source_session_id={} exit_code={:?} stderr={}",
+            short_sid,
+            output.status.code(),
+            stderr_truncated
+        );
+        return Err(format!(
+            "claude exited with code {:?}: {}",
+            output.status.code(),
+            stderr.trim()
+        ));
+    }
+
+    let briefing = String::from_utf8_lossy(&output.stdout).trim().to_string();
+
+    log::info!(
+        "[fork] summary done source_session_id={} duration_ms={} stdout_bytes={}",
+        short_sid,
+        duration_ms,
+        briefing.len()
+    );
+
+    Ok(ForkSummaryResult {
+        briefing,
+        duration_ms,
+        model_used: model_override,
+    })
 }
 
 // List every session metadata file under ~/.claude/sessions/. Used by
@@ -4396,7 +4804,7 @@ fn accounts_file_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
     Ok(dir.join("accounts.json"))
 }
 
-fn account_dir_for(app: &AppHandle, account_id: &str) -> Result<std::path::PathBuf, String> {
+pub(crate) fn account_dir_for(app: &AppHandle, account_id: &str) -> Result<std::path::PathBuf, String> {
     // Defense-in-depth: never let a frontend-supplied account_id escape the
     // accounts/ root. The CLI uses the dir for both reads (credential) and
     // writes (login/logout) so a `..\..\.claude` traversal would be game
@@ -4715,6 +5123,36 @@ fn glyph_claude_command_for(
 fn glyph_claude_command_unauth() -> Command {
     let mut cmd = Command::new("claude");
     cmd.arg("--setting-sources").arg("project,local");
+    cmd
+}
+
+// _plans/2026-05-25-legacy-global-sessions-routing.md Option E.
+//
+// Build a `claude` command for resuming legacy sessions whose JSONLs
+// live in `~/.claude/projects/` (no account ownership). Unlike
+// `glyph_claude_command_for`, this:
+//   - does NOT pin `CLAUDE_CONFIG_DIR` — claude defaults to `~/.claude/`
+//     and looks up the session file under its own native projects/ tree.
+//   - does NOT pass `--settings <path>` — there is no account settings
+//     file to load. Workspace `.claude/settings.json` still applies via
+//     `project` source.
+//
+// SECURITY NOTE: this path bypasses the per-account credential isolation
+// that v0.5 enforces everywhere else. Reaching it requires explicit user
+// opt-in (one-time consent dialog persisted in
+// `glyphSettings.sidebar.legacyGlobalAcknowledged`). Every spawn through
+// this helper is logged at `[stream spawn] route=global`. Do NOT call
+// it from any code path that lacks an equivalent consent ack — the
+// caller is responsible for that gate.
+//
+// `--setting-sources project,local` is kept so workspace-level hook /
+// MCP / env config still applies; the user-level `~/.claude/settings.json`
+// stays excluded for the same reason every other Glyph spawn excludes
+// it (apiKeyHelper scripts firing inside the assistant stream).
+fn glyph_claude_command_global() -> Command {
+    let mut cmd = Command::new("claude");
+    cmd.arg("--setting-sources").arg("project,local");
+    log::info!("[glyph auth] using global routing (no CLAUDE_CONFIG_DIR pin) sources=project,local");
     cmd
 }
 
@@ -6095,6 +6533,17 @@ struct ClaudeProjectSessionMeta {
     // the opening few exchanges of every session, misses content past
     // the head window for long conversations.
     search_preview: String,
+    // Which Glyph account owns the projects/ root this session was
+    // found under. `Some(uuid)` for sessions in `accounts/<uuid>/projects/`;
+    // `None` for sessions discovered in the global `~/.claude/projects/`
+    // (legacy terminal sessions). The frontend stamps this onto the
+    // Session it builds when the user clicks/drags a row, so
+    // `start_session` routes `--resume <id>` to the SAME CLAUDE_CONFIG_DIR
+    // the JSONL actually lives under. Without this, the save_sessions
+    // backstop stamps the window's default account onto a session whose
+    // JSONL is under a different account's dir, and `claude --resume`
+    // fails with "No conversation found with session ID: …".
+    account_id: Option<String>,
 }
 
 // Per-session cap on the searchable text we ship to the frontend. 16
@@ -6239,8 +6688,16 @@ fn parse_first_user_message(preview: &str) -> (String, Option<String>) {
 // points. Skips files that aren't `.jsonl`, files we can't read, and
 // files whose head doesn't contain a user message — those last ones
 // are usually queue-only sessions that never reached an exchange.
+//
+// `account_id` is the Glyph account that owns the `projects/` root we're
+// scanning (`Some(uuid)` for an accounts/<uuid>/ tree, `None` for the
+// global `~/.claude/` tree). Every returned meta gets stamped with this
+// so the frontend can route `--resume` back to the correct
+// `CLAUDE_CONFIG_DIR` — see the field comment on
+// `ClaudeProjectSessionMeta::account_id` for the failure mode this fixes.
 fn scan_claude_project_dir(
     project_dir: &std::path::Path,
+    account_id: Option<&str>,
 ) -> std::io::Result<Vec<ClaudeProjectSessionMeta>> {
     let read = std::fs::read_dir(project_dir)?;
     let dir_name = project_dir
@@ -6304,6 +6761,7 @@ fn scan_claude_project_dir(
             first_timestamp,
             last_modified: mtime,
             search_preview,
+            account_id: account_id.map(|s| s.to_string()),
         });
     }
     out.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
@@ -6347,12 +6805,14 @@ fn ensure_under_claude_projects(
 // session a user spawned via Glyph (CLAUDE_CONFIG_DIR points at the
 // per-account dir which holds its own projects/) was invisible in
 // the sidebar.
-fn all_claude_projects_roots(app: &tauri::AppHandle) -> Vec<std::path::PathBuf> {
-    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+fn all_claude_projects_roots(
+    app: &tauri::AppHandle,
+) -> Vec<(std::path::PathBuf, Option<String>)> {
+    let mut roots: Vec<(std::path::PathBuf, Option<String>)> = Vec::new();
     if let Ok(home) = app.path().home_dir() {
         let p = home.join(".claude").join("projects");
         if p.exists() {
-            roots.push(p);
+            roots.push((p, None));
         }
     }
     if let Ok(file) = load_accounts(app) {
@@ -6360,7 +6820,7 @@ fn all_claude_projects_roots(app: &tauri::AppHandle) -> Vec<std::path::PathBuf> 
             for a in &file.accounts {
                 let p = app_local.join("accounts").join(&a.id).join("projects");
                 if p.exists() {
-                    roots.push(p);
+                    roots.push((p, Some(a.id.clone())));
                 }
             }
         }
@@ -6381,7 +6841,7 @@ async fn glyph_list_claude_project_sessions(
     );
     let mut combined: Vec<ClaudeProjectSessionMeta> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for root in all_claude_projects_roots(&app) {
+    for (root, account_id) in all_claude_projects_roots(&app) {
         let project_dir = root.join(&encoded);
         if !project_dir.exists() {
             continue;
@@ -6397,7 +6857,7 @@ async fn glyph_list_claude_project_sessions(
                 continue;
             }
         };
-        match scan_claude_project_dir(&safe_dir) {
+        match scan_claude_project_dir(&safe_dir, account_id.as_deref()) {
             Ok(rows) => {
                 for r in rows {
                     // Dedupe by sessionId across roots — same session
@@ -6442,7 +6902,7 @@ async fn glyph_list_all_claude_project_sessions(
     );
     let mut combined: Vec<ClaudeProjectSessionMeta> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for projects_root in &roots {
+    for (projects_root, account_id) in &roots {
         let read = match std::fs::read_dir(projects_root) {
             Ok(r) => r,
             Err(e) => {
@@ -6470,7 +6930,7 @@ async fn glyph_list_all_claude_project_sessions(
                     continue;
                 }
             };
-            match scan_claude_project_dir(&safe) {
+            match scan_claude_project_dir(&safe, account_id.as_deref()) {
                 Ok(entries) => {
                     for r in entries {
                         // Dedupe across roots by sessionId. Same session
@@ -7970,6 +8430,34 @@ pub fn run() {
             github::commands::glyph_github_set_fgpat,
             github::commands::glyph_github_delete_fgpat,
             github::commands::glyph_github_has_fgpat,
+            // _plans/2026-05-25-per-tab-github-repo-pin.md: per-tab
+            // repo pinning. Detect surfaces `git remote get-url
+            // origin` candidates for the auto-bind pill; validate
+            // confirms a (host, account, repo) triple via the API
+            // before persisting; suppress remembers "don't ask for
+            // this folder" choices so the pill doesn't re-appear.
+            github::commands::glyph_git_github_remote,
+            github::commands::glyph_github_validate_binding,
+            github::commands::glyph_github_autobind_is_suppressed,
+            github::commands::glyph_github_autobind_suppress,
+            // _plans/2026-05-25-claude-code-config-ui.md PR 1:
+            // per-account Permissions + apiKeyHelper editor. PR 2 adds
+            // Hooks; PR 3 adds user-level Skills + Agents (separate
+            // command surface — different on-disk layout).
+            claude_config::commands::glyph_claude_config_load,
+            claude_config::commands::glyph_claude_config_save_permissions,
+            claude_config::commands::glyph_claude_config_save_api_key_helper,
+            claude_config::commands::glyph_claude_config_run_api_key_helper,
+            // _plans/2026-05-25-lint-autosetup.md: ESLint auto-setup
+            // surface — detect missing setup, list presets, install,
+            // write config, manage per-project suppression.
+            lint_setup::glyph_lint_detect,
+            lint_setup::glyph_lint_presets,
+            lint_setup::glyph_lint_install,
+            lint_setup::glyph_lint_write_config,
+            lint_setup::glyph_lint_list_suppressed,
+            lint_setup::glyph_lint_suppress,
+            lint_setup::glyph_lint_unsuppress,
             save_pasted_image,
             save_dropped_file,
             copy_attachment,
@@ -7998,6 +8486,7 @@ pub fn run() {
             glyph_auth_cancel_login,
             glyph_auth_logout,
             glyph_oneshot_prompt,
+            glyph_fork_session_summary,
             load_glyph_settings,
             save_glyph_settings,
             glyph_backup_corrupt_settings,

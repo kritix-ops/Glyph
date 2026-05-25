@@ -109,8 +109,16 @@ async fn auth_middleware(
 // previous list — verified by harness::tests::preserves_historic_auto_allow_decisions.
 use crate::harness;
 
+// _plans/2026-05-26-todos.md PR2. Per-session header name the Glyph
+// MCP config injects into every request; the handler reads it for any
+// session-scoped tool (`glyph_todo_*`). The `decide` tool ignores it
+// because permission requests are inherently global (one user, one
+// card at a time). See start_session in lib.rs for the injection site.
+const SESSION_UID_HEADER: &str = "x-glyph-session-uid";
+
 async fn mcp_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<Value>,
 ) -> Json<Value> {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
@@ -141,23 +149,92 @@ async fn mcp_handler(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": [{
-                    "name": "decide",
-                    "description": "Glyph permission decision tool. Returns PermissionResult shape ({behavior:'allow'|'deny', updatedInput?, message?}) as a JSON-encoded string in the content[0].text field.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "tool_name": { "type": "string" },
-                            "input": { "type": "object" }
-                        },
-                        "required": ["tool_name", "input"]
+                "tools": [
+                    {
+                        "name": "decide",
+                        "description": "Glyph permission decision tool. Returns PermissionResult shape ({behavior:'allow'|'deny', updatedInput?, message?}) as a JSON-encoded string in the content[0].text field.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "tool_name": { "type": "string" },
+                                "input": { "type": "object" }
+                            },
+                            "required": ["tool_name", "input"]
+                        }
+                    },
+                    // _plans/2026-05-26-todos.md PR2. Glyph-managed per-session
+                    // todo list. Display-only on the model's side — no
+                    // tool_result content is needed beyond ok status. The list
+                    // lives in the Glyph UI's right-sidebar Tasks tab (PR3).
+                    {
+                        "name": "glyph_todo_set",
+                        "description": "Set or replace the per-session Glyph todo list. Use when planning multi-step work (~3+ steps or any task where progress tracking is useful) — one row per step. `content` is the imperative form (\"Run tests\"), `activeForm` is present-continuous (\"Running tests\") and is shown by Glyph while the row is in_progress, `status` defaults to \"pending\" if omitted. Manual rows the user added survive by content match. Skip this for trivial one-step requests.",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "items": {
+                                    "type": "array",
+                                    "maxItems": 50,
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "content": { "type": "string", "maxLength": 500 },
+                                            "activeForm": { "type": "string", "maxLength": 500 },
+                                            "status": {
+                                                "type": "string",
+                                                "enum": ["pending", "in_progress", "completed", "failed"]
+                                            }
+                                        },
+                                        "required": ["content"]
+                                    }
+                                }
+                            },
+                            "required": ["items"]
+                        }
+                    },
+                    {
+                        "name": "glyph_todo_update_status",
+                        "description": "Update the status of a single todo item identified by its content text. Use to mark progress as you work: flip \"pending\" → \"in_progress\" when you start a step, \"in_progress\" → \"completed\" when done, or any → \"failed\" if blocked. `content` must match the text of an existing item exactly (case- and whitespace-insensitive).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "content": { "type": "string", "maxLength": 500 },
+                                "status": {
+                                    "type": "string",
+                                    "enum": ["pending", "in_progress", "completed", "failed"]
+                                }
+                            },
+                            "required": ["content", "status"]
+                        }
                     }
-                }]
+                ]
             }
         })),
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or(Value::Null);
+            let tool_called = params
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let args = params.get("arguments").cloned().unwrap_or(Value::Null);
+
+            // ─── Glyph-native todo tools (per-session) ───
+            // Routed by `tool_called` so they branch off before the legacy
+            // `decide` permission flow. Both require X-Glyph-Session-Uid in
+            // the headers (lib.rs injects it per session); without it we
+            // can't route to the right tab and refuse the call.
+            if tool_called == "glyph_todo_set" {
+                return handle_glyph_todo_set(&state, &headers, id, args);
+            }
+            if tool_called == "glyph_todo_update_status" {
+                return handle_glyph_todo_update_status(&state, &headers, id, args);
+            }
+
+            // ─── Legacy `decide` permission-bridge path ───
+            // The existing flow expects the wrapped tool_name + input from
+            // the `decide` tool's arguments. Kept verbatim — the
+            // refactoring above just split the dispatch.
             let tool_name = args
                 .get("tool_name")
                 .and_then(|v| v.as_str())
@@ -222,31 +299,35 @@ async fn mcp_handler(
                 }),
             );
 
-            // Auto-deny ceiling so claude never blocks indefinitely if
-            // the user walks away from the permission card (rule 6). 30
-            // minutes is generous for a thinking session but bounded.
-            const PERMISSION_TIMEOUT_SECS: u64 = 30 * 60;
-            let decision = match tokio::time::timeout(
-                std::time::Duration::from_secs(PERMISSION_TIMEOUT_SECS),
-                rx,
-            )
-            .await
-            {
-                Ok(Ok(d)) => d,
-                Ok(Err(_)) => json!({
-                    "behavior": "deny",
-                    "message": "Glyph UI cancelled the permission request",
-                }),
+            // No timeout. Yoav has flagged auto-answering repeatedly
+            // (2026-05-20, 2026-05-24, 2026-05-25) — the AskUserQuestion
+            // card MUST wait as long as the user needs, including all
+            // night. An earlier 30-minute ceiling here was conceptually
+            // wrong: a "ceiling" is still an auto-deny, and any
+            // user-perceived auto-answer (whatever the cause) erodes
+            // trust in the form. claude's own MCP tool_timeout is
+            // raised to multiple days in start_session, so the round
+            // trip is end-to-end indefinite.
+            //
+            // The only failure mode remaining: the Sender getting
+            // dropped without glyph_respond_permission having been
+            // called. The only `.remove()` on the pending map sends
+            // first, so this is a real bug if it ever fires — log
+            // loudly with `error!` so it surfaces, and surface a
+            // diagnostic deny so the model doesn't silently mistake a
+            // dropped channel for a real user answer.
+            let decision = match rx.await {
+                Ok(d) => d,
                 Err(_) => {
-                    log::warn!(
-                        "[mcp permission] auto-deny after {}s timeout request_id={} tool={}",
-                        PERMISSION_TIMEOUT_SECS,
+                    log::error!(
+                        "[mcp permission] BUG sender dropped without responding request_id={} tool={}",
                         request_id,
                         tool_name
                     );
                     json!({
                         "behavior": "deny",
-                        "message": "The permission card timed out without a user response.",
+                        "message": "Glyph internal error: the permission channel closed unexpectedly. \
+                                    The user did NOT answer. Please report this bug.",
                     })
                 }
             };
@@ -268,6 +349,190 @@ async fn mcp_handler(
             "error": { "code": -32601, "message": format!("Method not found: {}", method) }
         })),
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// _plans/2026-05-26-todos.md PR2 — todo tool handlers
+// ─────────────────────────────────────────────────────────────────────
+//
+// Both tools are fire-and-forget from the model's perspective: validate
+// the input, emit a Tauri event with the session_uid so the React side
+// can route it to the right tab's state, return ok. We don't wait for
+// the UI to ack — the model continues immediately.
+//
+// Reconciliation rules (merge logic, manual-rows-survive, etc.) live
+// on the frontend in src/todoStore.ts so the parser fallback (PR4) can
+// reuse the same primitives. The Rust side stays a thin pipe.
+
+fn read_session_uid(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(SESSION_UID_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+// Minimal JSON-RPC error response shaped to match the rest of this
+// file. Used for all glyph_todo_* validation failures so the model
+// sees a structured failure instead of a generic exception.
+fn jsonrpc_error(id: Value, code: i32, message: impl Into<String>) -> Json<Value> {
+    let message = message.into();
+    log::warn!("[mcp todo] reject code={} message={}", code, message);
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": { "code": code, "message": message }
+    }))
+}
+
+// Tool-result ok shape. MCP tool responses are wrapped in a
+// `content[]` array; a single text block is the convention every other
+// Glyph code path uses. Body is just `"ok"` because the model doesn't
+// need to read anything back — the UI is the side channel.
+fn jsonrpc_ok_text(id: Value, body: impl Into<String>) -> Json<Value> {
+    Json(json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{ "type": "text", "text": body.into() }]
+        }
+    }))
+}
+
+fn handle_glyph_todo_set(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: Value,
+    args: Value,
+) -> Json<Value> {
+    let session_uid = match read_session_uid(headers) {
+        Some(s) => s,
+        None => {
+            return jsonrpc_error(
+                id,
+                -32602,
+                "glyph_todo_set: missing X-Glyph-Session-Uid header (Glyph internal routing — not your fault, please retry once)",
+            );
+        }
+    };
+    let items = match args.get("items").and_then(|v| v.as_array()) {
+        Some(arr) => arr.clone(),
+        None => {
+            return jsonrpc_error(id, -32602, "glyph_todo_set: `items` must be an array");
+        }
+    };
+    if items.len() > 50 {
+        return jsonrpc_error(
+            id,
+            -32602,
+            format!(
+                "glyph_todo_set: too many items ({}); maximum is 50",
+                items.len()
+            ),
+        );
+    }
+    // Light shape validation — drop malformed rows, log loudly so a
+    // future debug pass surfaces them. Anything that survives has the
+    // schema the frontend's mergeMcpUpdate expects.
+    let mut clean: Vec<Value> = Vec::with_capacity(items.len());
+    for (idx, raw) in items.into_iter().enumerate() {
+        let Some(obj) = raw.as_object() else {
+            log::warn!("[mcp todo] glyph_todo_set drop non-object item idx={}", idx);
+            continue;
+        };
+        let Some(content) = obj.get("content").and_then(|v| v.as_str()) else {
+            log::warn!("[mcp todo] glyph_todo_set drop item missing content idx={}", idx);
+            continue;
+        };
+        let content = content.chars().take(500).collect::<String>();
+        let active_form = obj
+            .get("activeForm")
+            .and_then(|v| v.as_str())
+            .map(|s| s.chars().take(500).collect::<String>());
+        let status = obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .filter(|s| {
+                matches!(*s, "pending" | "in_progress" | "completed" | "failed")
+            })
+            .unwrap_or("pending")
+            .to_string();
+        let mut clean_obj = serde_json::Map::new();
+        clean_obj.insert("content".into(), Value::String(content));
+        if let Some(af) = active_form {
+            clean_obj.insert("activeForm".into(), Value::String(af));
+        }
+        clean_obj.insert("status".into(), Value::String(status));
+        clean.push(Value::Object(clean_obj));
+    }
+    log::info!(
+        "[mcp todo] glyph_todo_set session_uid={} items={}",
+        session_uid,
+        clean.len()
+    );
+    let _ = state.app.emit(
+        "glyph:todo_mcp_set",
+        json!({
+            "sessionUid": session_uid,
+            "items": clean,
+        }),
+    );
+    jsonrpc_ok_text(id, "ok")
+}
+
+fn handle_glyph_todo_update_status(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: Value,
+    args: Value,
+) -> Json<Value> {
+    let session_uid = match read_session_uid(headers) {
+        Some(s) => s,
+        None => {
+            return jsonrpc_error(
+                id,
+                -32602,
+                "glyph_todo_update_status: missing X-Glyph-Session-Uid header (Glyph internal routing — not your fault, please retry once)",
+            );
+        }
+    };
+    let content = match args.get("content").and_then(|v| v.as_str()) {
+        Some(c) if !c.trim().is_empty() => c.chars().take(500).collect::<String>(),
+        _ => {
+            return jsonrpc_error(
+                id,
+                -32602,
+                "glyph_todo_update_status: `content` must be a non-empty string",
+            );
+        }
+    };
+    let status = match args.get("status").and_then(|v| v.as_str()) {
+        Some(s) if matches!(s, "pending" | "in_progress" | "completed" | "failed") => {
+            s.to_string()
+        }
+        _ => {
+            return jsonrpc_error(
+                id,
+                -32602,
+                "glyph_todo_update_status: `status` must be one of pending | in_progress | completed | failed",
+            );
+        }
+    };
+    log::info!(
+        "[mcp todo] glyph_todo_update_status session_uid={} status={} content_len={}",
+        session_uid,
+        status,
+        content.len()
+    );
+    let _ = state.app.emit(
+        "glyph:todo_mcp_update_status",
+        json!({
+            "sessionUid": session_uid,
+            "content": content,
+            "status": status,
+        }),
+    );
+    jsonrpc_ok_text(id, "ok")
 }
 
 // Bind to a random localhost port and spawn the server. The port is

@@ -250,6 +250,12 @@ pub async fn auth_login_spawn(
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    // QA Fix: if Glyph shuts down mid-sign-in, the spawned gh
+    // process would otherwise keep running until the user manually
+    // killed it or completed the browser flow. kill_on_drop ties
+    // the child's lifetime to the Child handle - dropping the
+    // GhSignInChild slot at app shutdown now reliably cleans up.
+    cmd.kill_on_drop(true);
     cmd.args([
         "auth",
         "login",
@@ -295,6 +301,7 @@ pub async fn auth_refresh_spawn(
     cmd.stdin(Stdio::piped());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
     cmd.args(["auth", "refresh", "--user", login, "--scopes", &joined]);
 
     log::info!(
@@ -407,6 +414,7 @@ pub async fn repo_clone_spawn(
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
     cmd.args(["repo", "clone", repo, &dest_s]);
 
     if let Some(login) = account_login {

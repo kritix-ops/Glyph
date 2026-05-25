@@ -176,17 +176,30 @@ export function NewSessionFromGitHubModal({ onClose, onCreate }: Props) {
   }, [selectedRepo, cloneRoot])
 
   // Listen for clone events.
+  //
+  // The `cancelled` flag handles the unmount-during-listen-init race
+  // documented in GitHubAccountModal.
   useEffect(() => {
+    let cancelled = false
     const unlisteners: UnlistenFn[] = []
-    void listen<{ line: string }>('github:clone-progress', (e) => {
-      setProgressLines((prev) => {
-        // Keep the last 12 lines so the modal doesn't grow unbounded.
-        const next = [...prev, e.payload.line]
-        if (next.length > 12) return next.slice(next.length - 12)
-        return next
+    const register = (p: Promise<UnlistenFn>) => {
+      void p.then((u) => {
+        if (cancelled) u()
+        else unlisteners.push(u)
       })
-    }).then((u) => unlisteners.push(u))
-    void listen<{ dest: string; repo: string }>('github:clone-complete', (e) => {
+    }
+    register(
+      listen<{ line: string }>('github:clone-progress', (e) => {
+        setProgressLines((prev) => {
+          // Keep the last 12 lines so the modal doesn't grow unbounded.
+          const next = [...prev, e.payload.line]
+          if (next.length > 12) return next.slice(next.length - 12)
+          return next
+        })
+      })
+    )
+    register(
+      listen<{ dest: string; repo: string }>('github:clone-complete', (e) => {
       console.info('[glyph github new-session] clone complete', e.payload)
       if (closedRef.current) return
       // Caller decides what to do with the binding (in App.tsx: spawn
@@ -239,12 +252,16 @@ export function NewSessionFromGitHubModal({ onClose, onCreate }: Props) {
         onCreate(binding)
         onClose()
       })()
-    }).then((u) => unlisteners.push(u))
-    void listen<{ reason: string }>('github:clone-failed', (e) => {
-      console.warn('[glyph github new-session] clone failed', e.payload)
-      setState({ kind: 'failed', reason: e.payload.reason })
-    }).then((u) => unlisteners.push(u))
+      })
+    )
+    register(
+      listen<{ reason: string }>('github:clone-failed', (e) => {
+        console.warn('[glyph github new-session] clone failed', e.payload)
+        setState({ kind: 'failed', reason: e.payload.reason })
+      })
+    )
     return () => {
+      cancelled = true
       unlisteners.forEach((u) => u())
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps

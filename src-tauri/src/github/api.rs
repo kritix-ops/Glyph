@@ -45,7 +45,7 @@ const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// align with what the frontend renders; `tag` powers analytics
 /// without leaking the verbose message.
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct ApiError {
     pub status: u16,
     pub tag: String,
@@ -417,8 +417,14 @@ pub async fn api_patch_void<B: Serialize>(
 // ---------------------------------------------------------------
 
 /// Trimmed GitHub user. The full `User` object has 30+ fields; we
-/// take only what the workbench panels actually render.
+/// take only what the workbench panels actually render. Note the
+/// rename direction: `rename_all(serialize = "camelCase")` ONLY
+/// touches the outgoing wire shape (so the frontend interface
+/// `{ login, avatarUrl, htmlUrl }` matches), while deserialization
+/// from GitHub's snake_case JSON works because serde matches the
+/// Rust field name directly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct GhUser {
     pub login: String,
     #[serde(default)]
@@ -429,7 +435,7 @@ pub struct GhUser {
 
 /// PR list row. `gh api /repos/{owner}/{repo}/pulls` returns these.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct GhPullRequest {
     pub number: u64,
     pub title: String,
@@ -473,7 +479,7 @@ pub struct GhPrRef {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct GhIssue {
     pub number: u64,
     pub title: String,
@@ -506,7 +512,7 @@ pub struct GhLabel {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct GhComment {
     pub id: u64,
     pub user: GhUser,
@@ -517,7 +523,7 @@ pub struct GhComment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct GhCheckRun {
     pub id: u64,
     pub name: String,
@@ -532,14 +538,14 @@ pub struct GhCheckRun {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct GhCheckRunsList {
     pub total_count: u64,
     pub check_runs: Vec<GhCheckRun>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct GhWorkflowRun {
     pub id: u64,
     pub name: Option<String>,
@@ -555,14 +561,14 @@ pub struct GhWorkflowRun {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct GhWorkflowRunsList {
     pub total_count: u64,
     pub workflow_runs: Vec<GhWorkflowRun>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct GhNotification {
     pub id: String,
     pub unread: bool,
@@ -582,9 +588,109 @@ pub struct GhNotificationSubject {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all(serialize = "camelCase"))]
 pub struct GhNotificationRepo {
     pub full_name: String,
+}
+
+#[cfg(test)]
+mod serde_shape_tests {
+    //! Verifies our typed structs round-trip cleanly between GitHub's
+    //! snake_case JSON (deserialize) and the camelCase shape we send
+    //! to the frontend (serialize). The QA pass found this risk: if
+    //! `rename_all = "camelCase"` affected the deserialize side, our
+    //! whole API client would silently fail on every real response.
+    use super::*;
+
+    /// Real-shaped snake_case payload from GitHub's PR API.
+    #[test]
+    fn deserialize_pull_request_from_snake_case_json() {
+        let json = r#"{
+            "number": 42,
+            "title": "Fix the thing",
+            "body": "Closes #41",
+            "state": "open",
+            "draft": false,
+            "user": {
+                "login": "kritix-ops",
+                "avatar_url": "https://example.com/avatar.png",
+                "html_url": "https://github.com/kritix-ops"
+            },
+            "created_at": "2026-05-01T00:00:00Z",
+            "updated_at": "2026-05-22T00:00:00Z",
+            "merged_at": null,
+            "closed_at": null,
+            "html_url": "https://github.com/kritix-ops/Glyph/pull/42",
+            "head": {"ref": "feature", "sha": "abc"},
+            "base": {"ref": "main", "sha": "def"},
+            "comments": 3,
+            "review_comments": 1,
+            "additions": 10,
+            "deletions": 5,
+            "changed_files": 2,
+            "mergeable": true,
+            "mergeable_state": "clean",
+            "merged": false
+        }"#;
+        let pr: GhPullRequest = serde_json::from_str(json).expect("deserialize PR");
+        assert_eq!(pr.number, 42);
+        assert_eq!(pr.title, "Fix the thing");
+        assert_eq!(pr.created_at, "2026-05-01T00:00:00Z");
+        assert_eq!(pr.updated_at, "2026-05-22T00:00:00Z");
+        assert_eq!(pr.user.login, "kritix-ops");
+        assert_eq!(pr.user.html_url, "https://github.com/kritix-ops");
+        assert_eq!(pr.head.ref_name, "feature");
+        assert_eq!(pr.comments, 3);
+        assert_eq!(pr.review_comments, 1);
+        assert_eq!(pr.merged, Some(false));
+    }
+
+    /// The Tauri serialize side: confirm the same struct emits
+    /// camelCase keys to the frontend.
+    #[test]
+    fn serialize_pull_request_emits_camel_case_json() {
+        let pr = GhPullRequest {
+            number: 42,
+            title: "T".to_string(),
+            body: None,
+            state: "open".to_string(),
+            draft: false,
+            user: GhUser {
+                login: "u".to_string(),
+                avatar_url: "a".to_string(),
+                html_url: "h".to_string(),
+            },
+            created_at: "C".to_string(),
+            updated_at: "U".to_string(),
+            merged_at: None,
+            closed_at: None,
+            html_url: "H".to_string(),
+            head: GhPrRef {
+                ref_name: "f".to_string(),
+                sha: "1".to_string(),
+            },
+            base: GhPrRef {
+                ref_name: "m".to_string(),
+                sha: "2".to_string(),
+            },
+            comments: 0,
+            review_comments: 0,
+            additions: 0,
+            deletions: 0,
+            changed_files: 0,
+            mergeable: None,
+            mergeable_state: None,
+            merged: None,
+        };
+        let s = serde_json::to_string(&pr).expect("serialize");
+        // Field names the frontend expects.
+        assert!(s.contains("\"createdAt\""), "missing createdAt: {s}");
+        assert!(s.contains("\"updatedAt\""), "missing updatedAt: {s}");
+        assert!(s.contains("\"reviewComments\""), "missing reviewComments: {s}");
+        assert!(s.contains("\"htmlUrl\""), "missing htmlUrl: {s}");
+        // The PR's nested user should also serialize to camelCase.
+        assert!(s.contains("\"avatarUrl\""), "missing user.avatarUrl: {s}");
+    }
 }
 
 // ---------------------------------------------------------------

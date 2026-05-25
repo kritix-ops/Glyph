@@ -57,6 +57,17 @@ export function GitHubAccountsSection() {
   const [error, setError] = useState<string | null>(null)
   const [modalOpen, setModalOpen] = useState(false)
   const [refreshingLogin, setRefreshingLogin] = useState<string | null>(null)
+  // Which account is currently being refreshed in the modal. When
+  // non-null the GitHubAccountModal opens in refreshLogin mode,
+  // auto-invokes glyph_github_refresh_scopes after its listeners are
+  // registered, and shows the device code from the Rust supervisor.
+  // Without this, clicking "Refresh scopes" was firing the invoke
+  // but no listener existed for the device-code event - the user
+  // had no way to see the code and the row sat "Waiting for
+  // browser..." forever.
+  const [refreshModalForLogin, setRefreshModalForLogin] = useState<string | null>(
+    null
+  )
 
   const refresh = useCallback(async () => {
     console.info('[glyph github accounts] refresh begin')
@@ -76,15 +87,23 @@ export function GitHubAccountsSection() {
   // Initial load + refresh on every sign-in-complete (modal fires the
   // same Tauri event we listen for here, plus the scope-refresh flow
   // reuses sign-in-complete).
+  //
+  // The `cancelled` flag handles the unmount-during-listen-init race
+  // documented in GitHubAccountModal.
   useEffect(() => {
     void refresh()
+    let cancelled = false
     const unlisteners: UnlistenFn[] = []
     void listen<{ login: string }>('github:sign-in-complete', () => {
       console.info('[glyph github accounts] sign-in event - refreshing')
       void refresh()
       setRefreshingLogin(null)
-    }).then((u) => unlisteners.push(u))
+    }).then((u) => {
+      if (cancelled) u()
+      else unlisteners.push(u)
+    })
     return () => {
+      cancelled = true
       unlisteners.forEach((u) => u())
     }
   }, [refresh])
@@ -103,20 +122,18 @@ export function GitHubAccountsSection() {
     [refresh]
   )
 
-  const handleRefreshScopes = useCallback(async (login: string) => {
-    console.info('[glyph github accounts] refresh scopes', { login })
+  // Opens the GitHubAccountModal in refresh mode for the given
+  // account. The modal owns the actual invoke - it waits for its
+  // event listeners to be registered first, so the device-code event
+  // emitted by the Rust supervisor cannot race ahead of our listener
+  // and get dropped.
+  const handleRefreshScopes = useCallback((login: string) => {
+    console.info('[glyph github accounts] refresh scopes - open modal', {
+      login,
+    })
     setRefreshingLogin(login)
-    try {
-      await invoke('glyph_github_refresh_scopes', {
-        login,
-        scopes: [...WORKBENCH_SCOPES],
-      })
-      // Browser opens; sign-in-complete event will refresh state.
-    } catch (e) {
-      console.warn('[glyph github accounts] refresh scopes error', String(e))
-      setRefreshingLogin(null)
-      setError(String(e))
-    }
+    setRefreshModalForLogin(login)
+    setError(null)
   }, [])
 
   return (
@@ -257,6 +274,24 @@ export function GitHubAccountsSection() {
             // callback is for the caller's awareness (no-op here since
             // the section refreshes itself).
             void login
+          }}
+        />
+      )}
+      {refreshModalForLogin && (
+        <GitHubAccountModal
+          refreshLogin={refreshModalForLogin}
+          refreshScopes={[...WORKBENCH_SCOPES]}
+          onClose={() => {
+            console.info('[glyph github accounts] refresh modal closed')
+            setRefreshModalForLogin(null)
+            setRefreshingLogin(null)
+          }}
+          onSignedIn={(login) => {
+            console.info('[glyph github accounts] refresh completed', { login })
+            // The sign-in-complete event listener above also fires
+            // and refreshes the accounts list; we just clear the
+            // row-level refreshing indicator here.
+            setRefreshingLogin(null)
           }}
         />
       )}

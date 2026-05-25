@@ -279,6 +279,144 @@ export function applyMcpStatusUpdate(
   return { ...after, authoritativeSource: 'mcp', lastModelTouchAt: Date.now() }
 }
 
+// ───────────────────────── parser fallback (PR4) ─────────────────────────
+//
+// When the model doesn't call `glyph_todo_set` (e.g. it forgets the
+// nudge, or the user turned the system-prompt nudge off) but writes a
+// task-shaped checklist in prose, surface it anyway by parsing the
+// assistant message. Two strength tiers reduce false positives:
+//
+//   * STRONG markers (markdown checkboxes, ✓/✗/→ leading icons): a
+//     single line is enough — these are unambiguous "this is a todo"
+//     signals.
+//   * WEAK markers (plain numbered lines `1. X`): need 3+ in the
+//     message to qualify, AND zero strong markers (mixing both
+//     defaults to "strong won, parse all").
+//
+// Reconciliation:
+//   * If the list already has `authoritativeSource === 'mcp'`, the
+//     parser is suppressed for the rest of the session.
+//   * Otherwise the parser REPLACES all `source: 'parsed'` rows in
+//     the list and PRESERVES `source: 'manual'` rows. Each new
+//     parser run is a fresh snapshot of the latest assistant message.
+
+interface ParserMatch {
+  status: GlyphTodoStatus
+  content: string
+  strength: 'strong' | 'weak'
+}
+
+// Pattern table. Ordering matters — first match wins per line. The
+// regex `(.+)` capture must always be group 1 = the row's content.
+const PARSER_PATTERNS: Array<{
+  re: RegExp
+  status: GlyphTodoStatus
+  strength: 'strong' | 'weak'
+}> = [
+  // Markdown checkboxes (`- [ ]`, `* [ ]`, with optional indent).
+  { re: /^\s*[-*]\s+\[\s\]\s+(.+)$/, status: 'pending', strength: 'strong' },
+  { re: /^\s*[-*]\s+\[[xX]\]\s+(.+)$/, status: 'completed', strength: 'strong' },
+  { re: /^\s*[-*]\s+\[[-~]\]\s+(.+)$/, status: 'in_progress', strength: 'strong' },
+  // Naked checkboxes ("[ ] X" with no bullet prefix).
+  { re: /^\s*\[\s\]\s+(.+)$/, status: 'pending', strength: 'strong' },
+  { re: /^\s*\[[xX]\]\s+(.+)$/, status: 'completed', strength: 'strong' },
+  { re: /^\s*\[[-~]\]\s+(.+)$/, status: 'in_progress', strength: 'strong' },
+  // Status-icon leading characters. Each is a distinct emoji/glyph
+  // claude reaches for in checklist-style summaries.
+  { re: /^\s*[✓✔☑]\s+(.+)$/u, status: 'completed', strength: 'strong' },
+  { re: /^\s*✅\s+(.+)$/u, status: 'completed', strength: 'strong' },
+  { re: /^\s*[✗✘☒]\s+(.+)$/u, status: 'failed', strength: 'strong' },
+  { re: /^\s*❌\s+(.+)$/u, status: 'failed', strength: 'strong' },
+  { re: /^\s*[→▶➤]\s+(.+)$/u, status: 'in_progress', strength: 'strong' },
+  // Numbered list (weak — needs ≥3 same-shape lines + no strong markers).
+  { re: /^\s*\d+\.\s+(.+)$/, status: 'pending', strength: 'weak' },
+]
+
+function parseLineToMatch(line: string): ParserMatch | null {
+  for (const { re, status, strength } of PARSER_PATTERNS) {
+    const m = re.exec(line)
+    if (m) {
+      const content = m[1].trim()
+      if (!content) return null
+      return { status, content, strength }
+    }
+  }
+  return null
+}
+
+export interface ParsedTodoItem {
+  content: string
+  status: GlyphTodoStatus
+}
+
+// Pure parser. Walks the message line by line and returns the items
+// it found, OR an empty array if the message doesn't cross the
+// confidence threshold. Caller decides whether to apply via
+// `applyParserUpdate`.
+export function parseTodosFromAssistantMessage(text: string): ParsedTodoItem[] {
+  if (!text || text.length === 0) return []
+  const lines = text.split('\n')
+  const matches: ParserMatch[] = []
+  for (const line of lines) {
+    const m = parseLineToMatch(line)
+    if (m) matches.push(m)
+  }
+  if (matches.length === 0) return []
+  const hasStrong = matches.some((m) => m.strength === 'strong')
+  if (!hasStrong && matches.length < 3) {
+    // Single "1. X" line — looks like a numbered prose detail, not a
+    // checklist. Skip to avoid false positives.
+    return []
+  }
+  return matches.map(({ status, content }) => ({ status, content }))
+}
+
+// Merge a fresh parser snapshot into the list. Strategy:
+//   * If MCP has ever owned the list, no-op (MCP wins, plan rule #1).
+//   * Drop all existing parsed rows.
+//   * Add the fresh parsed rows at the front (matches the model's
+//     authoring order, which mirrors how the user reads down the
+//     message).
+//   * Keep manual rows at the tail so the user's notes survive
+//     across model writes.
+//   * `authoritativeSource` flips to 'parsed' the first time we
+//     surface anything; clears back to null if a parse yields no
+//     items (after the user clears).
+export function applyParserUpdate(
+  list: GlyphTodoList,
+  parsedItems: ParsedTodoItem[],
+): GlyphTodoList {
+  if (list.authoritativeSource === 'mcp') return list
+  const survivors = list.items.filter((t) => t.source !== 'parsed')
+  if (parsedItems.length === 0) {
+    // Empty parse: drop any existing parsed rows. Manual rows stay.
+    if (survivors.length === list.items.length) return list
+    return {
+      ...list,
+      items: survivors,
+      // No parsed items remaining; if manual rows still exist keep
+      // 'manual' as the auth source, otherwise null it out.
+      authoritativeSource: survivors.length > 0 ? 'manual' : null,
+    }
+  }
+  const now = Date.now()
+  const newParsedRows: GlyphTodo[] = parsedItems
+    .slice(0, TODO_MAX_ITEMS)
+    .map((p) => ({
+      id: makeId(),
+      content: clampContent(p.content),
+      status: p.status,
+      source: 'parsed' as const,
+      createdAt: now,
+      updatedAt: now,
+    }))
+  return {
+    ...list,
+    items: [...newParsedRows, ...survivors],
+    authoritativeSource: 'parsed',
+  }
+}
+
 // ───────────────────────── internals ─────────────────────────
 
 function clampContent(s: string): string {

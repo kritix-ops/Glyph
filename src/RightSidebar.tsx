@@ -20,6 +20,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent, ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
+// _plans/2026-05-26-todos.md PR3. Tasks section renders at the top
+// of the sidebar's scrollable area when the active session has any
+// todos. App.tsx provides the list + a single onTodoAction
+// dispatcher that wraps todoStore's pure helpers.
+import { TasksSection, type TodoAction } from './components/TasksSection'
+import type { GlyphTodoList } from './todoStore'
 
 // Cross-window drag-out detection. Trigger is a cursor-position poll
 // started in dragstart - the instant the cursor leaves the source
@@ -62,6 +68,15 @@ export interface ClaudeNativeRow {
   // signatures assignable to the sidebar's onOpenClaudeNative /
   // onContextMenuClaudeNative props without an unsafe cast.
   searchPreview: string
+  // Glyph account whose `accounts/<uuid>/projects/` tree this session
+  // was found under. `null` for legacy sessions in the global
+  // `~/.claude/projects/`. Mirrors ClaudeProjectSessionMeta on the App
+  // side — keeping the two shapes in sync lets the App-side handlers
+  // (onOpenClaudeNative / onContextMenuClaudeNative) be passed in
+  // directly without a cast. Used by the open-handler to stamp the
+  // new tab with the right CLAUDE_CONFIG_DIR; missing it routes
+  // --resume to the wrong account and the spawn fails.
+  accountId: string | null
 }
 
 interface RightSidebarProps {
@@ -95,6 +110,14 @@ interface RightSidebarProps {
     sessionId: string,
     screenPos: { x: number; y: number }
   ) => void
+  // _plans/2026-05-26-todos.md PR3. Active session's todo list (the
+  // currently-focused tab — App.tsx derives it once per render).
+  // null/undefined when the active session has no todos; the Tasks
+  // section auto-hides in that case. `activeSessionUid` is plumbed
+  // for log scoping and the section's data-attribute.
+  activeTodoList?: GlyphTodoList | null
+  activeSessionUid?: string
+  onTodoAction?: (action: TodoAction) => void
 }
 
 // Time bucket keys. Order in BUCKET_ORDER is the visual order in each
@@ -176,6 +199,9 @@ export function RightSidebar({
   pinnedClaudeIds,
   onDragOutArchive,
   onDragOutClaude,
+  activeTodoList,
+  activeSessionUid,
+  onTodoAction,
 }: RightSidebarProps) {
   const { t: tr } = useTranslation('chrome')
   useEffect(() => {
@@ -712,6 +738,22 @@ export function RightSidebar({
       </div>
 
       <div className="flex-1 overflow-y-auto">
+        {/* _plans/2026-05-26-todos.md PR3. Tasks for the active
+            session render above every archive list so the user's
+            current plan is always the first thing they see when
+            they open the sidebar. Self-hides when the list is
+            empty (the TasksSection itself returns null in that
+            case). onTodoAction is optional so RightSidebar still
+            renders fine in tests / preview contexts that don't
+            wire todos. */}
+        {onTodoAction && activeSessionUid && (
+          <TasksSection
+            list={activeTodoList}
+            sessionUid={activeSessionUid}
+            onAction={onTodoAction}
+          />
+        )}
+
         {claudeNativeError && (
           <div className="px-3 py-2 mx-3 mt-3 rounded border border-red-200 bg-red-50 text-xs text-red-700">
             {tr('sidebar.loadError')} <span dir="ltr">{claudeNativeError}</span>

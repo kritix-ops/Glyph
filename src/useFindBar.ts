@@ -44,6 +44,12 @@ import {
 export interface UseFindBarParams {
   activeUid: string
   messages: ChatMessage[]
+  // _plans/2026-05-24-hide-bubbles.md Phase 8 follow-up. Message IDs
+  // the user has hidden from view. The scan filters these out before
+  // running the engine so the find-bar counter never advertises
+  // matches in bubbles the user can't actually see. Optional —
+  // sessions without hides pass nothing and behavior is unchanged.
+  hiddenMessageIds?: string[]
   scrollRef: RefObject<HTMLDivElement | null>
 }
 
@@ -72,7 +78,7 @@ export interface FindBarState {
 }
 
 export function useFindBar(params: UseFindBarParams): FindBarState {
-  const { activeUid, messages, scrollRef } = params
+  const { activeUid, messages, hiddenMessageIds, scrollRef } = params
 
   // Search is a transient UI mode on top of the active session - NOT
   // persisted, NOT shared across tabs. Switching tabs clears it.
@@ -112,7 +118,19 @@ export function useFindBar(params: UseFindBarParams): FindBarState {
     if (!findOpen) return
     const handle = setTimeout(() => {
       const t0 = performance.now()
-      const result = findMatchesInSession(messages, findOpts, findPattern)
+      // Filter out hidden bubbles before scanning so the find-bar
+      // counter never advertises matches inside bubbles the user
+      // can't see. The plan flagged the alternative ("count but
+      // badge as hidden") as a v1.1 option — skipping is the lazier,
+      // more honest default.
+      const hidden =
+        hiddenMessageIds && hiddenMessageIds.length > 0
+          ? new Set(hiddenMessageIds)
+          : null
+      const visible = hidden
+        ? messages.filter((m) => !hidden.has(m.id))
+        : messages
+      const result = findMatchesInSession(visible, findOpts, findPattern)
       // Privacy: log the query LENGTH and result shape, never the query
       // text itself - the find input can contain anything the user has
       // pasted, including secrets.
@@ -122,6 +140,7 @@ export function useFindBar(params: UseFindBarParams): FindBarState {
         matchCount: result.matches.length,
         status: result.status,
         durationMs: Math.round(performance.now() - t0),
+        hiddenSkipped: hidden ? messages.length - visible.length : 0,
       })
       setFindMatches(result.matches)
       setFindStatus(result.status)
@@ -138,7 +157,15 @@ export function useFindBar(params: UseFindBarParams): FindBarState {
       }
     }, 80)
     return () => clearTimeout(handle)
-  }, [findOpen, findQuery, findOpts, findPattern, messages, activeUid])
+  }, [
+    findOpen,
+    findQuery,
+    findOpts,
+    findPattern,
+    messages,
+    hiddenMessageIds,
+    activeUid,
+  ])
 
   // Scroll the currently-active match into view. Uses data attributes
   // emitted by HighlightedText / the rehype plugin. Falls back to

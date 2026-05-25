@@ -44,17 +44,41 @@ interface GitHubAccountModalProps {
   // and can pre-select the new account for whatever flow opened this
   // modal (e.g. New Session > From GitHub).
   onSignedIn: (login: string) => void
+  // When set: the modal opens in "refresh scopes" mode for the given
+  // account. It skips the idle sign-in screen, auto-invokes
+  // `glyph_github_refresh_scopes` after its Tauri listeners are
+  // registered (avoids a race where the device-code event arrives
+  // before the listener is up), and shows refresh-specific copy.
+  refreshLogin?: string
+  refreshScopes?: string[]
 }
 
-export function GitHubAccountModal({ onClose, onSignedIn }: GitHubAccountModalProps) {
+export function GitHubAccountModal({
+  onClose,
+  onSignedIn,
+  refreshLogin,
+  refreshScopes,
+}: GitHubAccountModalProps) {
   // Pulls from both namespaces so common-namespace buttons (Close,
   // Cancel) reuse the existing tr('common:close') strings instead of
   // duplicating them under github.
   const { t: tr } = useTranslation(['github', 'common'])
-  const [state, setState] = useState<ModalState>({ kind: 'idle' })
+  const isRefresh = !!refreshLogin
+  // Refresh mode starts in 'pending' immediately - the invoke is fired
+  // automatically by the autoRefresh useEffect below as soon as the
+  // event listeners are confirmed registered. Sign-in mode starts
+  // 'idle' (user clicks the button).
+  const [state, setState] = useState<ModalState>(() =>
+    isRefresh ? { kind: 'pending' } : { kind: 'idle' }
+  )
   const [hostname, setHostname] = useState('github.com')
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [copied, setCopied] = useState(false)
+  // True once every Tauri listener for the device-code / complete /
+  // failed events has resolved. The refresh auto-invoke waits on this
+  // flag so we cannot race the device-code event ahead of our own
+  // listener (Tauri drops events that arrive with no listener).
+  const [listenersReady, setListenersReady] = useState(false)
   // Stable ref so the unmount-cancel doesn't fire after a successful
   // sign-in (the supervisor task on the Rust side has already cleared
   // its slot; cancelling is a no-op but logs noise).
@@ -65,44 +89,102 @@ export function GitHubAccountModal({ onClose, onSignedIn }: GitHubAccountModalPr
   // Tauri event wiring. The Rust supervisor emits device-code first,
   // then either sign-in-complete or sign-in-failed. We translate each
   // into a ModalState transition.
+  //
+  // The `cancelled` flag handles the unmount-during-listen-init race:
+  // listen() returns a Promise<UnlistenFn>, and if the component
+  // unmounts before the promise resolves, the unlistener would never
+  // get into the array and the listener would leak past unmount.
   useEffect(() => {
+    let cancelled = false
     const unlisteners: UnlistenFn[] = []
+    // Track the count of resolved listeners so we can flip
+    // listenersReady only after ALL three are registered. Without
+    // this, the refresh auto-invoke could fire while only one
+    // listener was up - which would not catch the device-code event
+    // if it arrived in the same tick as the other two listener
+    // registrations.
+    let resolvedCount = 0
+    const totalListeners = 3
+    const register = (p: Promise<UnlistenFn>) => {
+      void p.then((u) => {
+        if (cancelled) {
+          u()
+          return
+        }
+        unlisteners.push(u)
+        resolvedCount += 1
+        if (resolvedCount === totalListeners) {
+          setListenersReady(true)
+        }
+      })
+    }
 
-    void listen<{ code: string; verificationUrl: string }>(
-      'github:device-code',
-      (e) => {
-        console.info('[glyph github sign-in] device-code received', {
-          code_len: e.payload.code.length,
-          url: e.payload.verificationUrl,
+    register(
+      listen<{ code: string; verificationUrl: string }>(
+        'github:device-code',
+        (e) => {
+          console.info('[glyph github sign-in] device-code received', {
+            code_len: e.payload.code.length,
+            url: e.payload.verificationUrl,
+          })
+          setState({
+            kind: 'awaiting-browser',
+            code: e.payload.code,
+            verificationUrl: e.payload.verificationUrl,
+          })
+        }
+      )
+    )
+
+    register(
+      listen<{ login: string }>('github:sign-in-complete', (e) => {
+        console.info('[glyph github sign-in] complete', {
+          login: e.payload.login,
         })
-        setState({
-          kind: 'awaiting-browser',
-          code: e.payload.code,
-          verificationUrl: e.payload.verificationUrl,
+        setState({ kind: 'completed', login: e.payload.login })
+        onSignedIn(e.payload.login)
+        // Brief success flash so the user sees confirmation.
+        const id = window.setTimeout(() => {
+          if (!closedRef.current) onClose()
+        }, 1200)
+        unlisteners.push(() => window.clearTimeout(id))
+      })
+    )
+
+    register(
+      listen<{ reason: string }>('github:sign-in-failed', (e) => {
+        console.warn('[glyph github sign-in] failed', {
+          reason: e.payload.reason,
         })
-      }
-    ).then((u) => unlisteners.push(u))
-
-    void listen<{ login: string }>('github:sign-in-complete', (e) => {
-      console.info('[glyph github sign-in] complete', { login: e.payload.login })
-      setState({ kind: 'completed', login: e.payload.login })
-      onSignedIn(e.payload.login)
-      // Brief success flash so the user sees confirmation.
-      const id = window.setTimeout(() => {
-        if (!closedRef.current) onClose()
-      }, 1200)
-      unlisteners.push(() => window.clearTimeout(id))
-    }).then((u) => unlisteners.push(u))
-
-    void listen<{ reason: string }>('github:sign-in-failed', (e) => {
-      console.warn('[glyph github sign-in] failed', { reason: e.payload.reason })
-      setState({ kind: 'failed', reason: e.payload.reason })
-    }).then((u) => unlisteners.push(u))
+        setState({ kind: 'failed', reason: e.payload.reason })
+      })
+    )
 
     return () => {
+      cancelled = true
       unlisteners.forEach((u) => u())
     }
   }, [onClose, onSignedIn])
+
+  // Refresh mode auto-invoke. Fires once after the listeners are
+  // registered. Without this, the refresh button on a missing-scope
+  // account row was stuck on "waiting for browser" forever because
+  // the device-code event was emitted by the Rust supervisor but no
+  // component on screen had a listener for it.
+  useEffect(() => {
+    if (!isRefresh || !listenersReady || !refreshLogin || !refreshScopes) return
+    console.info('[glyph github sign-in] auto-invoke refresh', {
+      login: refreshLogin,
+      scopes_count: refreshScopes.length,
+    })
+    void invoke('glyph_github_refresh_scopes', {
+      login: refreshLogin,
+      scopes: refreshScopes,
+    }).catch((e) => {
+      console.warn('[glyph github sign-in] refresh invoke err', String(e))
+      setState({ kind: 'failed', reason: String(e) })
+    })
+  }, [isRefresh, listenersReady, refreshLogin, refreshScopes])
 
   // Esc to close, plus a quiet cancel of any in-flight sign-in so we
   // don't leave a zombie gh process running in the background.
@@ -180,7 +262,9 @@ export function GitHubAccountModal({ onClose, onSignedIn }: GitHubAccountModalPr
       >
         <div className="px-6 py-4 border-b border-default flex items-center justify-between">
           <h2 className="text-lg font-semibold text-fg-1">
-            {tr('signIn.title')}
+            {isRefresh
+              ? tr('signIn.refreshTitle', { login: refreshLogin ?? '' })
+              : tr('signIn.title')}
           </h2>
           <button
             onClick={handleClose}
@@ -288,7 +372,9 @@ export function GitHubAccountModal({ onClose, onSignedIn }: GitHubAccountModalPr
             <div className="flex flex-col items-center gap-3 py-6">
               <div className="text-3xl">ג“</div>
               <p className="text-sm text-fg-1">
-                {tr('signIn.completedAs', { login: state.login })}
+                {isRefresh
+                  ? tr('signIn.refreshCompleted', { login: state.login })
+                  : tr('signIn.completedAs', { login: state.login })}
               </p>
             </div>
           )}
@@ -296,16 +382,25 @@ export function GitHubAccountModal({ onClose, onSignedIn }: GitHubAccountModalPr
           {state.kind === 'failed' && (
             <div className="flex flex-col gap-3">
               <div className="px-3 py-2.5 rounded-lg border border-red-300 dark:border-red-800 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300 text-sm">
-                {tr('signIn.failedHeader')}
+                {isRefresh
+                  ? tr('signIn.refreshFailedHeader')
+                  : tr('signIn.failedHeader')}
                 <br />
                 <span className="text-xs opacity-80">{state.reason}</span>
               </div>
-              <button
-                onClick={startSignIn}
-                className="w-full py-2 px-4 rounded-lg bg-accent text-accent-fg font-medium hover:opacity-90 transition-opacity"
-              >
-                {tr('signIn.retry')}
-              </button>
+              {/* Retry path differs by mode. Sign-in re-runs from the
+               *  idle screen via startSignIn; refresh cannot retry
+               *  inline because the auto-invoke effect only fires
+               *  once per modal mount - the user closes and clicks
+               *  Refresh again. */}
+              {!isRefresh && (
+                <button
+                  onClick={startSignIn}
+                  className="w-full py-2 px-4 rounded-lg bg-accent text-accent-fg font-medium hover:opacity-90 transition-opacity"
+                >
+                  {tr('signIn.retry')}
+                </button>
+              )}
               <button
                 onClick={handleClose}
                 className="text-xs text-fg-3 hover:text-fg-1 self-center"

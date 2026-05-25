@@ -72,6 +72,9 @@
     "category": "DeveloperTool",
     "shortDescription": "Hebrew-first desktop companion for Claude Code.",
     "longDescription": "Glyph is an unofficial third-party desktop client for Anthropic's claude CLI. It wraps the CLI in a native UI with first-class RTL Hebrew, image paste, file upload, multi-session tabs, session persistence, a file tree with drag-and-drop, and the full set of Claude Code permission modes.",
+    "resources": {
+      "binaries/gh.exe": "binaries/gh.exe"
+    },
     "copyright": "Copyright (c) 2026 Yoav",
     "homepage": "https://github.com/kritix-ops/Glyph",
     "publisher": "Yoav",

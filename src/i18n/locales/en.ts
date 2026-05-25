@@ -117,6 +117,21 @@ const en: HeResources = {
       duplicateSession: 'Duplicate session',
       // Title suffix appended to a duplicated session, e.g. "Session 3 (copy)".
       duplicateSuffix: 'copy',
+      // _plans/2026-05-25-per-tab-github-repo-pin.md. Tab right-click
+      // menu items for the pin/change/unpin lifecycle.
+      pinRepo: 'Pin GitHub repo…',
+      changePinnedRepo: 'Change pinned repo…',
+      unpinRepo: 'Unpin repo',
+      // Confirm shown before clearing a tab's binding — the user
+      // loses workbench scope and the system-prompt hint on the
+      // next spawn, so we double-check.
+      unpinConfirm: 'Unpin "{{repo}}" from this tab?',
+      // Opens the repo on github.com in the system browser. The
+      // {{repo}} placeholder is the canonical owner/repo.
+      openOnGithub: 'Open {{repo}} on GitHub',
+      // Tooltip on the chip body itself (informational, click selects
+      // the tab). Distinct from openOnGithub, which is on the ↗ icon.
+      pinnedRepo: 'Pinned to {{repo}}',
       setTabWorkspace: 'Set workspace for this tab…',
       setTabWorkspaceWithCurrent: 'Workspace: {{name}} (change…)',
       closeOthers: 'Close other sessions',
@@ -210,6 +225,8 @@ const en: HeResources = {
       resumeEmpty: '/resume: no archived sessions yet.\n\nSessions are archived automatically when you close a tab that had claude history.\nClose the current tab after the conversation makes progress, then /resume will show it here.',
       resumeReplayed: '↻ Session restored. The next message continues from this point (--resume {{shortId}}).',
       resumeClaudeNative: '↻ Resuming claude session ({{shortId}}).\n\nGlyph did not see the previous messages, so they won\'t be shown here.\nBut claude remembers the context - send a message and you\'ll see it builds on what was already said.',
+      forkReplayed: '✦ Forked from {{shortId}}. The briefing was sent as the first message; send your next message to continue under a fresh session.',
+      branchReplayed: '↪ Branched from {{shortId}}. The next message creates a new session ID; the source stays intact.',
       agentCreated: '✓ New agent created: {{path}}\n\nclaude loads agents at session start. For the new agent to appear in the palette, start a fresh session (new tab) or run /clear in the current tab.',
     },
     sidebar: {
@@ -242,6 +259,22 @@ const en: HeResources = {
       openItemAria: 'Open "{{title}}"',
       unreadAria: 'Unread',
     },
+    // _plans/2026-05-26-todos.md PR3. Tasks section in the right
+    // sidebar. Hidden when the active session has no todos. Status
+    // icons cycle on click (pending → in_progress → completed →
+    // pending); failed is only set by the model.
+    tasks: {
+      title: 'Tasks',
+      addPlaceholder: 'Add task',
+      addSave: 'Add',
+      deleteTitle: 'Delete task',
+      deleteAria: 'Delete task',
+      toggleStatusTitle: 'Click to advance status',
+      toggleStatusAria: 'Toggle status (currently {{status}})',
+      clearAll: 'Clear',
+      clearAllTitle: 'Clear all tasks',
+      clearAllAria: 'Clear all tasks',
+    },
   },
 
   chat: {
@@ -249,6 +282,16 @@ const en: HeResources = {
     empty: {
       title: 'Hello! This is a new session.',
       body: "Type a message, paste an image, or attach a file with 📎. You can also click a file in the sidebar to add it to your message.",
+    },
+    // _plans/2026-05-25-per-tab-github-repo-pin.md. Shown inline in the
+    // empty-state body when Glyph detects a GitHub-backed `origin` in
+    // the tab's cwd and no binding is set yet.
+    autoBindPill: {
+      message:
+        'This folder is a checkout of GitHub repo "{{repo}}". Pin it to this tab?',
+      pin: 'Pin it',
+      notNow: 'Not now',
+      dontAsk: "Don't ask for this folder",
     },
     workspaceBand: {
       empty: 'Choose workspace…',
@@ -289,6 +332,26 @@ const en: HeResources = {
       cardHeader: 'Replying to Claude',
       dismiss: 'Dismiss quote',
       contextMenu: 'Reply with quote',
+      // Shown on the quote card when its source bubble has been
+      // hidden via _plans/2026-05-24-hide-bubbles.md. The quote text
+      // is still valid (captured at quote time); only the source
+      // bubble in the transcript is unlocatable.
+      sourceHidden: 'source hidden',
+    },
+    // Hide bubbles (_plans/2026-05-24-hide-bubbles.md). Cosmetic only —
+    // Claude still sees the message on --resume.
+    hide: {
+      hideMessage: 'Hide message',
+      hideExchange: 'Hide exchange',
+      toastHidden: 'Hidden message',
+      toastHiddenExchange: 'Hidden exchange',
+      toastHiddenMany: 'Hidden {{count}} items',
+      toastUndo: 'Undo',
+      gapPill_one: '1 hidden — Show',
+      gapPill_other: '{{count}} hidden — Show',
+      confirmTitle: 'Hide from your view?',
+      hideFootnote:
+        'Hidden only from your view. Claude still sees the message on resume.',
     },
     queue: {
       one: 'One message in queue - will be sent when the current response finishes',
@@ -347,6 +410,26 @@ const en: HeResources = {
       sendNowTitle: 'Stop the current response and send this message now',
       removeFromQueue: 'Remove from queue',
       attachmentRemoveAria: 'Remove attachment',
+      attachmentOpenAria: 'Open attachment preview',
+    },
+    // _plans/2026-05-26-bubble-timestamps.md. Day-divider labels and
+    // the chip body's hover tooltip. Time formatting itself is purely
+    // locale-driven via Intl.DateTimeFormat — no strings live here.
+    timestamps: {
+      today: 'Today',
+      yesterday: 'Yesterday',
+    },
+    // _plans/2026-05-26-attachment-preview.md. Modal that pops when a
+    // user clicks an image/video attachment chip. Non-media kinds skip
+    // the modal and go straight to the OS default app.
+    attachmentLightbox: {
+      dialogLabel: 'Attachment preview',
+      closeAria: 'Close preview',
+      closeTitle: 'Close (Esc)',
+      prev: 'Previous attachment (←)',
+      next: 'Next attachment (→)',
+      openExternal: 'Open in default app',
+      previewFailed: "Couldn't preview this attachment.",
     },
     thinking: {
       label: 'Thinking',
@@ -444,6 +527,44 @@ const en: HeResources = {
       },
       message: '{{window}}{{usage}} — resets in {{countdown}}',
     },
+    // _plans/2026-05-25-lint-autosetup.md: banner above the composer
+    // when the active project is a JS/TS project with no ESLint
+    // installed. Silently-skipped post-edit code review is the direct
+    // pain — without the banner the user has to install ESLint by hand.
+    lintSetupBanner: {
+      title: "ESLint isn't set up in this project",
+      body: "Without ESLint, automatic post-edit code review gets skipped silently. Add it?",
+      bodyWithSuggested:
+        'Without ESLint, automatic post-edit code review gets skipped silently. Suggested: {{preset}} via {{manager}}.',
+      setupButton: 'Set up',
+      dismissProjectButton: 'Not for this project',
+      dismissSessionAria: 'Dismiss for this session',
+      // Expand state — confirm panel.
+      confirmHeading: 'What Glyph will run',
+      presetLabel: 'Preset',
+      managerLabel: 'Package manager',
+      commandLabel: 'Command',
+      packagesLabel: 'Packages',
+      configPreviewLabel: 'eslint.config.js contents',
+      addLintScriptLabel: 'Also add a "lint": "eslint ." script to package.json',
+      runButton: 'Run now',
+      backButton: 'Back',
+      conflictWarning:
+        'package.json pins the package manager to {{pinned}} but the lockfile says {{detected}}. Picking the wrong one will create a second lockfile. Confirm manually before continuing.',
+      // Running state.
+      runningLabel: 'Installing… {{packages}}',
+      // Result states.
+      successTitle: 'ESLint is set up',
+      successBody: 'The next edit will be reviewed. Added an npm run lint script too.',
+      successBodyNoScript: 'The next edit will be reviewed.',
+      failureTitle: 'Install failed',
+      failureBodyNoCode: "The child process didn't exit cleanly.",
+      failureShowOutput: 'Show full output',
+      failureHideOutput: 'Hide output',
+      retryButton: 'Try again',
+      // Generic.
+      dismissAria: 'Dismiss',
+    },
   },
 
   settings: {
@@ -458,13 +579,20 @@ const en: HeResources = {
       typography: { label: 'Typography', hint: 'Fonts, text size, line spacing' },
       layout: { label: 'Layout & density', hint: 'Message gaps, composer height' },
       composer: { label: 'Composer', hint: 'Enter to send or for a new line' },
+      // _plans/2026-05-24-hide-bubbles.md Phase 7: transcript-behavior category.
+      chat: { label: 'Chat transcript', hint: 'Hide messages, undo, scrollback trace' },
       defaults: { label: 'Defaults for new sessions', hint: 'Model, permission mode, effort' },
       codeViewer: { label: 'Code viewer', hint: 'Theme, line numbers, tab spacing' },
       window: { label: 'Window', hint: 'Always on top, startup behavior' },
       keybindings: { label: 'Keyboard shortcuts', hint: 'Read-only view of shortcuts' },
       diagnostics: { label: 'Diagnostics', hint: 'File location, reset, schema version' },
       privacy: { label: 'Privacy & updates', hint: 'Auto-update, crash reports, anonymous usage' },
+      // _plans/2026-05-25-claude-code-config-ui.md — new category that
+      // edits the per-account settings.json Glyph actually loads.
+      claudeConfig: { label: 'Claude Code config', hint: 'Per-account permissions, apiKeyHelper, hooks' },
       claudeCoverage: { label: 'Claude Coverage', hint: 'Experimental stream-json event handling' },
+      // _plans/2026-05-25-lint-autosetup.md — new code-review-tooling category.
+      codeReview: { label: 'Code review tooling', hint: 'Auto-detect missing ESLint and offer install' },
       accounts: { label: 'Accounts', hint: 'Manage multiple Claude accounts side-by-side' },
       github: { label: 'GitHub', hint: 'Sign in, scopes, and per-session account binding' },
       developer: { label: 'Developer', hint: 'Debug surfaces. Off by default.' },
@@ -563,6 +691,102 @@ const en: HeResources = {
         report: 'Report this crash',
         reporting: 'Opening…',
       },
+      legacyGlobalHeading: 'Legacy terminal sessions',
+      legacyGlobalToggle: 'Show pre-Glyph sessions in the sidebar',
+      legacyGlobalToggleHint:
+        "Off by default. When on, sessions from your ~/.claude/projects/ folder (those you started in the terminal before adopting Glyph) appear in the right sidebar and can be resumed in-app. Resuming one runs claude without pinning your selected account — it reads ~/.claude/.credentials.json directly, the same as a terminal spawn. That's a deliberate isolation tradeoff; only enable if you actually want in-app access to those older sessions.",
+      legacyGlobalConsent: {
+        title: 'Show pre-Glyph terminal sessions?',
+        body1:
+          'Glyph found sessions in ~/.claude/projects/ that pre-date its per-account isolation. To resume them in-app, Glyph spawns claude without pinning your selected account — using ~/.claude/.credentials.json, the same credential the terminal claude binary uses.',
+        body2:
+          'That credential may not match the account you have selected on the tab. The session will work, but it bypasses the per-account isolation that protects every other Glyph spawn.',
+        body3:
+          "Recommended only if you specifically want in-app access to your pre-Glyph history. You can turn this off again any time from this same screen.",
+        cancel: 'Cancel',
+        confirm: 'Show legacy sessions',
+      },
+    },
+    // _plans/2026-05-25-claude-code-config-ui.md — per-account
+    // settings.json editor. The file Glyph passes to `claude --settings`
+    // (lib.rs:5007). The user-level ~/.claude/settings.json is NOT read
+    // inside Glyph because of Phase 0.6 isolation.
+    claudeConfigSection: {
+      title: 'Claude Code config',
+      subtitle:
+        "Edit the settings.json that Glyph's claude actually reads for the active account. Changes apply to this account's Glyph sessions only; other accounts stay untouched. User-level features (Skills, Agents) ship in a follow-up PR.",
+      tabsAria: 'Claude Code config sub-tabs',
+      tabs: {
+        permissions: 'Permissions',
+        apiKeyHelper: 'API key helper',
+      },
+      accountsError: "Couldn't load the accounts list",
+      noAccountsTitle: 'No Claude account set up yet',
+      noAccountsBody:
+        'Open the "Accounts" category to add a Claude account. Permissions and apiKeyHelper are saved per account, so you need at least one before this section can do anything.',
+      accountLabel: 'Account:',
+      accountScopeHint: 'Changes here affect this account only.',
+      revert: 'Revert',
+      permissions: {
+        errorTitle: "Couldn't load or save permissions",
+        fileWillBeCreated:
+          'No settings.json exists for this account yet. Your first save will create it.',
+        list: {
+          allow: {
+            label: 'Always allow',
+            hint: 'Rules that auto-approve a tool. Examples: Bash(npm run lint), WebFetch, Read(~/.zshrc).',
+          },
+          deny: {
+            label: 'Always deny',
+            hint: 'Rules that block a tool without prompting. Examples: Read(./.env), Bash(curl *).',
+          },
+          ask: {
+            label: 'Ask first',
+            hint: 'Forces a confirmation even if the tool would otherwise be allowed.',
+          },
+        },
+        emptyList: 'No rules yet. Click "+ Add rule" to start.',
+        rulePlaceholder: 'Bash(...), Read(...), WebFetch, mcp__server__tool',
+        removeRuleAria: 'Remove rule',
+        addRule: '+ Add rule',
+        advancedTitle: 'Advanced',
+        defaultMode: 'Default permission mode:',
+        defaultModeUnset: "None (use claude's built-in default)",
+        disableBypass: 'Disable "bypass permissions" mode',
+        disableBypassHint:
+          'When checked, claude refuses to honor bypassPermissions even if a flag asks for it. Extra guardrail for sessions where you do not want auto-bypass.',
+        disableAuto: 'Disable "auto" mode',
+        disableAutoHint:
+          'When checked, claude will not run in auto mode for this account. Keeps decisions in default / plan / acceptEdits.',
+        additionalDirsTitle: 'Additional working directories',
+        additionalDirsHint:
+          "Folders treated as part of claude's working set in addition to the active workspace. Absolute paths only.",
+        dirPlaceholder: '/absolute/path/to/dir',
+        addDir: '+ Add directory',
+      },
+      apiKeyHelper: {
+        title: 'apiKeyHelper',
+        hint: 'Path to a script that prints an Anthropic API key on stdout. claude runs it whenever it needs a key. If unset, claude falls back to the ANTHROPIC_API_KEY environment variable.',
+        placeholder: 'C:\\Users\\you\\.claude\\bin\\get-api-key.cmd',
+        browse: 'Browse…',
+        browseTitle: 'Choose an apiKeyHelper script',
+        emptyMeans: 'Empty = the field is removed from settings.json and your claude falls back to the env var.',
+        errorTitle: "That didn't work",
+        runTitle: 'Run it now (diagnostic)',
+        runHint:
+          'Runs the script once and shows the output. Helpful to confirm the script works before your next session uses it. Output is masked by default; press and hold the button to reveal.',
+        runNow: 'Run it now',
+        running: 'Running…',
+        saveFirst: 'Save the path before running.',
+        exitCode: 'Exit code',
+        took: 'Took',
+        timedOut: '⚠ Timed out',
+        stdout: 'stdout',
+        stdoutEmpty: '(empty)',
+        stderr: 'stderr',
+        holdToReveal: 'Hold to reveal',
+        revealing: 'Revealing',
+      },
     },
     claudeCoverageSection: {
       title: 'Claude Coverage',
@@ -612,6 +836,9 @@ const en: HeResources = {
       versionMismatchWarn: 'Warn on version mismatch',
       versionMismatchWarnHint:
         "Shows a notice in the first session after launch when the installed Claude CLI doesn't match the version Glyph was last tested against. Fires at most once per Glyph launch.",
+      loadUserMemory: 'Load global CLAUDE.md',
+      loadUserMemoryHint:
+        "Reads ~/.claude/CLAUDE.md (plus @-imports and any *.md files inside ~/.claude/rules/) and prepends the merged text to every Claude spawn's system prompt. On by default — matches the behavior of the terminal CLI. Turn off if you want Glyph sessions to ignore your personal global rules. Restart Glyph for the change to take effect.",
       includeHookEvents: 'Show Claude hook events',
       includeHookEventsHint:
         "Passes --include-hook-events to Claude so user-configured hooks (PostToolUse, PreCommit, etc.) surface as notice lines in chat. Off by default. Restart Glyph for the change to take effect.",
@@ -629,13 +856,13 @@ const en: HeResources = {
         "Controls the /resume picker's Fork button. Fork asks Claude to summarise a previous session, then opens a fresh tab with the briefing as the first message. Uses the same Claude Code subscription as your other sessions. No extra third-party cost, but each fork consumes summary tokens against the source account.",
       forkSummaryModel: 'Summary model',
       forkSummaryModelHint:
-        "Model used to produce the handoff briefing. Leave blank to use the source account's default. Pick a fast model (e.g. claude-haiku) for snappier forks at the cost of summary quality.",
+        'Model used to produce the handoff briefing. Leave blank to use the source account\'s default. Pick a fast model (e.g. claude-haiku) for snappier forks at the cost of summary quality.',
       forkTimeoutSeconds: 'Summary timeout (seconds)',
       forkTimeoutSecondsHint:
         'How long to wait for the briefing before giving up. Default 60. The backend clamps to [5, 600]. Bump for very long sessions; shrink to detect hangs faster.',
       forkPromptTemplateSummary: 'Advanced: customise the briefing prompt',
       forkPromptTemplateHint:
-        'The exact prompt sent to the source session when generating the briefing. Leave blank to use the built-in default (5-section structure, 400-word cap, secrets-redaction reminder). Bad prompts produce bad briefings, so change with care.',
+        'The exact prompt sent to the source session\'s Claude when generating the briefing. Leave blank to use the built-in default (5-section structure, 400-word cap, secrets-redaction reminder). Bad prompts produce bad briefings — change with care.',
       forkPromptTemplatePlaceholder:
         '(blank = use the built-in default prompt)',
       forkPromptTemplateReset: 'Reset to default prompt',
@@ -647,6 +874,44 @@ const en: HeResources = {
       changelogError: 'Check failed: {{error}}',
       changelogEmpty: 'No headlines found. Page shape may have changed.',
       changelogResultsHeading: 'Headlines found ({{count}})',
+    },
+    // _plans/2026-05-25-lint-autosetup.md: controls for the ESLint
+    // auto-setup feature. Default ON. The suppressed-projects list
+    // loads on demand and shows projects the user opted out of.
+    codeReviewSection: {
+      title: 'Code review tooling',
+      subtitle:
+        "Without ESLint, automatic post-edit code reviews get skipped silently. Glyph can detect a project with no ESLint and offer a one-click install. The install runs in your project with your package manager — Glyph does not ship its own ESLint.",
+      autoSetupEnabled: 'Detect missing ESLint and offer setup',
+      autoSetupEnabledHint:
+        'When you open a session in a project with no eslint.config.* or .eslintrc*, and no eslint in package.json, Glyph shows a small banner with a setup button. The install is project-local — Glyph never touches system files.',
+      previewConfig: 'Show command and config preview before installing',
+      previewConfigHint:
+        'Surfaces the exact command and the eslint.config.js contents in a confirm panel before anything runs. Off = quieter flow (command only, no config preview).',
+      suppressedHeading: 'Projects you dismissed',
+      suppressedEmpty: "You haven't dismissed the prompt for any project yet.",
+      suppressedRemoveButton: 'Show again',
+      suppressedRemoveTitle: 'Remove from the suppression list — banner returns on the next session here',
+      diagnosticsHeading: 'Diagnostics',
+      diagnosticsLastDetect: 'Last detection',
+      diagnosticsNever: 'never',
+    },
+    // _plans/2026-05-25-per-tab-github-repo-pin.md. Three toggles
+    // gating the per-tab pinning UX. Rendered at the top of the
+    // GitHub category, above the account-management list.
+    githubBehaviorSection: {
+      title: 'GitHub repo binding',
+      subtitle:
+        "Glyph remembers which GitHub repo each tab is pinned to. Claude sees the pinned repo in its system prompt so the model stops asking mid-conversation; the workbench scopes to it; the tab chip shows it. Toggle the auto-detect, the model hint, or the chip independently.",
+      autoBindFromCwd: 'Suggest a repo when a tab opens a GitHub-backed folder',
+      autoBindFromCwdHint:
+        "When a tab's working folder is a checkout of a GitHub repo, Glyph offers a one-click pill to pin it. You can still pin manually from the tab right-click menu either way. Off = no auto-suggestion; manual pinning only.",
+      injectRepoInSystemPrompt: 'Tell Claude which repo this tab is bound to',
+      injectRepoInSystemPromptHint:
+        "Prepends one line to the system prompt naming the pinned repo so the model uses it without asking. Off = the model has to ask, just like before pinning shipped.",
+      showPinnedChipInTab: 'Show a repo chip on pinned tabs',
+      showPinnedChipInTabHint:
+        "Renders a small `owner/repo` chip after the tab title when a binding is set. Click the chip to open the repo on github.com. Off hides the chip; the binding still works invisibly.",
     },
     developerSection: {
       title: 'Developer',
@@ -725,6 +990,7 @@ const en: HeResources = {
       loading: 'Loading…',
       resetToDefault: 'Reset to default',
       reset: 'Reset',
+      save: 'Save',
     },
     fonts: {
       heebo: 'Heebo · Hebrew',
@@ -881,6 +1147,41 @@ const en: HeResources = {
       submitOnEnterHint:
         'When enabled: Enter sends, Shift+Enter newline (like Slack and Claude.ai). When disabled: Shift+Enter sends, Enter newline.',
       soon: 'Coming soon: auto-direction detection (RTL), paste image as file, file drag-and-drop.',
+    },
+    // _plans/2026-05-24-hide-bubbles.md Phase 7. Transcript-display
+    // tunables: hide bubbles, undo window, gap trace.
+    chatSection: {
+      title: 'Chat transcript',
+      subtitle:
+        'How messages render in the chat: hide bubbles, undo, gap trace. Hide is cosmetic only — Claude still sees the messages on resume.',
+      hideGroupTitle: 'Hidden messages',
+      confirmFirst: 'Confirm before hiding',
+      confirmFirstHint:
+        'Show a small confirm dialog before each hide. Off by default — hide is reversible via the 5s undo toast, so an extra confirm is friction for the common case.',
+      undoSeconds: 'Undo window (seconds)',
+      undoSecondsHint:
+        'How long the "Undo" toast stays visible after a hide. 0 = no toast at all; hides are instant and the only restore path is the "Show" pill in the gap.',
+      showHiddenCount: 'Show "N hidden" pill in gaps',
+      showHiddenCountHint:
+        'A small "N hidden — Show" chip in the scrollback where bubbles were hidden. Off = hides leave no visible trace; only restore path is the undo toast.',
+      includeToolCards: 'Also hide tool cards under the assistant message',
+      includeToolCardsHint:
+        'When hiding an assistant message, also hide the tool cards (Read, Edit, Bash...) bound to it. Off = only the text bubble hides; tool cards stay visible (likely visually orphaned, by design).',
+      // _plans/2026-05-26-bubble-timestamps.md. Telegram-style HH:MM
+      // stamp on every bubble + floating day pills between days.
+      timestampsGroupTitle: 'Timestamps',
+      tsEnabled: 'Show time on every bubble',
+      tsEnabledHint:
+        'A tiny HH:MM stamp in the bottom corner of each bubble. Hover the bubble for the full date and time.',
+      tsDayDividers: 'Day dividers between bubbles',
+      tsDayDividersHint:
+        'Floating "Today", "Yesterday" or full date pills shown between bubbles whenever the calendar day changes.',
+      tsFormat: 'Time format',
+      tsFormatHint:
+        'Auto follows your system locale (12h in en-US, 24h in he-IL, etc.). Pick 12h or 24h to override.',
+      tsFormatAuto: 'Auto (locale)',
+      tsFormat12h: '12-hour (3:42 PM)',
+      tsFormat24h: '24-hour (15:42)',
     },
     defaultsSection: {
       title: 'Defaults for new sessions',
@@ -1204,8 +1505,35 @@ const en: HeResources = {
         },
       },
     },
+    // _plans/2026-05-25-per-tab-github-repo-pin.md. After-the-fact
+    // pin picker for tabs that already exist (local-folder, /resume,
+    // split-pane children). Distinct from `newSession` which clones
+    // a fresh repo into a fresh session.
+    pinRepo: {
+      titleNew: 'Pin GitHub repo to "{{tab}}"',
+      titleChange: 'Change pinned repo for "{{tab}}"',
+      closeAria: 'Close pin picker',
+      accountLabel: 'Account',
+      noAccounts: 'No accounts signed in. Open Settings → GitHub to add one.',
+      searchLabel: 'Find a repo',
+      searchPlaceholder: 'Type to filter…',
+      reposLoading: 'Loading repos…',
+      reposEmpty: 'No repos found for this account.',
+      reposEmptyFiltered: 'No repos match this filter.',
+      privateBadge: 'Private',
+      pasteOwnerRepoLabel: 'Or paste owner/repo',
+      pasteHint:
+        'Type a name not in the list above (forks, internal repos, etc.). It is validated against the GitHub API before pinning.',
+      cancel: 'Cancel',
+      pin: 'Pin to tab',
+      validating: 'Checking…',
+      errorAccountsLoad: 'Could not load GitHub accounts.',
+    },
     signIn: {
       title: 'Sign in to GitHub',
+      refreshTitle: 'Refresh scopes for {{login}}',
+      refreshCompleted: 'Scopes updated for {{login}} ✓',
+      refreshFailedHeader: 'Scope refresh failed',
       closeAria: 'Close sign-in window',
       intro: 'Glyph uses the official gh CLI to sign in. Your browser will open to the GitHub consent page; once you approve, Glyph picks up the new account automatically.',
       tokenLocationNote: 'Your token is stored by gh in Windows Credential Manager. Glyph keeps no copy. When you start a session bound to this account, the token is injected into the claude child process so git push and gh pr create work as you.',
@@ -1470,8 +1798,31 @@ const en: HeResources = {
       claudeNativeHeader: 'claude sessions (no history in Glyph)',
       claudeNativeHint: 'Sessions you started outside Glyph. Clicking opens a new tab using --resume - claude knows the context on its side, but the previous messages are not shown in Glyph because we never saw them.',
       claudeNativeLoading: 'Also loading claude sessions…',
-      footer: 'Picking opens a new tab - claude continues the session with --resume.',
+      footer: 'Resume continues the same session. Fork starts a fresh session with an AI briefing. Branch keeps the full context but writes a new session ID.',
       previewEmpty: '(no user messages)',
+      forkButton: 'Fork',
+      forkButtonTitle: 'Generate an AI briefing of this session and start a fresh one with no prior context.',
+      forkBusy: 'Generating briefing…',
+      forkError: 'Couldn\'t generate briefing: {{error}}',
+      forkRetry: 'Retry',
+      branchButton: 'Branch',
+      branchButtonTitle: 'Start a new session ID that inherits the full context of this one. The source stays intact.',
+      branchDisabledTitle: "No claude session ID on this entry, so it can't be branched.",
+    },
+    fork: {
+      title: '✦ Review the handoff briefing',
+      intro: 'Claude wrote this briefing of the source session. Edit it however you like, then send it as the first message of a fresh session.',
+      briefingLabel: 'Handoff briefing',
+      sendButton: 'Send to new session',
+      sendHint: 'Ctrl+Enter',
+      copyButton: 'Copy & cancel',
+      regenerateButton: 'Regenerate',
+      regenerating: 'Regenerating…',
+      cancelButton: 'Cancel',
+      closeAria: 'Close',
+      copied: 'Copied to clipboard.',
+      durationFooter: 'Briefing generated in {{seconds}}s with {{model}}.',
+      durationFooterDefaultModel: 'Briefing generated in {{seconds}}s.',
     },
     statusline: {
       closeText: 'Close',

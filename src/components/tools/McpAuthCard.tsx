@@ -155,9 +155,24 @@ interface Props {
    * up, and the keys it uses are not in any namespace catalog yet. */
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   t: (key: any, opts?: any) => string
+  /**
+   * _plans/2026-05-26-bubble-timestamps.md. Pre-formatted bubble time
+   * + tooltip. Computed by the ToolBubble call site so the pill stays
+   * inline-flex and doesn't depend on App.tsx's BubbleTimestamp
+   * (which would be a reverse import). Pass `null` to suppress the
+   * trailing stamp (legacy data, or stamps disabled in settings).
+   */
+  timeLabel?: string | null
+  timeTooltip?: string | null
 }
 
-export function McpAuthCard({ match, status, t }: Props) {
+export function McpAuthCard({
+  match,
+  status,
+  t,
+  timeLabel,
+  timeTooltip,
+}: Props) {
   const service = humanizeMcpServer(match.server)
 
   let statusIcon: ReactNode
@@ -223,6 +238,27 @@ export function McpAuthCard({ match, status, t }: Props) {
         {statusIcon}
         <span dir="auto">{statusText}</span>
       </span>
+      {timeLabel && (
+        // Trailing HH:MM stamp. Inline so the pill stays a single-row
+        // affordance; same visual weight as the leading "·" separator.
+        <>
+          <span style={{ opacity: 0.4 }}>·</span>
+          <span
+            dir="ltr"
+            title={timeTooltip ?? timeLabel}
+            aria-label={timeTooltip ?? timeLabel}
+            style={{
+              opacity: 0.6,
+              fontVariantNumeric: 'tabular-nums',
+              fontFamily:
+                'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+              fontSize: 11,
+            }}
+          >
+            {timeLabel}
+          </span>
+        </>
+      )}
     </div>
   )
 }
