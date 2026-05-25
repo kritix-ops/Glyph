@@ -1391,6 +1391,11 @@ interface ChatSettings {
   // "on, auto-localized" — Hebrew locales get 24h, en-US gets 12h,
   // user can force either.
   timestamps?: ChatTimestampSettings
+  // _plans/2026-05-26-todos.md PR5. Per-session todo list — when to
+  // show, when to parse, when to nudge the model, when to auto-open
+  // the sidebar. All four toggles default ON so a lazy user gets
+  // the feature without touching Settings.
+  todos?: ChatTodosSettings
 }
 
 interface ChatTimestampSettings {
@@ -1405,6 +1410,22 @@ interface ChatTimestampSettings {
 }
 
 type TimestampFormat = 'auto' | '12h' | '24h'
+
+// _plans/2026-05-26-todos.md PR5. All four toggles default ON. The
+// master `enabled` gate suppresses the sidebar Tasks section AND the
+// MCP tools' UI side-effects (data still routes — turning the
+// feature off mid-conversation shouldn't lose the model's plan).
+// `parserEnabled` gates the prose-checklist fallback. `systemPromptNudge`
+// flips the lib.rs system-prompt block (Rust-side gate also reads
+// `chat.todos.systemPromptNudge` so this is the single source of
+// truth). `autoOpenOnFirstTodo` opens the right sidebar once per
+// session when a tab transitions from 0 → 1 todos.
+interface ChatTodosSettings {
+  enabled?: boolean
+  parserEnabled?: boolean
+  systemPromptNudge?: boolean
+  autoOpenOnFirstTodo?: boolean
+}
 
 interface ChatHideSettings {
   // Show a native confirm dialog before each hide. Off by default —
@@ -1948,9 +1969,20 @@ const DEFAULT_CHAT_TIMESTAMPS: ChatTimestampSettings = {
   dayDividers: true,
   format: 'auto',
 }
+// _plans/2026-05-26-todos.md PR5. All four toggles default ON — the
+// lazy user (rule 10) gets the model-managed todo list, the prose
+// parser fallback, the system-prompt nudge, and a sidebar that
+// auto-opens the first time todos appear in a session.
+const DEFAULT_CHAT_TODOS: ChatTodosSettings = {
+  enabled: true,
+  parserEnabled: true,
+  systemPromptNudge: true,
+  autoOpenOnFirstTodo: true,
+}
 const DEFAULT_CHAT: ChatSettings = {
   hide: DEFAULT_CHAT_HIDE,
   timestamps: DEFAULT_CHAT_TIMESTAMPS,
+  todos: DEFAULT_CHAT_TODOS,
 }
 
 // PR-3: session defaults. 'inherit' for model + effort means the next
@@ -18834,6 +18866,20 @@ function App() {
   // closure capture would hit inside this useEffect.
   const handleNewSessionRef = useRef<(() => void) | null>(null)
 
+  // _plans/2026-05-26-todos.md PR5. Live mirror of the chat.todos
+  // settings sub-tree. The sdk:assistant / sdk:todo_mcp_* event
+  // listeners live in a [] -dep useEffect (registered once on
+  // mount), so they capture `glyphSettings` once and never see
+  // user-toggled changes. Reading via this ref means flipping
+  // `parserEnabled` in Settings takes effect on the NEXT assistant
+  // message, not on the next app restart.
+  const todosSettingsRef = useRef<ChatTodosSettings | undefined>(
+    glyphSettings.chat?.todos
+  )
+  useEffect(() => {
+    todosSettingsRef.current = glyphSettings.chat?.todos
+  }, [glyphSettings.chat?.todos])
+
   // System tray "שיחה חדשה" → new tab in the main window. Tauri emits a
   // window-scoped event; we listen here and call through the ref so the
   // result is identical to clicking the + tab.
@@ -19947,7 +19993,19 @@ function App() {
       // message contains a checklist; prose follow-ups leave any
       // previously-parsed rows alone so the user's plan doesn't
       // vanish the moment the model stops listing.
-      const parsed = parseTodosFromAssistantMessage(payload.text)
+      //
+      // PR5: gated by chat.todos.parserEnabled (default ON). When
+      // off, the parser is skipped entirely — manual rows and MCP
+      // rows are unaffected, but prose checklists no longer
+      // surface. Read via the live-mirror ref so a user toggle in
+      // Settings takes effect on the next message, not the next
+      // app launch (the register effect has [] deps).
+      const todosCfg = todosSettingsRef.current
+      const parserEnabled =
+        todosCfg?.parserEnabled !== false && todosCfg?.enabled !== false
+      const parsed = parserEnabled
+        ? parseTodosFromAssistantMessage(payload.text)
+        : []
       setSessions((prev) =>
         prev.map((s) => {
           if (s.uid !== payload.session_uid) return s
@@ -23783,6 +23841,55 @@ function App() {
     [activeUid],
   )
 
+  // _plans/2026-05-26-todos.md PR5. Auto-open the right sidebar the
+  // FIRST time the active session goes from 0 → 1+ todos. Once per
+  // session — `autoOpenedSessionsRef` tracks which sessions have
+  // already been auto-handled so subsequent transitions (e.g. clear
+  // then re-add) don't keep popping the sidebar. Respects the
+  // master `enabled` and `autoOpenOnFirstTodo` settings.
+  const autoOpenedSessionsRef = useRef<Set<string>>(new Set())
+  const prevActiveTodoCountRef = useRef<{ uid: string; count: number } | null>(
+    null
+  )
+  const activeTodoCount = active?.todoList?.items.length ?? 0
+  const activeUidLocal = active?.uid
+  const autoOpenTodosEnabled =
+    glyphSettings.chat?.todos?.autoOpenOnFirstTodo !== false &&
+    glyphSettings.chat?.todos?.enabled !== false
+  useEffect(() => {
+    if (!activeUidLocal) return
+    if (!autoOpenTodosEnabled) {
+      // Re-arm the per-session memory when the user disables and
+      // re-enables: if the toggle was off when items first
+      // arrived, we don't want to auto-open later either. Skip the
+      // transition tracking entirely.
+      prevActiveTodoCountRef.current = {
+        uid: activeUidLocal,
+        count: activeTodoCount,
+      }
+      return
+    }
+    const prev = prevActiveTodoCountRef.current
+    prevActiveTodoCountRef.current = {
+      uid: activeUidLocal,
+      count: activeTodoCount,
+    }
+    // Only fire on same-session 0 → 1+ transitions. Switching to a
+    // different tab that already has todos is NOT a "new plan
+    // landed" event — leave sidebar state alone.
+    if (!prev || prev.uid !== activeUidLocal) return
+    if (prev.count !== 0 || activeTodoCount === 0) return
+    if (autoOpenedSessionsRef.current.has(activeUidLocal)) return
+    autoOpenedSessionsRef.current.add(activeUidLocal)
+    console.info('[glyph todo ui] auto-open sidebar on first todo', {
+      sessionUid: activeUidLocal,
+      itemCount: activeTodoCount,
+    })
+    // Function form so we no-op when the sidebar is already open
+    // (idempotent — avoids needing rightSidebarOpen in deps).
+    setRightSidebarOpen((p) => p || true)
+  }, [activeUidLocal, activeTodoCount, autoOpenTodosEnabled])
+
   // Auto-dismiss the toast 5s after the most recent hide. The effect
   // re-runs whenever `hideToast` changes (including coalescing, which
   // updates shownAt), so each fresh hide cleanly resets the timer.
@@ -25596,7 +25703,16 @@ function App() {
             pinnedClaudeIds={pinnedClaudeIdsSet}
             onDragOutArchive={handleDragOutArchive}
             onDragOutClaude={handleDragOutClaude}
-            activeTodoList={active?.todoList ?? null}
+            activeTodoList={
+              // PR5 master switch: when chat.todos.enabled is false,
+              // the section gets a null list and self-hides — same
+              // shape as a session with no todos. The underlying
+              // todoList state is preserved so flipping the setting
+              // back on instantly restores the visible list.
+              glyphSettings.chat?.todos?.enabled === false
+                ? null
+                : active?.todoList ?? null
+            }
             activeSessionUid={activeUid}
             onTodoAction={handleTodoAction}
           />

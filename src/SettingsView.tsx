@@ -245,9 +245,19 @@ export interface ChatTimestampSettingsShape {
   dayDividers?: boolean
   format?: ChatTimestampFormatShape
 }
+// _plans/2026-05-26-todos.md PR5. Mirrors App-side ChatTodosSettings.
+// All fields optional so older saved files merge forward and pick up
+// the App-side defaults (all four default ON).
+export interface ChatTodosSettingsShape {
+  enabled?: boolean
+  parserEnabled?: boolean
+  systemPromptNudge?: boolean
+  autoOpenOnFirstTodo?: boolean
+}
 export interface ChatSettingsShape {
   hide?: ChatHideSettingsShape
   timestamps?: ChatTimestampSettingsShape
+  todos?: ChatTodosSettingsShape
 }
 
 export interface HarnessSettingsShape {
@@ -2415,7 +2425,122 @@ function ChatSection({ settings, onPatch, defaultChat }: ChatSectionProps) {
           </select>
         </SettingRow>
       </div>
+
+      {/* _plans/2026-05-26-todos.md PR5. Per-session todo list. Four
+          toggles — master enable, parser fallback, system-prompt
+          nudge, auto-open sidebar on first todo. All four default ON
+          so the feature is discoverable for a lazy user; flipping any
+          off keeps the data intact but stops the visible side-effect. */}
+      <TodosGroup
+        currentChat={currentChat}
+        defaultChat={defaultChat}
+        onPatch={onPatch}
+      />
     </section>
+  )
+}
+
+// _plans/2026-05-26-todos.md PR5. Standalone subcomponent to keep
+// ChatSection from ballooning further. Mirrors the patchHide /
+// patchTimestamps pattern: merges into chat.todos sub-tree without
+// disturbing the rest of `chat`.
+interface TodosGroupProps {
+  currentChat: ChatSettingsShape
+  defaultChat: ChatSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+}
+function TodosGroup({ currentChat, defaultChat, onPatch }: TodosGroupProps) {
+  const { t } = useTranslation('settings')
+  const defaultTodos = defaultChat.todos ?? {}
+  const currentTodos = currentChat.todos ?? defaultTodos
+  const enabled = currentTodos.enabled !== false
+  const parserEnabled = currentTodos.parserEnabled !== false
+  const systemPromptNudge = currentTodos.systemPromptNudge !== false
+  const autoOpen = currentTodos.autoOpenOnFirstTodo !== false
+  const patchTodos = (patch: Partial<ChatTodosSettingsShape>) => {
+    console.info('[glyph settings] chat.todos changed', { patch })
+    onPatch({
+      chat: {
+        ...currentChat,
+        todos: { ...currentTodos, ...patch },
+      },
+    })
+  }
+  return (
+    <>
+      <h3 className="text-sm font-semibold text-fg-1 mt-6 mb-2">
+        {t('chatSection.todosGroupTitle')}
+      </h3>
+      <div className="rounded-lg border border-default bg-surface-0">
+        <SettingRow
+          label={t('chatSection.todosEnabled')}
+          hint={t('chatSection.todosEnabledHint')}
+          resetDisabled={enabled === (defaultTodos.enabled !== false)}
+          onReset={() => patchTodos({ enabled: defaultTodos.enabled !== false })}
+        >
+          <ToggleSwitch
+            checked={enabled}
+            onChange={(v) => patchTodos({ enabled: v })}
+            label={enabled ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('chatSection.todosParserEnabled')}
+          hint={t('chatSection.todosParserEnabledHint')}
+          resetDisabled={
+            parserEnabled === (defaultTodos.parserEnabled !== false)
+          }
+          onReset={() =>
+            patchTodos({ parserEnabled: defaultTodos.parserEnabled !== false })
+          }
+        >
+          <ToggleSwitch
+            checked={parserEnabled}
+            onChange={(v) => patchTodos({ parserEnabled: v })}
+            label={parserEnabled ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('chatSection.todosSystemPromptNudge')}
+          hint={t('chatSection.todosSystemPromptNudgeHint')}
+          resetDisabled={
+            systemPromptNudge ===
+            (defaultTodos.systemPromptNudge !== false)
+          }
+          onReset={() =>
+            patchTodos({
+              systemPromptNudge: defaultTodos.systemPromptNudge !== false,
+            })
+          }
+        >
+          <ToggleSwitch
+            checked={systemPromptNudge}
+            onChange={(v) => patchTodos({ systemPromptNudge: v })}
+            label={
+              systemPromptNudge ? t('common.enabled') : t('common.disabled')
+            }
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('chatSection.todosAutoOpen')}
+          hint={t('chatSection.todosAutoOpenHint')}
+          resetDisabled={
+            autoOpen === (defaultTodos.autoOpenOnFirstTodo !== false)
+          }
+          onReset={() =>
+            patchTodos({
+              autoOpenOnFirstTodo: defaultTodos.autoOpenOnFirstTodo !== false,
+            })
+          }
+        >
+          <ToggleSwitch
+            checked={autoOpen}
+            onChange={(v) => patchTodos({ autoOpenOnFirstTodo: v })}
+            label={autoOpen ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+      </div>
+    </>
   )
 }
 

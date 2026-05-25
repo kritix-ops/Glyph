@@ -1182,6 +1182,20 @@ const en: HeResources = {
       tsFormatAuto: 'Auto (locale)',
       tsFormat12h: '12-hour (3:42 PM)',
       tsFormat24h: '24-hour (15:42)',
+      // _plans/2026-05-26-todos.md PR5. Per-session todo list group.
+      todosGroupTitle: 'Todo list',
+      todosEnabled: 'Show the per-session todo list',
+      todosEnabledHint:
+        'When on, the right sidebar shows a Tasks section for the active session whenever Claude or you adds an item. Turning this off hides the section without losing the data.',
+      todosParserEnabled: 'Parse prose checklists from Claude',
+      todosParserEnabledHint:
+        "When Claude writes a markdown checklist or a numbered plan in its reply but doesn't use the todo tool, Glyph parses it and surfaces it. Turn off if false positives are noisy.",
+      todosSystemPromptNudge: 'Tell Claude to use the todo tool',
+      todosSystemPromptNudgeHint:
+        'Appends a short note to every session\'s system prompt asking Claude to record multi-step plans via the Glyph todo tool. Turn off if you find the nudge wasteful for simple sessions.',
+      todosAutoOpen: 'Open the sidebar on the first todo',
+      todosAutoOpenHint:
+        "The first time a session gets a todo, slide the right sidebar open so the plan is visible. Once per session — flipping this off won't close an already-open sidebar.",
     },
     defaultsSection: {
       title: 'Defaults for new sessions',
