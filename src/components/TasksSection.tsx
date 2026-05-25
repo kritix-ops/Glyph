@@ -302,15 +302,20 @@ function AddTaskComposer({
 
 export function TasksSection({ list, sessionUid, onAction }: TasksSectionProps) {
   const { t } = useTranslation('chrome')
-  // Auto-hide when there's no list or no items AND no UI state that
-  // would justify the section's chrome (e.g., the composer being
-  // open). For v1: hide when items.length === 0; the user can still
-  // open the composer once the model has populated at least one
-  // item, OR via the auto-open behavior of the sidebar in PR5. The
-  // "always-visible empty state" is too noisy for a sidebar.
-  if (!list || list.items.length === 0) return null
-  const total = list.items.length
-  const completed = list.items.filter((i) => i.status === 'completed').length
+  // Always render the section so the user can bootstrap a manual
+  // list even on a fresh session — without this, the +Add affordance
+  // would be inaccessible until Claude wrote the first list (rule 10:
+  // a lazy user wants to type a task and have it appear, not "send
+  // a message and hope the model uses the right tool"). The cost is
+  // a small "Tasks 0/0" header in the sidebar when empty; the master
+  // `chat.todos.enabled` setting (PR5) and the sidebar being closed
+  // by default both blunt that cost.
+  //
+  // The Clear-all button hides on empty since it has nothing to act
+  // on; everything else stays.
+  const items = list?.items ?? []
+  const total = items.length
+  const completed = items.filter((i) => i.status === 'completed').length
   return (
     <section
       aria-label={t('tasks.title')}
@@ -323,31 +328,39 @@ export function TasksSection({ list, sessionUid, onAction }: TasksSectionProps) 
             {completed} / {total}
           </span>
         </h3>
-        <button
-          type="button"
-          onClick={() => {
-            // No confirm — Undo would be the right affordance long
-            // term, but for v1 the user can re-add or wait for the
-            // model to re-fire glyph_todo_set. Log loudly so the
-            // action is recoverable from console scrub.
-            console.info('[glyph todo ui] clear all', {
-              sessionUid,
-              count: total,
-            })
-            onAction({ kind: 'clearAll' })
-          }}
-          className="text-[10px] text-fg-3 hover:text-red-600 px-1 py-0.5 rounded hover:bg-surface-2 transition-colors focus:outline-none focus:ring-2 focus:ring-amber-300"
-          title={t('tasks.clearAllTitle')}
-          aria-label={t('tasks.clearAllAria')}
-        >
-          {t('tasks.clearAll')}
-        </button>
+        {total > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              // No confirm — Undo would be the right affordance long
+              // term, but for v1 the user can re-add or wait for the
+              // model to re-fire glyph_todo_set. Log loudly so the
+              // action is recoverable from console scrub.
+              console.info('[glyph todo ui] clear all', {
+                sessionUid,
+                count: total,
+              })
+              onAction({ kind: 'clearAll' })
+            }}
+            className="text-[10px] text-fg-3 hover:text-red-600 px-1 py-0.5 rounded hover:bg-surface-2 transition-colors focus:outline-none focus:ring-2 focus:ring-amber-300"
+            title={t('tasks.clearAllTitle')}
+            aria-label={t('tasks.clearAllAria')}
+          >
+            {t('tasks.clearAll')}
+          </button>
+        )}
       </header>
-      <ul>
-        {list.items.map((todo) => (
-          <TodoRow key={todo.id} todo={todo} onAction={onAction} />
-        ))}
-      </ul>
+      {items.length > 0 ? (
+        <ul>
+          {items.map((todo) => (
+            <TodoRow key={todo.id} todo={todo} onAction={onAction} />
+          ))}
+        </ul>
+      ) : (
+        <p className="px-3 py-2 text-[11px] text-fg-3 select-none">
+          {t('tasks.emptyHint')}
+        </p>
+      )}
       <AddTaskComposer onAction={onAction} />
     </section>
   )

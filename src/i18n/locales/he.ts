@@ -276,6 +276,8 @@ const he = {
     // מוגדר רק על-ידי המודל.
     tasks: {
       title: 'משימות',
+      emptyHint:
+        'אין משימות עדיין. הוסף אחת למטה, או בקש מ-Claude לתכנן משהו רב-שלבי.',
       addPlaceholder: 'הוסף משימה',
       addSave: 'הוסף',
       deleteTitle: 'מחק משימה',

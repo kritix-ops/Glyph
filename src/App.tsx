@@ -25703,18 +25703,10 @@ function App() {
             pinnedClaudeIds={pinnedClaudeIdsSet}
             onDragOutArchive={handleDragOutArchive}
             onDragOutClaude={handleDragOutClaude}
-            activeTodoList={
-              // PR5 master switch: when chat.todos.enabled is false,
-              // the section gets a null list and self-hides — same
-              // shape as a session with no todos. The underlying
-              // todoList state is preserved so flipping the setting
-              // back on instantly restores the visible list.
-              glyphSettings.chat?.todos?.enabled === false
-                ? null
-                : active?.todoList ?? null
-            }
+            activeTodoList={active?.todoList ?? null}
             activeSessionUid={activeUid}
             onTodoAction={handleTodoAction}
+            todosEnabled={glyphSettings.chat?.todos?.enabled !== false}
           />
         </div>
       </div>

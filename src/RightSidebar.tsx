@@ -110,14 +110,17 @@ interface RightSidebarProps {
     sessionId: string,
     screenPos: { x: number; y: number }
   ) => void
-  // _plans/2026-05-26-todos.md PR3. Active session's todo list (the
-  // currently-focused tab — App.tsx derives it once per render).
-  // null/undefined when the active session has no todos; the Tasks
-  // section auto-hides in that case. `activeSessionUid` is plumbed
-  // for log scoping and the section's data-attribute.
+  // _plans/2026-05-26-todos.md PR3 + PR5. Active session's todo list
+  // (App.tsx derives it once per render). The section is always
+  // visible (including empty state with +Add affordance) when
+  // `todosEnabled` is true — that's the master toggle from
+  // chat.todos.enabled. When false, the section is suppressed
+  // entirely; the underlying list state is preserved on Session
+  // so flipping the toggle back on restores it instantly.
   activeTodoList?: GlyphTodoList | null
   activeSessionUid?: string
   onTodoAction?: (action: TodoAction) => void
+  todosEnabled?: boolean
 }
 
 // Time bucket keys. Order in BUCKET_ORDER is the visual order in each
@@ -202,6 +205,7 @@ export function RightSidebar({
   activeTodoList,
   activeSessionUid,
   onTodoAction,
+  todosEnabled,
 }: RightSidebarProps) {
   const { t: tr } = useTranslation('chrome')
   useEffect(() => {
@@ -738,15 +742,16 @@ export function RightSidebar({
       </div>
 
       <div className="flex-1 overflow-y-auto">
-        {/* _plans/2026-05-26-todos.md PR3. Tasks for the active
-            session render above every archive list so the user's
-            current plan is always the first thing they see when
-            they open the sidebar. Self-hides when the list is
-            empty (the TasksSection itself returns null in that
-            case). onTodoAction is optional so RightSidebar still
-            renders fine in tests / preview contexts that don't
-            wire todos. */}
-        {onTodoAction && activeSessionUid && (
+        {/* _plans/2026-05-26-todos.md PR3 + PR5. Tasks render above
+            every archive list so the user's current plan is the
+            first thing they see when they open the sidebar. The
+            section ALWAYS shows (empty state included) when todos
+            is enabled — that's how the user can bootstrap a manual
+            list before Claude writes anything. Suppressed entirely
+            when the master `chat.todos.enabled` is off; the
+            underlying todoList state is preserved across the
+            toggle. */}
+        {onTodoAction && activeSessionUid && todosEnabled !== false && (
           <TasksSection
             list={activeTodoList}
             sessionUid={activeSessionUid}

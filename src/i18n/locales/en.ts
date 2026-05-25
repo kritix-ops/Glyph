@@ -265,6 +265,8 @@ const en: HeResources = {
     // pending); failed is only set by the model.
     tasks: {
       title: 'Tasks',
+      emptyHint:
+        "No tasks yet. Type one below, or ask Claude to plan something multi-step.",
       addPlaceholder: 'Add task',
       addSave: 'Add',
       deleteTitle: 'Delete task',
