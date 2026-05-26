@@ -1,13 +1,12 @@
 // Per-session todo data model and pure helpers.
 //
 // _plans/2026-05-26-todos.md — PR1 (data layer).
+// _plans/2026-05-27-todos-mcp-only.md — parser removed; MCP-only.
 //
 // This file is INTENTIONALLY pure and dependency-free. Everything is
-// a value transform on `GlyphTodoList`. PR2 wires these helpers to
-// MCP tool calls from the Rust side, and PR3 wires them to React
-// state in App.tsx. Keeping the data shape and the merge rules in
-// one file means PR3's UI and PR4's parser can both consume the
-// exact same primitives — no two-source-of-truth drift.
+// a value transform on `GlyphTodoList`. The MCP merge helpers below
+// are wired to Tauri events from mcp.rs in App.tsx; the manual CRUD
+// helpers are wired to TasksSection actions in the right sidebar.
 //
 // IDs use `crypto.randomUUID()` (already used elsewhere in Glyph for
 // attachment uids and the like) so we don't introduce a new dep.
@@ -16,10 +15,9 @@
 
 export type GlyphTodoStatus = 'pending' | 'in_progress' | 'completed' | 'failed'
 
-// Who put this row on the list. Used by the reconciliation rules in
-// `mergeMcpUpdate` so manual rows survive across model writes and
-// parser-sourced rows get blown away when MCP takes over.
-export type GlyphTodoSource = 'mcp' | 'parsed' | 'manual'
+// Who put this row on the list. Used by `mergeMcpUpdate` so manual
+// rows survive across model writes.
+export type GlyphTodoSource = 'mcp' | 'manual'
 
 export interface GlyphTodo {
   id: string                       // stable across edits, generated client-side
@@ -34,16 +32,17 @@ export interface GlyphTodo {
 export interface GlyphTodoList {
   sessionUid: string
   items: GlyphTodo[]
-  // Most recent source that "owned" the list. Once this becomes
-  // 'mcp', the parser fallback (PR4) is suppressed for the rest of
-  // the session — the model is in charge.
+  // Most recent source that "owned" the list. Tracks whether the
+  // model has ever recorded items so the UI can surface a hint when
+  // useful. Pure bookkeeping; no behavioural gate hangs off it now
+  // that the parser is gone.
   authoritativeSource: GlyphTodoSource | null
   lastModelTouchAt: number | null
 }
 
 // ───────────────────────── constants ─────────────────────────
 
-// Safety caps, also enforced by the MCP tool input validators in PR2.
+// Safety caps, also enforced by the MCP tool input validators in mcp.rs.
 // 50 rows is well past any realistic working list; 500 chars is more
 // than a sentence and well under anything that'd hurt the UI.
 export const TODO_MAX_ITEMS = 50
@@ -59,6 +58,31 @@ export function createEmptyList(sessionUid: string): GlyphTodoList {
     authoritativeSource: null,
     lastModelTouchAt: null,
   }
+}
+
+// Migrate persisted lists that may carry legacy `source: 'parsed'`
+// rows (from before _plans/2026-05-27-todos-mcp-only.md). Promotes
+// them to `'manual'` so the user keeps everything visible and can
+// edit / delete them like any other manual row. Idempotent — lists
+// without legacy rows pass through unchanged.
+export function migrateLegacyParsedSource(
+  list: GlyphTodoList | null | undefined,
+): GlyphTodoList | null {
+  if (!list) return list ?? null
+  let touched = false
+  const items = list.items.map((t) => {
+    const src = t.source as GlyphTodoSource | 'parsed'
+    if (src === 'parsed') {
+      touched = true
+      return { ...t, source: 'manual' as const }
+    }
+    return t
+  })
+  const auth = list.authoritativeSource as GlyphTodoSource | 'parsed' | null
+  const nextAuth: GlyphTodoSource | null =
+    auth === 'parsed' ? 'manual' : (auth ?? null)
+  if (!touched && nextAuth === list.authoritativeSource) return list
+  return { ...list, items, authoritativeSource: nextAuth }
 }
 
 // Use the browser's stable UUID generator; matches the pattern Glyph
@@ -77,9 +101,9 @@ function makeId(): string {
 
 // ───────────────────────── pure mutators ─────────────────────────
 // Each returns a new list. Callers should pass the result back into
-// React state (PR3) or persistence (existing save_sessions handles
-// it transparently because GlyphTodoList is just a serializable
-// field on Session).
+// React state or persistence (existing save_sessions handles it
+// transparently because GlyphTodoList is just a serializable field
+// on Session).
 
 export function addTodo(
   list: GlyphTodoList,
@@ -192,9 +216,6 @@ export function reorderTodos(
 }
 
 export function clearAll(list: GlyphTodoList): GlyphTodoList {
-  // Resets the authoritative source too so the parser fallback (PR4)
-  // can re-engage on the next assistant message. Match the "Clear
-  // list" button in PR3.
   return {
     ...list,
     items: [],
@@ -204,13 +225,10 @@ export function clearAll(list: GlyphTodoList): GlyphTodoList {
 }
 
 // ───────────────────────── MCP merge ─────────────────────────
-// Called from PR2 when the model fires `glyph_todo_set`. Strategy:
-//   * The model's list is the new source of truth for MCP-sourced
-//     rows.
+// Called when the model fires `glyph_todo_set`. Strategy:
+//   * The model's list is the new source of truth for MCP-sourced rows.
 //   * Manual rows the user added survive by best-effort content match
-//     (keeps stable IDs and surfaces them alongside the model's
-//     plan).
-//   * Parsed rows from PR4 are dropped — MCP outranks them.
+//     (keeps stable IDs and surfaces them alongside the model's plan).
 
 export function mergeMcpUpdate(
   list: GlyphTodoList,
@@ -277,144 +295,6 @@ export function applyMcpStatusUpdate(
   const after = updateStatus(list, id, status)
   if (after === list) return list
   return { ...after, authoritativeSource: 'mcp', lastModelTouchAt: Date.now() }
-}
-
-// ───────────────────────── parser fallback (PR4) ─────────────────────────
-//
-// When the model doesn't call `glyph_todo_set` (e.g. it forgets the
-// nudge, or the user turned the system-prompt nudge off) but writes a
-// task-shaped checklist in prose, surface it anyway by parsing the
-// assistant message. Two strength tiers reduce false positives:
-//
-//   * STRONG markers (markdown checkboxes, ✓/✗/→ leading icons): a
-//     single line is enough — these are unambiguous "this is a todo"
-//     signals.
-//   * WEAK markers (plain numbered lines `1. X`): need 3+ in the
-//     message to qualify, AND zero strong markers (mixing both
-//     defaults to "strong won, parse all").
-//
-// Reconciliation:
-//   * If the list already has `authoritativeSource === 'mcp'`, the
-//     parser is suppressed for the rest of the session.
-//   * Otherwise the parser REPLACES all `source: 'parsed'` rows in
-//     the list and PRESERVES `source: 'manual'` rows. Each new
-//     parser run is a fresh snapshot of the latest assistant message.
-
-interface ParserMatch {
-  status: GlyphTodoStatus
-  content: string
-  strength: 'strong' | 'weak'
-}
-
-// Pattern table. Ordering matters — first match wins per line. The
-// regex `(.+)` capture must always be group 1 = the row's content.
-const PARSER_PATTERNS: Array<{
-  re: RegExp
-  status: GlyphTodoStatus
-  strength: 'strong' | 'weak'
-}> = [
-  // Markdown checkboxes (`- [ ]`, `* [ ]`, with optional indent).
-  { re: /^\s*[-*]\s+\[\s\]\s+(.+)$/, status: 'pending', strength: 'strong' },
-  { re: /^\s*[-*]\s+\[[xX]\]\s+(.+)$/, status: 'completed', strength: 'strong' },
-  { re: /^\s*[-*]\s+\[[-~]\]\s+(.+)$/, status: 'in_progress', strength: 'strong' },
-  // Naked checkboxes ("[ ] X" with no bullet prefix).
-  { re: /^\s*\[\s\]\s+(.+)$/, status: 'pending', strength: 'strong' },
-  { re: /^\s*\[[xX]\]\s+(.+)$/, status: 'completed', strength: 'strong' },
-  { re: /^\s*\[[-~]\]\s+(.+)$/, status: 'in_progress', strength: 'strong' },
-  // Status-icon leading characters. Each is a distinct emoji/glyph
-  // claude reaches for in checklist-style summaries.
-  { re: /^\s*[✓✔☑]\s+(.+)$/u, status: 'completed', strength: 'strong' },
-  { re: /^\s*✅\s+(.+)$/u, status: 'completed', strength: 'strong' },
-  { re: /^\s*[✗✘☒]\s+(.+)$/u, status: 'failed', strength: 'strong' },
-  { re: /^\s*❌\s+(.+)$/u, status: 'failed', strength: 'strong' },
-  { re: /^\s*[→▶➤]\s+(.+)$/u, status: 'in_progress', strength: 'strong' },
-  // Numbered list (weak — needs ≥3 same-shape lines + no strong markers).
-  { re: /^\s*\d+\.\s+(.+)$/, status: 'pending', strength: 'weak' },
-]
-
-function parseLineToMatch(line: string): ParserMatch | null {
-  for (const { re, status, strength } of PARSER_PATTERNS) {
-    const m = re.exec(line)
-    if (m) {
-      const content = m[1].trim()
-      if (!content) return null
-      return { status, content, strength }
-    }
-  }
-  return null
-}
-
-export interface ParsedTodoItem {
-  content: string
-  status: GlyphTodoStatus
-}
-
-// Pure parser. Walks the message line by line and returns the items
-// it found, OR an empty array if the message doesn't cross the
-// confidence threshold. Caller decides whether to apply via
-// `applyParserUpdate`.
-export function parseTodosFromAssistantMessage(text: string): ParsedTodoItem[] {
-  if (!text || text.length === 0) return []
-  const lines = text.split('\n')
-  const matches: ParserMatch[] = []
-  for (const line of lines) {
-    const m = parseLineToMatch(line)
-    if (m) matches.push(m)
-  }
-  if (matches.length === 0) return []
-  const hasStrong = matches.some((m) => m.strength === 'strong')
-  if (!hasStrong && matches.length < 3) {
-    // Single "1. X" line — looks like a numbered prose detail, not a
-    // checklist. Skip to avoid false positives.
-    return []
-  }
-  return matches.map(({ status, content }) => ({ status, content }))
-}
-
-// Merge a fresh parser snapshot into the list. Strategy:
-//   * If MCP has ever owned the list, no-op (MCP wins, plan rule #1).
-//   * Drop all existing parsed rows.
-//   * Add the fresh parsed rows at the front (matches the model's
-//     authoring order, which mirrors how the user reads down the
-//     message).
-//   * Keep manual rows at the tail so the user's notes survive
-//     across model writes.
-//   * `authoritativeSource` flips to 'parsed' the first time we
-//     surface anything; clears back to null if a parse yields no
-//     items (after the user clears).
-export function applyParserUpdate(
-  list: GlyphTodoList,
-  parsedItems: ParsedTodoItem[],
-): GlyphTodoList {
-  if (list.authoritativeSource === 'mcp') return list
-  const survivors = list.items.filter((t) => t.source !== 'parsed')
-  if (parsedItems.length === 0) {
-    // Empty parse: drop any existing parsed rows. Manual rows stay.
-    if (survivors.length === list.items.length) return list
-    return {
-      ...list,
-      items: survivors,
-      // No parsed items remaining; if manual rows still exist keep
-      // 'manual' as the auth source, otherwise null it out.
-      authoritativeSource: survivors.length > 0 ? 'manual' : null,
-    }
-  }
-  const now = Date.now()
-  const newParsedRows: GlyphTodo[] = parsedItems
-    .slice(0, TODO_MAX_ITEMS)
-    .map((p) => ({
-      id: makeId(),
-      content: clampContent(p.content),
-      status: p.status,
-      source: 'parsed' as const,
-      createdAt: now,
-      updatedAt: now,
-    }))
-  return {
-    ...list,
-    items: [...newParsedRows, ...survivors],
-    authoritativeSource: 'parsed',
-  }
 }
 
 // ───────────────────────── internals ─────────────────────────

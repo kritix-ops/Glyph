@@ -33,7 +33,7 @@ use axum::extract::Request;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::oneshot;
 
 // Tauri-managed state: pending permission requests waiting on the UI.
@@ -61,6 +61,32 @@ pub struct McpServerInfo(pub Arc<Mutex<Option<McpServerInfoData>>>);
 pub struct McpServerInfoData {
     pub port: u16,
     pub auth_token: String,
+}
+
+// _plans/2026-05-27-todos-mcp-only.md PR-C. Rust-side read-only mirror
+// of every session's React-owned todoList. The React layer pushes a
+// snapshot via `glyph_mirror_todos` whenever the list changes; the
+// mirror is read in two places:
+//   * lib.rs `start_session`, to assemble the per-turn live-state
+//     block that gets prepended to the user prompt
+//   * `glyph_todo_list` MCP tool below, so the model can re-read the
+//     current list mid-turn if it forgets what's there
+//
+// Keyed by session_uid. Value is a Vec of MirroredTodo (intentionally
+// a separate shape from the React-side GlyphTodo so the mirror is
+// only the fields needed for serialization, not the full domain
+// model). Reset isn't needed — React's push is total-replace per
+// session.
+#[derive(Clone, Default)]
+pub struct TodoMirror(pub Arc<Mutex<HashMap<String, Vec<MirroredTodo>>>>);
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirroredTodo {
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_form: Option<String>,
+    pub status: String,
 }
 
 #[derive(Clone)]
@@ -206,6 +232,21 @@ async fn mcp_handler(
                             },
                             "required": ["content", "status"]
                         }
+                    },
+                    // _plans/2026-05-27-todos-mcp-only.md PR-F. Read-back of
+                    // the current per-session todo list, sourced from the
+                    // Rust mirror the React app keeps fresh. Use when you
+                    // need to know what items exist before calling
+                    // glyph_todo_update_status, or after a long stretch
+                    // where you've lost track of the plan.
+                    {
+                        "name": "glyph_todo_list",
+                        "description": "Return the current Glyph todo list for this session. Use when you need to re-check what items exist before calling glyph_todo_update_status, or any time you've lost track of the plan. Returns a JSON object with an `items` array (each item has content, optional activeForm, and status).",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": false
+                        }
                     }
                 ]
             }
@@ -229,6 +270,9 @@ async fn mcp_handler(
             }
             if tool_called == "glyph_todo_update_status" {
                 return handle_glyph_todo_update_status(&state, &headers, id, args);
+            }
+            if tool_called == "glyph_todo_list" {
+                return handle_glyph_todo_list(&state, &headers, id);
             }
 
             // ─── Legacy `decide` permission-bridge path ───
@@ -533,6 +577,51 @@ fn handle_glyph_todo_update_status(
         }),
     );
     jsonrpc_ok_text(id, "ok")
+}
+
+fn handle_glyph_todo_list(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: Value,
+) -> Json<Value> {
+    let session_uid = match read_session_uid(headers) {
+        Some(s) => s,
+        None => {
+            return jsonrpc_error(
+                id,
+                -32602,
+                "glyph_todo_list: missing X-Glyph-Session-Uid header (Glyph internal routing — not your fault, please retry once)",
+            );
+        }
+    };
+    let mirror: tauri::State<TodoMirror> = state.app.state();
+    let items = {
+        let map = mirror.0.lock().unwrap();
+        map.get(&session_uid).cloned().unwrap_or_default()
+    };
+    let count = items.len();
+    log::info!(
+        "[mcp todo] glyph_todo_list session_uid={} returned={}",
+        session_uid,
+        count
+    );
+    // Per-MCP convention, the result content is a single text block
+    // carrying a JSON-stringified payload. Keep the shape narrow
+    // (just `items`) so the model has a small, predictable structure
+    // to consume.
+    let body = serde_json::json!({ "items": items });
+    jsonrpc_ok_text(id, body.to_string())
+}
+
+// Public helper for lib.rs start_session: read the current mirrored
+// list for a session without exposing the lock to call sites.
+// Returns an empty Vec when the session has no entry (fresh tabs,
+// pre-feature sessions, etc.) so callers can treat absence and
+// emptiness the same way.
+pub fn read_mirror_for(app: &AppHandle, session_uid: &str) -> Vec<MirroredTodo> {
+    let mirror: tauri::State<TodoMirror> = app.state();
+    let map = mirror.0.lock().unwrap();
+    map.get(session_uid).cloned().unwrap_or_default()
 }
 
 // Bind to a random localhost port and spawn the server. The port is

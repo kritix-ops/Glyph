@@ -1184,20 +1184,55 @@ const en: HeResources = {
       tsFormatAuto: 'Auto (locale)',
       tsFormat12h: '12-hour (3:42 PM)',
       tsFormat24h: '24-hour (15:42)',
-      // _plans/2026-05-26-todos.md PR5. Per-session todo list group.
+      // _plans/2026-05-26-todos.md PR5 + _plans/2026-05-27-todos-mcp-only.md.
+      // Per-session todo list group.
       todosGroupTitle: 'Todo list',
       todosEnabled: 'Show the per-session todo list',
       todosEnabledHint:
         'When on, the right sidebar shows a Tasks section for the active session whenever Claude or you adds an item. Turning this off hides the section without losing the data.',
-      todosParserEnabled: 'Parse prose checklists from Claude',
-      todosParserEnabledHint:
-        "When Claude writes a markdown checklist or a numbered plan in its reply but doesn't use the todo tool, Glyph parses it and surfaces it. Turn off if false positives are noisy.",
-      todosSystemPromptNudge: 'Tell Claude to use the todo tool',
-      todosSystemPromptNudgeHint:
-        'Appends a short note to every session\'s system prompt asking Claude to record multi-step plans via the Glyph todo tool. Turn off if you find the nudge wasteful for simple sessions.',
       todosAutoOpen: 'Open the sidebar on the first todo',
       todosAutoOpenHint:
-        "The first time a session gets a todo, slide the right sidebar open so the plan is visible. Once per session — flipping this off won't close an already-open sidebar.",
+        "The first time a session gets a todo, slide the right sidebar open so the plan is visible. Once per session - flipping this off won't close an already-open sidebar.",
+      todosReinforcementGroupTitle: 'Keeping Claude on the tool',
+      todosReinforcementGroupHint:
+        'Three layered nudges that make Claude reliably record plans via the Glyph todo tool. Defaults are tuned so the panel stays useful without you having to remind Claude.',
+      todosSystemPromptNudge: 'System-prompt instruction',
+      todosSystemPromptNudgeHint:
+        "Tells Claude in every session's system prompt to record multi-step plans via the Glyph todo tool, with examples and explicit triggers. Turn off only if you want Claude to ignore the tool entirely.",
+      todosInjectCurrentList: 'Inject the live list every turn',
+      todosInjectCurrentListHint:
+        'Before each message reaches Claude, Glyph prepends the current todo list so Claude can update items it did not author and stays aware of the tool across long conversations. Tiny token cost; large reliability win.',
+      todosMissedUsageReminder: 'Catch-up reminder on missed turns',
+      todosMissedUsageReminderHint:
+        'If Claude executes three or more tool calls without recording a plan, the next turn gets an extra reminder to use the tool. Silent for you - the reminder lands in the prompt, not the chat.',
+      // _plans/2026-05-27-md-reader-overlay.md. In-app reader for .md /
+      // .txt / .log mentions in chat. Master toggle + autolink behavior
+      // + reader display tunables.
+      mdReaderGroupTitle: 'Markdown reader',
+      mdReaderEnabled: 'Linkify file mentions in chat',
+      mdReaderEnabledHint:
+        'When Claude mentions a .md / .txt / .log file, make it clickable. Click opens an in-app reader with proper Hebrew RTL per line. Off = mentions stay as plain text.',
+      mdReaderPlainText: 'Also linkify mentions outside backticks',
+      mdReaderPlainTextHint:
+        "On (recommended) catches paths written as ordinary prose (`see _plans/foo.md`). Off restricts linkification to backticked code spans only — safer if you'd rather avoid any false positives.",
+      mdReaderExtensions: 'Linkified extensions',
+      mdReaderExtensionsHint:
+        'Comma-separated list of file extensions that become clickable. Defaults to md, txt, log. Add or remove freely — dots are optional.',
+      mdReaderFontSize: 'Reader font size',
+      mdReaderFontSizeHint:
+        'How large the rendered content reads inside the modal. Independent of the chat font size.',
+      mdReaderFontSmall: 'Small',
+      mdReaderFontMedium: 'Medium',
+      mdReaderFontLarge: 'Large',
+      mdReaderColumnWidth: 'Reading column width',
+      mdReaderColumnWidthHint:
+        'How wide the reading column is inside the modal. Narrow keeps lines short for prose; wide is better for tables and code.',
+      mdReaderWidthNarrow: 'Narrow',
+      mdReaderWidthMedium: 'Medium',
+      mdReaderWidthWide: 'Wide',
+      mdReaderMaxFileSizeMB: 'Max file size to preview (MB)',
+      mdReaderMaxFileSizeMBHint:
+        'Files larger than this skip the in-modal preview and show an "Open with default app" fallback instead, to keep the renderer responsive.',
     },
     defaultsSection: {
       title: 'Defaults for new sessions',

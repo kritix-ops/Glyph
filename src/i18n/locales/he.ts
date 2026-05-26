@@ -1217,20 +1217,54 @@ const he = {
       tsFormatAuto: 'אוטומטי (לפי לוקאל)',
       tsFormat12h: '12 שעות (3:42 PM)',
       tsFormat24h: '24 שעות (15:42)',
-      // _plans/2026-05-26-todos.md PR5. קבוצת רשימת המשימות לכל שיחה.
+      // _plans/2026-05-26-todos.md PR5 + _plans/2026-05-27-todos-mcp-only.md.
+      // קבוצת רשימת המשימות לכל שיחה.
       todosGroupTitle: 'רשימת משימות',
       todosEnabled: 'הצג רשימת משימות לכל שיחה',
       todosEnabledHint:
         'כאשר מופעל, הסרגל הצדדי הימני מציג סקציית משימות לשיחה הפעילה בכל פעם שClaude או את/ה מוסיפים פריט. כיבוי האופציה מסתיר את הסקציה מבלי לאבד את הנתונים.',
-      todosParserEnabled: 'נתח רשימות בדיקה מטקסט של Claude',
-      todosParserEnabledHint:
-        'כשClaude כותב רשימת משימות ב-markdown או רשימה ממוספרת בתשובה אבל לא משתמש בכלי הייעודי, Glyph מנתח ומציג. כבה במידה והניתוח מציף שגיאות.',
-      todosSystemPromptNudge: 'בקש מ-Claude להשתמש בכלי המשימות',
-      todosSystemPromptNudgeHint:
-        'מוסיף פסקה קצרה ל-system prompt של כל שיחה כך שClaude יתעד תוכניות רב-שלביות דרך כלי המשימות של Glyph. כבה אם הדחיפה מיותרת לשיחות פשוטות.',
       todosAutoOpen: 'פתח את הסרגל הצדדי במשימה הראשונה',
       todosAutoOpenHint:
-        'בפעם הראשונה שלשיחה מתווספת משימה, החלק החוצה את הסרגל הצדדי כך שהתוכנית תהיה גלויה. פעם אחת לכל שיחה — כיבוי האופציה לא יסגור סרגל שכבר פתוח.',
+        'בפעם הראשונה שלשיחה מתווספת משימה, החלק החוצה את הסרגל הצדדי כך שהתוכנית תהיה גלויה. פעם אחת לכל שיחה - כיבוי האופציה לא יסגור סרגל שכבר פתוח.',
+      todosReinforcementGroupTitle: 'לשמור על Claude עם הכלי',
+      todosReinforcementGroupHint:
+        'שלוש שכבות תזכורות שגורמות לClaude לתעד תוכניות באמצעות כלי המשימות של Glyph באופן עקבי. ברירות המחדל מכוונות כך שהפאנל יישאר שימושי בלי שתצטרך/י להזכיר לClaude.',
+      todosSystemPromptNudge: 'הוראה ב-system prompt',
+      todosSystemPromptNudgeHint:
+        'מנחה את Claude ב-system prompt של כל שיחה לתעד תוכניות רב-שלביות באמצעות כלי המשימות של Glyph, עם דוגמאות וטריגרים מפורשים. כבה רק אם את/ה רוצה שClaude יתעלם לחלוטין מהכלי.',
+      todosInjectCurrentList: 'הזרק את הרשימה החיה בכל תור',
+      todosInjectCurrentListHint:
+        'לפני שכל הודעה מגיעה ל-Claude, Glyph מוסיף בראשה את רשימת המשימות הנוכחית כך שClaude יוכל לעדכן פריטים שלא הוא יצר ויישאר מודע לכלי לאורך שיחות ארוכות. עלות טוקנים זניחה; רווח גדול באמינות.',
+      todosMissedUsageReminder: 'תזכורת השלמה אחרי תור שדילג על הכלי',
+      todosMissedUsageReminderHint:
+        'אם Claude ביצע שלושה כלים או יותר בלי לתעד תוכנית, התור הבא יקבל תזכורת נוספת להשתמש בכלי. שקט מצידך - התזכורת נוחתת ב-prompt, לא בצ׳אט.',
+      // _plans/2026-05-27-md-reader-overlay.md. קורא קבצי Markdown /
+      // טקסט בתוך האפליקציה, נפתח בלחיצה על אזכור קובץ בצ׳אט.
+      mdReaderGroupTitle: 'קורא Markdown',
+      mdReaderEnabled: 'הפוך אזכורי קבצים בצ׳אט ללינקים',
+      mdReaderEnabledHint:
+        'כאשר Claude מזכיר קובץ .md / .txt / .log, הפוך אותו ללחיץ. לחיצה פותחת קורא בתוך האפליקציה עם תמיכה נכונה ב-RTL לכל שורה בנפרד. כבוי = האזכורים נשארים טקסט רגיל.',
+      mdReaderPlainText: 'הפוך ללינק גם אזכורים מחוץ ל-backticks',
+      mdReaderPlainTextHint:
+        'מופעל (מומלץ) תופס נתיבים שנכתבו כטקסט רגיל (למשל "ראה _plans/foo.md"). כיבוי מגביל את הזיהוי ל-backticks בלבד — בטוח יותר אם את/ה מעדיף/ה לא לקבל זיהויים שגויים.',
+      mdReaderExtensions: 'סיומות לזיהוי',
+      mdReaderExtensionsHint:
+        'רשימת סיומות מופרדות בפסיקים שיהפכו ללחיצות. ברירת המחדל היא md, txt, log. אפשר להוסיף או להסיר חופשי — הנקודה אופציונלית.',
+      mdReaderFontSize: 'גודל פונט בקורא',
+      mdReaderFontSizeHint:
+        'כמה גדול הטקסט המוצג בתוך המודאל. בלתי תלוי בגודל הפונט של הצ׳אט עצמו.',
+      mdReaderFontSmall: 'קטן',
+      mdReaderFontMedium: 'בינוני',
+      mdReaderFontLarge: 'גדול',
+      mdReaderColumnWidth: 'רוחב עמודת קריאה',
+      mdReaderColumnWidthHint:
+        'כמה רחבה עמודת הקריאה בתוך המודאל. צר שומר על שורות קצרות לפרוזה; רחב טוב יותר לטבלאות וקוד.',
+      mdReaderWidthNarrow: 'צר',
+      mdReaderWidthMedium: 'בינוני',
+      mdReaderWidthWide: 'רחב',
+      mdReaderMaxFileSizeMB: 'גודל קובץ מקסימלי לתצוגה מקדימה (מ״ב)',
+      mdReaderMaxFileSizeMBHint:
+        'קבצים גדולים מהמגבלה הזו ידלגו על התצוגה המקדימה במודאל ויציגו במקום זאת כפתור "פתח באפליקציית ברירת המחדל", כדי לשמור על תגובתיות הקורא.',
     },
     defaultsSection: {
       title: 'ברירות מחדל לסשנים חדשים',

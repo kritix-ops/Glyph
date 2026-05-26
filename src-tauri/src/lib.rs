@@ -296,6 +296,19 @@ async fn start_session(
     // credential or `--settings <path>`. Gated frontend-side behind a
     // one-time consent dialog (sidebar.legacyGlobalAcknowledged).
     legacy_global: Option<bool>,
+    // _plans/2026-05-27-todos-mcp-only.md PR-D. When true, prepend a
+    // `[glyph todo state]` block to the user prompt so claude sees
+    // the live list before responding. Driven by
+    // `chat.todos.injectCurrentList` (default ON). Skipped silently
+    // when the mirror is empty AND the list has never had items.
+    todo_inject_current_list: Option<bool>,
+    // _plans/2026-05-27-todos-mcp-only.md PR-E. When true, append an
+    // extra `[glyph todo reminder]` block telling claude the prior
+    // turn ran multi-step work without recording a plan. React sets
+    // this on the first send after sdk:result detects the missed
+    // usage; it's cleared on the next spawn. Skipped when the master
+    // master toggle or `chat.todos.missedUsageReminder` is off.
+    todo_catch_up_reminder: Option<bool>,
 ) -> Result<(), String> {
     tokio::spawn(async move {
         // Phase 0.3 step 2: route every claude spawn through
@@ -471,40 +484,76 @@ async fn start_session(
         } else {
             None
         };
-        // _plans/2026-05-26-todos.md PR2. Nudge so the model uses the
-        // Glyph-managed todo MCP tools when planning multi-step work.
-        // Gated by `chat.todos.systemPromptNudge` (default ON). The
-        // text is intentionally directive about WHEN to use the tool
-        // ("3+ steps" rule of thumb) so the model doesn't spam the
-        // list for trivial requests. Text matches what's in
-        // _plans/2026-05-26-todos.md so future contributors can audit
-        // the prompt against the plan.
-        let inject_todo_nudge =
-            read_glyph_bool_setting(&app, "chat.todos.systemPromptNudge", true);
+        // _plans/2026-05-26-todos.md PR2 + _plans/2026-05-27-todos-mcp-only.md.
+        // Strong, directive system-prompt nudge: the user has no
+        // visibility into multi-step work unless the model records
+        // it via the Glyph todo MCP tools. Text matches the plan so
+        // future contributors can audit prompt-against-plan. Gated
+        // by `chat.todos.systemPromptNudge` (default ON).
+        //
+        // Master toggle gates the nudge too - if the user turned the
+        // whole todos feature off, no system-prompt block either.
+        let todos_master_enabled =
+            read_glyph_bool_setting(&app, "chat.todos.enabled", true);
+        let inject_todo_nudge = todos_master_enabled
+            && read_glyph_bool_setting(&app, "chat.todos.systemPromptNudge", true);
         let todo_block: Option<String> = if inject_todo_nudge {
             Some(
                 "[glyph todo]\n\
-                 You have access to a Glyph-managed todo list for this session.\n\
+                 You have access to a Glyph-managed todo list, surfaced to \
+                 the user in a sidebar panel. It is the user's only visibility \
+                 into your plan and progress.\n\
                  \n\
-                 When the user's request involves a multi-step plan (~3+ steps, \
-                 or any task where progress tracking is useful), call the \
-                 `glyph_todo_set` MCP tool to record the plan. Each item:\n\
-                 - `content`: imperative form (\"Run tests\", \"Wire backend\")\n\
-                 - `activeForm` (optional but recommended): present continuous \
-                 (\"Running tests\", \"Wiring backend\") — Glyph swaps to this \
-                 while the row is in_progress\n\
-                 - `status` (optional, defaults to \"pending\"): one of \
-                 \"pending\" | \"in_progress\" | \"completed\" | \"failed\"\n\
+                 WHEN TO USE\n\
+                 Call `glyph_todo_set` to record a plan whenever ANY of these \
+                 are true:\n\
+                 - The task takes 3 or more distinct steps.\n\
+                 - The task spans 2 or more files or 2 or more tools.\n\
+                 - You are about to spend more than one assistant message on \
+                 the work.\n\
+                 - The user asked for a feature, refactor, fix, or \
+                 investigation that has any planning surface at all.\n\
                  \n\
-                 As you progress, call `glyph_todo_update_status` to flip an \
-                 item's status by its content text:\n\
-                 - \"pending\" -> \"in_progress\" when you start a step\n\
-                 - \"in_progress\" -> \"completed\" when done\n\
-                 - any -> \"failed\" if blocked\n\
+                 If you are unsure whether to use it, use it. Over-recording \
+                 is fine; under-recording leaves the user blind.\n\
                  \n\
-                 Skip this for trivial one-step requests. The list is per- \
-                 session and the user can edit it manually from the Glyph \
-                 sidebar."
+                 HOW TO USE\n\
+                 - `glyph_todo_set` REPLACES the list. Call it once at the \
+                 start of a task with one item per planned step. `content` is \
+                 imperative (\"Read the auth module\"); `activeForm` is \
+                 present-continuous (\"Reading the auth module\") and Glyph \
+                 swaps it in while the row is `in_progress`; `status` \
+                 defaults to \"pending\".\n\
+                 - `glyph_todo_update_status` flips one item. Call it the \
+                 moment you start a step (\"pending\" -> \"in_progress\") and \
+                 the moment you finish (\"in_progress\" -> \"completed\"). \
+                 Match items by their exact `content` text (case- and \
+                 whitespace-insensitive).\n\
+                 - `glyph_todo_list` returns the current items if you need \
+                 to re-read them.\n\
+                 \n\
+                 EXAMPLES\n\
+                 \n\
+                 User: \"Add a settings panel toggle for the new sidebar.\"\n\
+                 First call: glyph_todo_set with:\n\
+                   [{content: \"Read existing settings panel structure\",\n\
+                     activeForm: \"Reading existing settings panel structure\"},\n\
+                    {content: \"Add the new toggle row\",\n\
+                     activeForm: \"Adding the new toggle row\"},\n\
+                    {content: \"Wire the toggle to the existing settings store\",\n\
+                     activeForm: \"Wiring the toggle to the existing settings store\"},\n\
+                    {content: \"Verify the toggle persists across restarts\",\n\
+                     activeForm: \"Verifying persistence\"}]\n\
+                 Then before each step: glyph_todo_update_status to \
+                 \"in_progress\", then to \"completed\" when done.\n\
+                 \n\
+                 User: \"Fix the typo in the login button.\"\n\
+                 Trivial single-step. Do NOT call glyph_todo_set. Just fix it.\n\
+                 \n\
+                 User: \"Why is the build failing?\"\n\
+                 Investigation with unknown surface area. Call glyph_todo_set \
+                 with at least one item (\"Diagnose build failure\"). Expand \
+                 as you learn more."
                     .to_string(),
             )
         } else {
@@ -796,6 +845,74 @@ async fn start_session(
                 let _ = stdin.shutdown().await;
             });
         }
+        // _plans/2026-05-27-todos-mcp-only.md PR-D/PR-E. Build the
+        // per-turn todo prefix that gets prepended to the user
+        // prompt. Two optional blocks:
+        //   1. `[glyph todo state]` — the live mirrored list, plus a
+        //      reminder to call glyph_todo_set if multi-step work is
+        //      coming. Gated by the React-side
+        //      `chat.todos.injectCurrentList` setting (forwarded as
+        //      `todo_inject_current_list`).
+        //   2. `[glyph todo reminder]` — a stronger catch-up nudge,
+        //      added only when React detected missed usage on the
+        //      previous turn AND
+        //      `chat.todos.missedUsageReminder` is on.
+        // The combined prefix is joined to the original prompt with a
+        // blank line so claude's parser treats it as a context block
+        // separate from the user's question.
+        let mut todo_prefix_blocks: Vec<String> = Vec::new();
+        if todo_inject_current_list.unwrap_or(false) {
+            let items = mcp::read_mirror_for(&app, &session_uid);
+            let body = if items.is_empty() {
+                "[glyph todo state for this session]\n\
+                 No items recorded yet. If this turn involves multi-step \
+                 work, call glyph_todo_set before you begin so the user has \
+                 visibility."
+                    .to_string()
+            } else {
+                let mut rows = String::new();
+                for it in &items {
+                    rows.push_str(&format!(
+                        "- [{}] {}\n",
+                        it.status,
+                        it.content
+                    ));
+                }
+                format!(
+                    "[glyph todo state for this session]\n\
+                     Current items (use glyph_todo_update_status to change \
+                     status; reference items by their exact content text):\n\
+                     {}\n\
+                     If this turn involves multi-step work and you have not \
+                     called glyph_todo_set yet, call it now. The Glyph user \
+                     cannot see your plan otherwise.",
+                    rows.trim_end()
+                )
+            };
+            log::info!(
+                "[todo inject] live-state bytes={} items={}",
+                body.len(),
+                items.len()
+            );
+            todo_prefix_blocks.push(body);
+        }
+        if todo_catch_up_reminder.unwrap_or(false) {
+            let body = "[glyph todo reminder]\n\
+                 Your previous turn executed multiple tool calls without \
+                 recording a plan via glyph_todo_set. The user has no \
+                 progress visibility into that work. If this turn continues \
+                 that work or starts new multi-step work, call \
+                 glyph_todo_set immediately to record what you are doing."
+                .to_string();
+            log::info!("[todo inject] catch-up reminder bytes={}", body.len());
+            todo_prefix_blocks.push(body);
+        }
+        let effective_prompt = if todo_prefix_blocks.is_empty() {
+            prompt.clone()
+        } else {
+            format!("{}\n\n{}", todo_prefix_blocks.join("\n\n"), prompt)
+        };
+
         // Phase 6b: build the initial-user content array. Text always
         // first, then optional image blocks. Vision is gated on the
         // `harness.imageVision.enabled` setting (default on); when off,
@@ -805,7 +922,7 @@ async fn start_session(
         let vision_enabled =
             read_glyph_bool_setting(&app, "harness.imageVision.enabled", true);
         let mut content_blocks: Vec<Value> =
-            vec![serde_json::json!({ "type": "text", "text": prompt })];
+            vec![serde_json::json!({ "type": "text", "text": effective_prompt })];
         let mut images_attached: usize = 0;
         let mut total_raw_bytes: u64 = 0;
         if vision_enabled {
@@ -2389,6 +2506,40 @@ async fn glyph_respond_permission(
             Err(format!("no pending request {}", request_id))
         }
     }
+}
+
+// _plans/2026-05-27-todos-mcp-only.md PR-C. Push the React-owned
+// todo list for a session into the Rust mirror. The mirror is read
+// by start_session (per-turn live-state injection) and by the
+// `glyph_todo_list` MCP tool. Total-replace per call - empty `items`
+// effectively clears the mirror for that session.
+//
+// Why a separate command and not piggy-backing on save_sessions:
+// the mirror needs to be fresh between turns, not at the 200ms
+// save_sessions debounce cadence. Coupling them would make the
+// per-turn injection lag the user's manual edits.
+#[tauri::command]
+async fn glyph_mirror_todos(
+    app: AppHandle,
+    session_uid: String,
+    items: Vec<mcp::MirroredTodo>,
+) -> Result<(), String> {
+    let mirror: tauri::State<mcp::TodoMirror> = app.state();
+    let count = items.len();
+    {
+        let mut map = mirror.0.lock().unwrap();
+        if items.is_empty() {
+            map.remove(&session_uid);
+        } else {
+            map.insert(session_uid.clone(), items);
+        }
+    }
+    log::info!(
+        "[todo mirror] update session_uid={} count={}",
+        session_uid,
+        count
+    );
+    Ok(())
 }
 
 // Phase 1: send a tool_result back to claude mid-session, closing the loop
@@ -7896,6 +8047,11 @@ pub fn run() {
         .manage(github::GhSignInChild::default())
         .manage(McpPendingRequests::default())
         .manage(McpServerInfo::default())
+        // _plans/2026-05-27-todos-mcp-only.md PR-C. Per-session
+        // read-only mirror of the React-owned todo list. Pushed via
+        // glyph_mirror_todos; consumed by start_session (live-state
+        // injection) and glyph_todo_list MCP tool.
+        .manage(mcp::TodoMirror::default())
         // Phase 5 (_plans/2026-05-21-phase5-safety-nets.md): captures the
         // installed claude CLI version from the startup preflight so the
         // version-mismatch notice + Settings → Claude Coverage row can
@@ -8375,6 +8531,10 @@ pub fn run() {
             cancel_session,
             send_tool_result,
             glyph_respond_permission,
+            // _plans/2026-05-27-todos-mcp-only.md PR-C. React pushes
+            // its todoList here whenever it changes so the Rust
+            // mirror stays fresh for start_session and glyph_todo_list.
+            glyph_mirror_todos,
             // Phase 4 (_plans/2026-05-20-phase4-drift-detector.md):
             // gap list + status patch + dismiss-all.
             drift::glyph_list_feature_gaps,

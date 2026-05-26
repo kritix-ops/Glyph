@@ -145,24 +145,22 @@ import {
   useAttachmentLightbox,
 } from './components/AttachmentLightbox.context'
 // _plans/2026-05-26-todos.md — PR1 types + PR2 MCP merge + PR3 manual
-// CRUD + PR4 parser fallback. The model fires glyph_todo_set /
-// glyph_todo_update_status MCP tools (PR2); Glyph's mcp.rs emits
-// the matching Tauri events; the useEffect listener below routes
-// them into the right session's todoList via the pure helpers.
-// PR3's TasksSection (right sidebar) dispatches TodoActions to
-// `handleTodoAction` below. PR4 runs `parseTodosFromAssistantMessage`
-// inside the sdk:assistant handler so prose checklists surface even
-// when the model skips the MCP tool.
+// CRUD. _plans/2026-05-27-todos-mcp-only.md — parser dropped; MCP is
+// the only model-authored source now. The model fires glyph_todo_set
+// / glyph_todo_update_status MCP tools; Glyph's mcp.rs emits the
+// matching Tauri events; the useEffect listener below routes them
+// into the right session's todoList via the pure helpers. PR3's
+// TasksSection (right sidebar) dispatches TodoActions to
+// `handleTodoAction` below.
 import {
   addTodo,
   applyMcpStatusUpdate,
-  applyParserUpdate,
   clearAll as clearAllTodos,
   createEmptyList,
   deleteTodo,
   editContent,
   mergeMcpUpdate,
-  parseTodosFromAssistantMessage,
+  migrateLegacyParsedSource,
   updateStatus,
   type GlyphTodoList,
   type GlyphTodoStatus,
@@ -1411,19 +1409,23 @@ interface ChatTimestampSettings {
 
 type TimestampFormat = 'auto' | '12h' | '24h'
 
-// _plans/2026-05-26-todos.md PR5. All four toggles default ON. The
-// master `enabled` gate suppresses the sidebar Tasks section AND the
-// MCP tools' UI side-effects (data still routes — turning the
-// feature off mid-conversation shouldn't lose the model's plan).
-// `parserEnabled` gates the prose-checklist fallback. `systemPromptNudge`
-// flips the lib.rs system-prompt block (Rust-side gate also reads
-// `chat.todos.systemPromptNudge` so this is the single source of
-// truth). `autoOpenOnFirstTodo` opens the right sidebar once per
-// session when a tab transitions from 0 → 1 todos.
+// _plans/2026-05-26-todos.md PR5 + _plans/2026-05-27-todos-mcp-only.md.
+// All toggles default ON. The master `enabled` gate suppresses the
+// sidebar Tasks section AND the MCP tools' UI side-effects (data
+// still routes - turning the feature off mid-conversation shouldn't
+// lose the model's plan). `systemPromptNudge` flips the lib.rs
+// system-prompt block. `injectCurrentList` toggles the per-turn
+// state prefix that lib.rs prepends to the user prompt so the model
+// always sees the live list. `missedUsageReminder` toggles the
+// catch-up nudge that fires on the turn AFTER a multi-step turn
+// finished without `glyph_todo_set` being called.
+// `autoOpenOnFirstTodo` opens the right sidebar once per session
+// when a tab transitions from 0 → 1 todos.
 interface ChatTodosSettings {
   enabled?: boolean
-  parserEnabled?: boolean
   systemPromptNudge?: boolean
+  injectCurrentList?: boolean
+  missedUsageReminder?: boolean
   autoOpenOnFirstTodo?: boolean
 }
 
@@ -1969,14 +1971,18 @@ const DEFAULT_CHAT_TIMESTAMPS: ChatTimestampSettings = {
   dayDividers: true,
   format: 'auto',
 }
-// _plans/2026-05-26-todos.md PR5. All four toggles default ON — the
-// lazy user (rule 10) gets the model-managed todo list, the prose
-// parser fallback, the system-prompt nudge, and a sidebar that
-// auto-opens the first time todos appear in a session.
+// _plans/2026-05-26-todos.md PR5 + _plans/2026-05-27-todos-mcp-only.md.
+// All toggles default ON so the lazy user (rule 10) gets a model-
+// managed todo list, the system-prompt nudge, the per-turn live
+// state prefix that keeps the model aware of the list, the catch-up
+// nudge that prompts the model on the turn after multi-step work
+// without a set call, and a sidebar that auto-opens the first time
+// todos appear in a session.
 const DEFAULT_CHAT_TODOS: ChatTodosSettings = {
   enabled: true,
-  parserEnabled: true,
   systemPromptNudge: true,
+  injectCurrentList: true,
+  missedUsageReminder: true,
   autoOpenOnFirstTodo: true,
 }
 const DEFAULT_CHAT: ChatSettings = {
@@ -14715,6 +14721,12 @@ function toPersistable(s: Session) {
     muted: s.muted,
     composerDraft: s.composerDraft,
     hiddenMessageIds: s.hiddenMessageIds,
+    // _plans/2026-05-27-todos-mcp-only.md. Per-session todo list
+    // round-trips with the rest of the session state. Without this
+    // entry the field was silently dropped on every save (the field
+    // existed on the Session type but the persistence allowlist
+    // never knew about it), so the panel reset to empty on restart.
+    todoList: s.todoList ?? null,
     messages: s.messages.map((m) => ({
       ...m,
       attachments: m.attachments?.map((a) => ({
@@ -14777,6 +14789,11 @@ function fromPersisted(raw: unknown): Session {
     manuallyRenamed: s.manuallyRenamed ?? false,
     muted: s.muted ?? false,
     composerDraft: s.composerDraft ?? '',
+    // _plans/2026-05-27-todos-mcp-only.md. Restore the persisted
+    // todo list and migrate any legacy `source: 'parsed'` rows to
+    // `'manual'` so the user doesn't lose anything visible from the
+    // pre-MCP-only parser era. Migration is idempotent.
+    todoList: migrateLegacyParsedSource(s.todoList ?? null),
   }
 }
 
@@ -18866,19 +18883,77 @@ function App() {
   // closure capture would hit inside this useEffect.
   const handleNewSessionRef = useRef<(() => void) | null>(null)
 
-  // _plans/2026-05-26-todos.md PR5. Live mirror of the chat.todos
-  // settings sub-tree. The sdk:assistant / sdk:todo_mcp_* event
-  // listeners live in a [] -dep useEffect (registered once on
-  // mount), so they capture `glyphSettings` once and never see
-  // user-toggled changes. Reading via this ref means flipping
-  // `parserEnabled` in Settings takes effect on the NEXT assistant
-  // message, not on the next app restart.
+  // _plans/2026-05-26-todos.md PR5 + _plans/2026-05-27-todos-mcp-only.md.
+  // Live mirror of the chat.todos settings sub-tree. The
+  // sdk:assistant / sdk:todo_mcp_* event listeners live in a [] -dep
+  // useEffect (registered once on mount), so they capture
+  // `glyphSettings` once and never see user-toggled changes. Reading
+  // via this ref means flipping a todos toggle in Settings takes
+  // effect on the next message, not on the next app restart.
   const todosSettingsRef = useRef<ChatTodosSettings | undefined>(
     glyphSettings.chat?.todos
   )
   useEffect(() => {
     todosSettingsRef.current = glyphSettings.chat?.todos
   }, [glyphSettings.chat?.todos])
+
+  // _plans/2026-05-27-todos-mcp-only.md PR-E. Per-session per-turn
+  // counters that drive the missed-usage catch-up nudge. Kept in a
+  // ref (not session state) because they are pure bookkeeping for
+  // the next start_session payload and rerendering the tab on each
+  // tool_use would be wasteful. Reset happens in two places:
+  //   * end-of-turn (sdk:result) clears the per-turn counters but
+  //     leaves catchUpPending set if the threshold was crossed.
+  //   * start of next turn (fireSend) reads catchUpPending, forwards
+  //     it to the backend, and clears it.
+  const todoTurnStatsRef = useRef<
+    Map<string, { toolUseCount: number; hadTodoSet: boolean; catchUpPending: boolean }>
+  >(new Map())
+  const getTodoTurnStats = useCallback((sessionUid: string) => {
+    let entry = todoTurnStatsRef.current.get(sessionUid)
+    if (!entry) {
+      entry = { toolUseCount: 0, hadTodoSet: false, catchUpPending: false }
+      todoTurnStatsRef.current.set(sessionUid, entry)
+    }
+    return entry
+  }, [])
+
+  // _plans/2026-05-27-todos-mcp-only.md PR-C/PR-D. Push the React-
+  // owned todoList to the Rust mirror whenever it changes per
+  // session. The mirror is what lib.rs reads when assembling the
+  // per-turn live-state injection AND what the glyph_todo_list MCP
+  // tool returns. Skipping the push when content hasn't changed
+  // keeps the Tauri IPC chatter to a minimum during noisy state
+  // updates (e.g. message streaming triggers many session-state
+  // setters without touching todoList).
+  const todoMirrorLastSentRef = useRef<Map<string, string>>(new Map())
+  useEffect(() => {
+    for (const s of sessions) {
+      const list = s.todoList
+      const payload = list
+        ? list.items.map((t) => ({
+            content: t.content,
+            activeForm: t.activeForm ?? null,
+            status: t.status,
+          }))
+        : []
+      const serialized = JSON.stringify(payload)
+      const lastSent = todoMirrorLastSentRef.current.get(s.uid)
+      if (lastSent === serialized) continue
+      todoMirrorLastSentRef.current.set(s.uid, serialized)
+      console.info('[glyph todo mirror push]', {
+        sessionUid: s.uid,
+        itemCount: payload.length,
+      })
+      void invoke('glyph_mirror_todos', {
+        sessionUid: s.uid,
+        items: payload,
+      }).catch((e) =>
+
+        console.warn('[glyph todo mirror push] failed', e)
+      )
+    }
+  }, [sessions])
 
   // System tray "שיחה חדשה" → new tab in the main window. Tauri emits a
   // window-scoped event; we listen here and call through the ref so the
@@ -18933,6 +19008,12 @@ function App() {
             sessionUid,
             itemCount: items.length,
           })
+          // _plans/2026-05-27-todos-mcp-only.md PR-E. Mark the turn
+          // as "model recorded a plan" so sdk:result skips the
+          // catch-up nudge. Set once per turn is enough; subsequent
+          // glyph_todo_set calls in the same turn are still tracked
+          // by the per-call MCP log path.
+          getTodoTurnStats(sessionUid).hadTodoSet = true
           setSessions((prev) =>
             prev.map((s) => {
               if (s.uid !== sessionUid) return s
@@ -19789,6 +19870,21 @@ function App() {
         parentId: payload.parent_tool_use_id ?? null,
         inputKeys: Object.keys(payload.input ?? {}),
       })
+      // _plans/2026-05-27-todos-mcp-only.md PR-E. Count tool uses
+      // per turn so sdk:result can decide whether the model did
+      // multi-step work without recording a plan. The Glyph todo
+      // tools themselves are excluded - calling glyph_todo_set or
+      // glyph_todo_update_status IS the recording action, so they
+      // should not push the model into the "multi-step without
+      // tracking" bucket.
+      if (
+        payload.tool_name !== 'glyph_todo_set' &&
+        payload.tool_name !== 'glyph_todo_update_status' &&
+        payload.tool_name !== 'glyph_todo_list'
+      ) {
+        const stats = getTodoTurnStats(payload.session_uid)
+        stats.toolUseCount += 1
+      }
       setSessions((prev) =>
         prev.map((s) => {
           if (s.uid !== payload.session_uid) return s
@@ -19984,44 +20080,14 @@ function App() {
     })
 
     register<{ session_uid: string; text: string }>('sdk:assistant', (payload) => {
-      // _plans/2026-05-26-todos.md PR4. Parser fallback runs inside
-      // the same setSessions call as the message append so the two
-      // state updates land atomically. Suppressed automatically when
-      // the session's authoritativeSource is 'mcp' (applyParserUpdate
-      // enforces that). Deviates from the plan's "replace wholesale
-      // every message" rule: we only update todoList when the new
-      // message contains a checklist; prose follow-ups leave any
-      // previously-parsed rows alone so the user's plan doesn't
-      // vanish the moment the model stops listing.
-      //
-      // PR5: gated by chat.todos.parserEnabled (default ON). When
-      // off, the parser is skipped entirely — manual rows and MCP
-      // rows are unaffected, but prose checklists no longer
-      // surface. Read via the live-mirror ref so a user toggle in
-      // Settings takes effect on the next message, not the next
-      // app launch (the register effect has [] deps).
-      const todosCfg = todosSettingsRef.current
-      const parserEnabled =
-        todosCfg?.parserEnabled !== false && todosCfg?.enabled !== false
-      const parsed = parserEnabled
-        ? parseTodosFromAssistantMessage(payload.text)
-        : []
+      // _plans/2026-05-27-todos-mcp-only.md. Parser fallback removed.
+      // The model's plan only surfaces via the `glyph_todo_set` MCP
+      // tool now; the per-turn injection in lib.rs + the missed-
+      // usage nudge in this file's sdk:result handler are what keep
+      // the model calling it reliably.
       setSessions((prev) =>
         prev.map((s) => {
           if (s.uid !== payload.session_uid) return s
-          let nextTodoList = s.todoList
-          if (parsed.length > 0) {
-            const base = s.todoList ?? createEmptyList(s.uid)
-            const updated = applyParserUpdate(base, parsed)
-            if (updated !== base) {
-              nextTodoList = updated
-              console.info('[glyph todo parser] hit', {
-                sessionUid: s.uid,
-                parsedCount: parsed.length,
-                suppressed: base.authoritativeSource === 'mcp',
-              })
-            }
-          }
           return {
             ...s,
             messages: [
@@ -20031,7 +20097,6 @@ function App() {
             // Phase 6a: the canonical full-text assistant message just
             // landed; the streaming ghost bubble is now stale.
             streamingAssistantText: undefined,
-            todoList: nextTodoList,
           }
         })
       )
@@ -20125,6 +20190,36 @@ function App() {
       rate_limit_seven_day_used: number | null
       rate_limit_seven_day_resets_at: number | null
     }>('sdk:result', (payload) => {
+      // _plans/2026-05-27-todos-mcp-only.md PR-E. Missed-usage check:
+      // if this turn ran 3+ non-todo tool calls without the model
+      // calling glyph_todo_set, flag the next turn for the catch-up
+      // reminder. Resets the per-turn counters either way.
+      const todosCfgForNudge = todosSettingsRef.current
+      const nudgeOn =
+        todosCfgForNudge?.enabled !== false &&
+        todosCfgForNudge?.missedUsageReminder !== false
+      const stats = getTodoTurnStats(payload.session_uid)
+      const shouldNudge =
+        nudgeOn && stats.toolUseCount >= 3 && !stats.hadTodoSet
+      if (shouldNudge) {
+        stats.catchUpPending = true
+        console.info('[glyph todo missed-usage]', {
+          sessionUid: payload.session_uid,
+          toolCalls: stats.toolUseCount,
+          hadSetCall: stats.hadTodoSet,
+          willNudge: true,
+        })
+      } else if (stats.toolUseCount > 0 || stats.hadTodoSet) {
+        console.info('[glyph todo missed-usage]', {
+          sessionUid: payload.session_uid,
+          toolCalls: stats.toolUseCount,
+          hadSetCall: stats.hadTodoSet,
+          willNudge: false,
+        })
+      }
+      stats.toolUseCount = 0
+      stats.hadTodoSet = false
+
       setSessions((prev) =>
         prev.map((s) => {
           if (s.uid !== payload.session_uid) return s
@@ -23790,8 +23885,8 @@ function App() {
   // action lands on the right session even if the sidebar is
   // showing data from a tab that just lost focus.
   //
-  // Manual edits ALWAYS preserve the existing authoritativeSource —
-  // they don't flip it to 'mcp' or 'parsed'. That's intentional: a
+  // Manual edits ALWAYS preserve the existing authoritativeSource -
+  // they don't flip it to 'mcp'. That's intentional: a
   // user editing the model's list is still editing the MODEL's list
   // (mergeMcpUpdate will reconcile by content match next time the
   // model writes), but a user adding a fresh row stays as
@@ -24182,6 +24277,27 @@ function App() {
         })
       }
       try {
+        // _plans/2026-05-27-todos-mcp-only.md PR-D/PR-E. Read and
+        // consume the catch-up flag set by sdk:result on the prior
+        // turn, and forward the live togglesto the backend so the
+        // injection layer in lib.rs can prepend the appropriate
+        // blocks to the user prompt.
+        const todoStats = getTodoTurnStats(target.uid)
+        const catchUpNow = todoStats.catchUpPending === true
+        todoStats.catchUpPending = false
+        const todosCfgNow = todosSettingsRef.current
+        const todoInjectList =
+          todosCfgNow?.enabled !== false &&
+          todosCfgNow?.injectCurrentList !== false
+        const todoCatchUpReminder =
+          todosCfgNow?.enabled !== false &&
+          todosCfgNow?.missedUsageReminder !== false &&
+          catchUpNow
+        console.info('[glyph todo per-turn inject]', {
+          sessionUid: target.uid,
+          injectCurrentList: todoInjectList,
+          catchUpReminder: todoCatchUpReminder,
+        })
         await invoke('start_session', {
           sessionUid: target.uid,
           prompt: fullPrompt,
@@ -24218,6 +24334,12 @@ function App() {
           // JSONL. Immutable for the session's lifetime — same shape
           // as `accountId` / `github`.
           legacyGlobal: target.legacyGlobal ?? null,
+          // _plans/2026-05-27-todos-mcp-only.md PR-D/PR-E. Per-turn
+          // todo nudge controls. The backend reads its OWN copy of
+          // the mirror (pushed by the React effect below), so the
+          // booleans here are just gates, not the data payload.
+          todoInjectCurrentList: todoInjectList,
+          todoCatchUpReminder: todoCatchUpReminder,
         })
       } catch (e) {
         const msg = String(e)
