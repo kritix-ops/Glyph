@@ -3918,7 +3918,7 @@ function UserBubble({
         )}
         {pending && (
           <div
-            dir="rtl"
+            dir="auto"
             className="text-[11px] font-semibold mb-1 opacity-90 flex items-center gap-1.5"
           >
             <span className="inline-block w-1.5 h-1.5 rounded-full bg-surface-0/80 animate-pulse shrink-0" />
@@ -4303,20 +4303,38 @@ function AssistantMarkdownBodyImpl({
         // bar's querySelector something stable to target.
         mark: ({ children, ...props }) => <mark {...props}>{children}</mark>,
         hr: () => <hr className="my-3 border-default" />,
-        table: ({ children }) => (
-          <div className="my-2 overflow-x-auto">
-            <table className="text-sm border-collapse" dir="ltr">
-              {children}
-            </table>
-          </div>
-        ),
+        table: ({ children }) => {
+          // Block-level Hebrew-bias detection at the table boundary so a
+          // Hebrew-context table flows RTL (column 1 on the right). Cells
+          // below use dir="auto" so each one flips per its own content —
+          // a pure-English file-path cell stays LTR-aligned even inside
+          // an RTL table.
+          const dir = detectDir(extractText(children))
+          console.info('[assistant md bidi]', {
+            where: 'table',
+            dir,
+            sample: extractText(children).slice(0, 50),
+          })
+          return (
+            <div className="my-2 overflow-x-auto">
+              <table className="text-sm border-collapse" dir={dir}>
+                {children}
+              </table>
+            </div>
+          )
+        },
         th: ({ children }) => (
-          <th className="border border-strong px-2 py-1 bg-surface-1 font-semibold text-left">
+          <th
+            dir="auto"
+            className="border border-strong px-2 py-1 bg-surface-1 font-semibold text-start"
+          >
             {children}
           </th>
         ),
         td: ({ children }) => (
-          <td className="border border-strong px-2 py-1">{children}</td>
+          <td dir="auto" className="border border-strong px-2 py-1">
+            {children}
+          </td>
         ),
       }}
     >
@@ -10529,6 +10547,7 @@ function StatusBar({
             <span aria-hidden className="text-fg-3">📁</span>
             <input
               ref={inputRef}
+              dir="auto"
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               onKeyDown={(e) => {

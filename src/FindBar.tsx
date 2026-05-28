@@ -409,7 +409,7 @@ export function FindBar({
               >
                 <span
                   className={`shrink-0 inline-block px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none ${badgeClasses}`}
-                  dir="rtl"
+                  dir="auto"
                 >
                   {badgeLabel}
                 </span>
