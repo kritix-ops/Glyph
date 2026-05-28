@@ -1,6 +1,7 @@
 import {
   Component,
   Suspense,
+  cloneElement,
   lazy,
   memo,
   useCallback,
@@ -868,10 +869,34 @@ export interface PaletteItem {
   // text is the bare command name.
   label: string
   kind: PaletteKind
-  // One-line description sourced from the official command reference for
-  // built-in commands. Empty for user-installed skills / plugins / MCP entries
-  // because their definitions don't ship a description over the init payload.
+  // One-line description. For built-in commands this is sourced from the
+  // hand-maintained `COMMAND_DESCRIPTIONS` map; for skill rows it comes
+  // from the SKILL.md frontmatter scan in glyph_list_installed_skills.
   description?: string
+  // Optional secondary badge rendered to the right of the description.
+  // Today only skill rows set this — values are "user" (a skill at
+  // ~/.claude/skills/<name>) or "plugin:<name>" (a skill provided by an
+  // installed plugin). Bundled skills leave it unset so the palette
+  // stays uncluttered for the common case.
+  source?: string
+}
+
+// _plans/2026-05-28-skills-palette-section.md — mirror of the
+// InstalledSkill struct returned by glyph_list_installed_skills. Kept
+// narrow: the palette only reads name + description + source, and
+// SkillSource on the wire is a tagged union ({"kind":"user"} or
+// {"kind":"plugin","plugin":"vercel"}) — we collapse to a flat source
+// label string in `skillMetadata` so the renderer doesn't have to
+// know the wire shape.
+export interface InstalledSkill {
+  name: string
+  description: string
+  source: { kind: 'user' } | { kind: 'plugin'; plugin: string }
+}
+
+export interface SkillMetadata {
+  description: string
+  source: string
 }
 
 // Metadata for the well-known built-in subagents that ship with Claude Code,
@@ -1376,6 +1401,14 @@ interface ComposerSettings {
   // recognizers in parallel and dedupes — no per-user language pref
   // exists. Field stays so old settings files load without error.
   voiceLanguage?: 'he-IL' | 'en-US'
+  // _plans/2026-05-28-skills-palette-section.md — when true (default),
+  // the palette merges in every skill found by scanning ~/.claude/skills/
+  // and ~/.claude/plugins/. When false, the palette only shows skills
+  // already advertised by the running session's `slash_commands` init
+  // payload — useful for users who want a leaner palette. The
+  // filesystem scan still runs either way so descriptions populate;
+  // only the merge into the global palette inventory is gated.
+  includeInstalledSkills?: boolean
 }
 
 // _plans/2026-05-24-hide-bubbles.md Phase 7. Chat-transcript behavior
@@ -1951,6 +1984,7 @@ const DEFAULT_LAYOUT: LayoutSettings = {
 const DEFAULT_COMPOSER: ComposerSettings = {
   submitOnEnter: true,
   voiceLanguage: 'he-IL',
+  includeInstalledSkills: true,
 }
 
 // _plans/2026-05-24-hide-bubbles.md Phase 7. Defaults picked so a
@@ -3379,6 +3413,52 @@ function extractText(node: ReactNode): string {
   return ''
 }
 
+// Split React children into lines, preserving inline elements (like the
+// rehype-find <mark> highlight). Text nodes are split at "\n"; element
+// nodes whose text contains "\n" are recursively unwrapped — ReactMarkdown
+// wraps fenced code in a single top-level <code className="language-…">,
+// and we want to drop that wrapper so each line gets its own dir/align.
+// Elements without internal newlines (e.g. a <mark> around a search match
+// inside a single line) are kept whole inside the line they appear in.
+// Used by CodeBlockWithCopy so multi-line Hebrew prose inside ```…```
+// blocks renders with per-line Hebrew-bias dir instead of forced LTR.
+// Duplicated in MarkdownReader.tsx (same reason detectDir / extractText
+// are duplicated there — keep in sync).
+function splitChildrenIntoLines(children: ReactNode): ReactNode[][] {
+  const lines: ReactNode[][] = [[]]
+  let keyCounter = 0
+  const visit = (node: ReactNode): void => {
+    if (node == null || typeof node === 'boolean') return
+    if (typeof node === 'string' || typeof node === 'number') {
+      const text = String(node)
+      const parts = text.split('\n')
+      for (let i = 0; i < parts.length; i++) {
+        if (i > 0) lines.push([])
+        if (parts[i].length > 0) lines[lines.length - 1].push(parts[i])
+      }
+      return
+    }
+    if (Array.isArray(node)) {
+      node.forEach(visit)
+      return
+    }
+    if (typeof node === 'object' && 'props' in node) {
+      const elem = node as { props: { children?: ReactNode } }
+      const inner = elem.props.children
+      if (extractText(inner).includes('\n')) {
+        visit(inner)
+      } else {
+        const reactElem = node as ReactElement
+        lines[lines.length - 1].push(
+          cloneElement(reactElem, { key: `cb-line-${keyCounter++}` }),
+        )
+      }
+    }
+  }
+  visit(children)
+  return lines
+}
+
 function basename(path: string): string {
   const parts = path.split(/[\\/]/)
   return parts[parts.length - 1] || path
@@ -3532,7 +3612,10 @@ type PaletteInventory = Pick<
 // dropped, preferring the higher-priority category (commands outrank skills
 // which outrank agents, etc.) so a name that appears in two inventories
 // surfaces only once.
-function buildPaletteItems(inv: PaletteInventory): PaletteItem[] {
+function buildPaletteItems(
+  inv: PaletteInventory,
+  skillMetadata: Record<string, SkillMetadata> = {}
+): PaletteItem[] {
   const seen = new Set<string>()
   const out: PaletteItem[] = []
   const push = (value: string, kind: PaletteKind) => {
@@ -3546,9 +3629,13 @@ function buildPaletteItems(inv: PaletteInventory): PaletteItem[] {
     //   command → hand-maintained COMMAND_DESCRIPTIONS map
     //   agent   → AGENT_INFO map; prefixed with ⚠ when the agent has a caveat
     //             (e.g. Explore is designed for delegation, not direct convo)
-    //   skill / plugin / mcp → no metadata source today (init payload doesn't
-    //             ship descriptions for them)
+    //   skill   → SKILL.md frontmatter scan (_plans/2026-05-28-skills-
+    //             palette-section.md), threaded via `skillMetadata`; bundled
+    //             skills already arrive here as `command` so they pick up the
+    //             COMMAND_DESCRIPTIONS path above and never enter this branch
+    //   plugin / mcp → no metadata source today
     let description: string | undefined
+    let source: string | undefined
     if (kind === 'command') {
       description = COMMAND_DESCRIPTIONS[value]
     } else if (kind === 'agent') {
@@ -3556,8 +3643,14 @@ function buildPaletteItems(inv: PaletteInventory): PaletteItem[] {
       if (info) {
         description = info.caveat ? `⚠ ${info.description}` : info.description
       }
+    } else if (kind === 'skill') {
+      const meta = skillMetadata[value]
+      if (meta) {
+        description = meta.description || undefined
+        source = meta.source || undefined
+      }
     }
-    out.push({ value, label, kind, description })
+    out.push({ value, label, kind, description, source })
   }
   const sorted = (arr: string[]) => [...arr].sort((a, b) => a.localeCompare(b))
   // Always merge the canonical built-in list with the live inventory: the
@@ -4028,6 +4121,23 @@ function CodeBlockWithCopy({ children }: { children: React.ReactNode }) {
   const [failed, setFailed] = useState(false)
   const { t: tr } = useTranslation('chat')
 
+  // Per-line Hebrew-bias dir detection inside the <pre>. The model
+  // routinely emits ```…``` fenced blocks holding Hebrew prose
+  // (shareable messages, copy decks, recipes), not just code. The
+  // previous hardcoded dir="ltr" + textAlign:'left' on the <pre>
+  // pushed every Hebrew line into LTR layout: each sentence overflowed
+  // to the right with its start clipped off-screen and the user had
+  // to horizontally scroll to read it. detectDir is Hebrew-bias (any
+  // Hebrew/Arabic codepoint in a line flips that single line to RTL);
+  // pure-Latin lines (actual JS / Python / shell code) carry no RTL
+  // codepoints and stay LTR-aligned, so a real code block still looks
+  // like a real code block.
+  //
+  // splitChildrenIntoLines preserves inline elements (find-highlight
+  // <mark> spans live inside a single line, so they're kept whole).
+  const rawText = useMemo(() => extractText(children), [children])
+  const lineGroups = useMemo(() => splitChildrenIntoLines(children), [children])
+
   async function handleCopy(e: React.MouseEvent) {
     // Stop the click from bubbling into the chat-area mouse handlers
     // (drag-edge autoscroll, find bar, etc.) which read mousedown on
@@ -4040,7 +4150,7 @@ function CodeBlockWithCopy({ children }: { children: React.ReactNode }) {
     // that shouldn't end up in the clipboard. The children tree is
     // what the model originally emitted, so it's always the right
     // thing to copy.
-    const text = extractText(children)
+    const text = rawText
     if (!text) {
       console.warn('[glyph code-copy] empty text, skipping')
       setFailed(true)
@@ -4134,12 +4244,20 @@ function CodeBlockWithCopy({ children }: { children: React.ReactNode }) {
           <span>{label}</span>
         </button>
       </div>
-      <pre
-        dir="ltr"
-        className="overflow-x-auto p-3 text-[13px] font-mono leading-relaxed text-fg-1"
-        style={{ textAlign: 'left' }}
-      >
-        {children}
+      <pre className="overflow-x-auto p-3 text-[13px] font-mono leading-relaxed text-fg-1">
+        {lineGroups.map((nodes, i) => {
+          const lineDir = detectDir(extractText(nodes))
+          return (
+            <div
+              key={i}
+              dir={lineDir}
+              className="whitespace-pre-wrap break-words"
+              style={{ textAlign: lineDir === 'rtl' ? 'right' : 'left' }}
+            >
+              {nodes.length === 0 ? ' ' : nodes}
+            </div>
+          )
+        })}
       </pre>
     </div>
   )
