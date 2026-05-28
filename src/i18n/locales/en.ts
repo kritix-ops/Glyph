@@ -1148,6 +1148,9 @@ const en: HeResources = {
       submitOnEnter: 'Enter sends the message',
       submitOnEnterHint:
         'When enabled: Enter sends, Shift+Enter newline (like Slack and Claude.ai). When disabled: Shift+Enter sends, Enter newline.',
+      includeInstalledSkills: 'Include installed skills in the slash palette',
+      includeInstalledSkillsHint:
+        'Scans ~/.claude/skills/ and installed plugins so user-installed and plugin skills appear in the slash palette with descriptions. Turn off for a smaller palette — bundled skills always remain.',
       soon: 'Coming soon: auto-direction detection (RTL), paste image as file, file drag-and-drop.',
     },
     // _plans/2026-05-24-hide-bubbles.md Phase 7. Transcript-display

@@ -1181,6 +1181,9 @@ const he = {
       submitOnEnter: 'Enter שולח הודעה',
       submitOnEnterHint:
         'כאשר מופעל: Enter שולח, Shift+Enter שורה חדשה (כמו ב-Slack ו-Claude.ai). כאשר מבוטל: Shift+Enter שולח, Enter שורה חדשה.',
+      includeInstalledSkills: 'הצג skills מותקנים בלוח הפקודות',
+      includeInstalledSkillsHint:
+        'סורק את ~/.claude/skills/ ואת התוספים המותקנים כך ש-skills שהמשתמש התקין ו-skills שמקורם בתוספים יופיעו בלוח הפקודות עם תיאור. כבה לקבלת לוח קצר יותר — skills מובנים תמיד נשארים.',
       soon: 'בקרוב: זיהוי כיוון אוטומטי (RTL), הדבקת תמונה כקובץ, גרירת קבצים.',
     },
     // _plans/2026-05-24-hide-bubbles.md Phase 7. הגדרות התנהגות

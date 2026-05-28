@@ -3644,6 +3644,424 @@ async fn glyph_claude_home(app: tauri::AppHandle) -> Result<String, String> {
     Ok(claude.to_string_lossy().to_string())
 }
 
+// _plans/2026-05-28-skills-palette-section.md — discovery for the
+// slash-command palette. The init payload that claude streams over
+// SDK ships skill *names* but no descriptions, and it misses every
+// user-installed skill on first session boot. We scan the filesystem
+// directly so the palette has descriptions and a "user" vs
+// "plugin:<name>" badge to render. Bundled skills (those shipped
+// inside the claude CLI itself) are NOT scanned here — they don't
+// live under ~/.claude/.
+//
+// Layout (verified 2026-05-28 against a real install):
+//   ~/.claude/skills/<name>/SKILL.md                       user skills
+//   ~/.claude/plugins/installed_plugins.json               plugin manifest
+//   ~/.claude/plugins/cache/<mp>/<plugin>/<ver>/skills/    plugin skills
+//
+// The plugin manifest is authoritative: a plugin may have multiple
+// versions in the cache, and walking the cache directly would
+// surface stale installs.
+//
+// Security (rule 13): read-only filesystem under the user's own
+// ~/.claude. No caller-controlled paths cross the IPC boundary,
+// symlinks at any layer are rejected (no canonicalize anywhere so
+// a symlink farm cannot escape the scoped tree), skill / plugin
+// segment names are validated against a strict charset before
+// being used to construct slash command values, and description
+// strings are stripped of control characters and capped at 200
+// glyphs before being returned to the renderer.
+#[derive(Serialize, Clone)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum SkillSource {
+    User,
+    Plugin { plugin: String },
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct InstalledSkill {
+    // Canonical palette value. For user skills this is the bare
+    // folder name (e.g. "llm-council"). For plugin skills it's
+    // "<plugin>:<skill>" (e.g. "vercel:ai-sdk"). The frontend uses
+    // this as both the dispatched slash command and the dedup key.
+    name: String,
+    description: String,
+    source: SkillSource,
+}
+
+const MAX_SKILL_DESCRIPTION_LEN: usize = 200;
+
+// Tiny YAML frontmatter reader scoped to the SKILL.md format. We
+// pull `name` and `description` only — everything else (priority,
+// nested docs:, sitemap:) is ignored. Handles plain scalars,
+// double-/single-quoted scalars, and folded (`>`) / literal (`|`)
+// block scalars where continuation lines are indented. Anything
+// fancier (anchors, tags, sequences, nested maps) is out of scope:
+// SKILL.md's two fields never use them. Pulling in serde_yaml for
+// two strings would be overkill.
+fn parse_skill_frontmatter(content: &str) -> (Option<String>, Option<String>) {
+    // Strip UTF-8 BOM if present.
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return (None, None);
+    }
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut i = 1usize;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim() == "---" {
+            break;
+        }
+        // Only inspect top-level keys (no leading whitespace). This
+        // is what skips nested `metadata:` children like `priority:`
+        // and `docs:` that some plugin skills carry.
+        let leading_ws = line
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .count();
+        if leading_ws > 0 {
+            i += 1;
+            continue;
+        }
+        let colon = match line.find(':') {
+            Some(idx) => idx,
+            None => {
+                i += 1;
+                continue;
+            }
+        };
+        let key = line[..colon].trim();
+        let rest = line[colon + 1..].trim();
+
+        // Skip every key except the two we care about. Avoids
+        // pulling junk into memory for big SKILL.md files.
+        if key != "name" && key != "description" {
+            i += 1;
+            continue;
+        }
+
+        let (value, consumed) =
+            if rest == ">" || rest == ">-" || rest == "|" || rest == "|-" {
+                // Block scalar: collect continuation lines that are
+                // indented under the key. `>` folds newlines to spaces;
+                // `|` preserves them. First non-indented non-empty line
+                // ends the block.
+                let join = if rest.starts_with('>') { " " } else { "\n" };
+                let mut buf = String::new();
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let cont = lines[j];
+                    if cont.trim() == "---" {
+                        break;
+                    }
+                    let starts_indented =
+                        cont.starts_with(' ') || cont.starts_with('\t');
+                    if !starts_indented && !cont.trim().is_empty() {
+                        break;
+                    }
+                    if !starts_indented && cont.trim().is_empty() {
+                        // Blank line inside a block scalar — preserve
+                        // as a paragraph break for `|`, fold as space
+                        // for `>`. Cheap approximation.
+                        if !buf.is_empty() {
+                            buf.push_str(join);
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    let trimmed = cont.trim_start();
+                    if !buf.is_empty() {
+                        buf.push_str(join);
+                    }
+                    buf.push_str(trimmed);
+                    j += 1;
+                }
+                (buf, j - i)
+            } else {
+                // Plain scalar. Strip matching outer quotes.
+                let v = rest
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| {
+                        rest.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+                    })
+                    .unwrap_or(rest)
+                    .to_string();
+                (v, 1)
+            };
+
+        if key == "name" && name.is_none() {
+            name = Some(value);
+        } else if key == "description" && description.is_none() {
+            description = Some(value);
+        }
+        i += consumed;
+    }
+    (name, description)
+}
+
+fn is_valid_skill_segment(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 {
+        return false;
+    }
+    let mut chars = s.chars();
+    let first = match chars.next() {
+        Some(c) => c,
+        None => return false,
+    };
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn truncate_description(s: &str) -> String {
+    // Strip control characters (except space) and collapse runs of
+    // whitespace into a single space. Mainly defensive: a malformed
+    // SKILL.md with a megabyte description cannot bloat the IPC
+    // payload or the palette row.
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.chars().count() <= MAX_SKILL_DESCRIPTION_LEN {
+        cleaned
+    } else {
+        let truncated: String = cleaned
+            .chars()
+            .take(MAX_SKILL_DESCRIPTION_LEN)
+            .collect();
+        format!("{}…", truncated)
+    }
+}
+
+// Read one skill folder. Returns the validated name (preferring the
+// frontmatter `name` over the folder name when present) and the
+// cleaned description. None means "skip this folder silently" — the
+// caller logs the reason.
+fn read_skill_folder(
+    dir: &std::path::Path,
+) -> Option<(String, String, String)> {
+    // Reject symlinked skill folders. No canonicalize: that would
+    // resolve the symlink and let it escape the scope guard the
+    // caller already enforced.
+    let meta = std::fs::symlink_metadata(dir).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    let skill_md = dir.join("SKILL.md");
+    let skill_meta = std::fs::symlink_metadata(&skill_md).ok()?;
+    if skill_meta.file_type().is_symlink() || !skill_meta.is_file() {
+        return None;
+    }
+    let content = std::fs::read_to_string(&skill_md).ok()?;
+    let (parsed_name, parsed_desc) = parse_skill_frontmatter(&content);
+    let folder_name = dir.file_name()?.to_string_lossy().to_string();
+    let raw_name = parsed_name.unwrap_or_else(|| folder_name.clone());
+    if !is_valid_skill_segment(&raw_name) {
+        return None;
+    }
+    let description = truncate_description(&parsed_desc.unwrap_or_default());
+    Some((raw_name, description, folder_name))
+}
+
+fn scan_user_skills_dir(
+    skills_dir: &std::path::Path,
+    out: &mut Vec<InstalledSkill>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    let read = match std::fs::read_dir(skills_dir) {
+        Ok(r) => r,
+        Err(_) => return,
+    };
+    for entry in read.flatten() {
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let folder_name = entry.file_name().to_string_lossy().to_string();
+        if folder_name.starts_with('.') {
+            continue;
+        }
+        match read_skill_folder(&path) {
+            Some((name, description, _folder)) => {
+                if seen.contains(&name) {
+                    log::warn!(
+                        "[glyph skills scan] duplicate user skill name={} skipped path={:?}",
+                        name,
+                        path
+                    );
+                    continue;
+                }
+                seen.insert(name.clone());
+                out.push(InstalledSkill {
+                    name,
+                    description,
+                    source: SkillSource::User,
+                });
+            }
+            None => {
+                log::warn!(
+                    "[glyph skills scan] could not parse user skill path={:?}",
+                    path
+                );
+            }
+        }
+    }
+}
+
+// Walk the plugin manifest at ~/.claude/plugins/installed_plugins.json
+// and scan each active install's `skills/` subdirectory. Keys in the
+// manifest are "<plugin>@<marketplace>"; we use the segment before `@`
+// as the plugin id (which is also the namespace prefix Anthropic uses
+// for plugin slash commands, e.g. `vercel:deploy`).
+fn scan_plugin_skills_via_manifest(
+    plugins_dir: &std::path::Path,
+    out: &mut Vec<InstalledSkill>,
+    seen: &mut std::collections::HashSet<String>,
+) {
+    let manifest_path = plugins_dir.join("installed_plugins.json");
+    let raw = match std::fs::read_to_string(&manifest_path) {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let manifest: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!(
+                "[glyph skills scan] could not parse plugin manifest at {:?}: {}",
+                manifest_path,
+                e
+            );
+            return;
+        }
+    };
+    let plugins = match manifest.get("plugins").and_then(|v| v.as_object()) {
+        Some(m) => m,
+        None => return,
+    };
+    for (key, entries) in plugins {
+        let plugin_id = key.split('@').next().unwrap_or("").to_string();
+        if !is_valid_skill_segment(&plugin_id) {
+            log::warn!(
+                "[glyph skills scan] invalid plugin id in manifest key={} skipped",
+                key
+            );
+            continue;
+        }
+        let arr = match entries.as_array() {
+            Some(a) => a,
+            None => continue,
+        };
+        for entry in arr {
+            let install_path = match entry.get("installPath").and_then(|v| v.as_str()) {
+                Some(s) => std::path::PathBuf::from(s),
+                None => continue,
+            };
+            let skills_subdir = install_path.join("skills");
+            if !skills_subdir.exists() {
+                continue;
+            }
+            let read = match std::fs::read_dir(&skills_subdir) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            for sub in read.flatten() {
+                let sub_path = sub.path();
+                let sub_type = match sub.file_type() {
+                    Ok(t) => t,
+                    Err(_) => continue,
+                };
+                if !sub_type.is_dir() {
+                    continue;
+                }
+                let folder_name = sub.file_name().to_string_lossy().to_string();
+                if folder_name.starts_with('.') {
+                    continue;
+                }
+                match read_skill_folder(&sub_path) {
+                    Some((bare_name, description, _folder)) => {
+                        let qualified = format!("{}:{}", plugin_id, bare_name);
+                        if seen.contains(&qualified) {
+                            log::warn!(
+                                "[glyph skills scan] duplicate plugin skill name={} skipped",
+                                qualified
+                            );
+                            continue;
+                        }
+                        seen.insert(qualified.clone());
+                        out.push(InstalledSkill {
+                            name: qualified,
+                            description,
+                            source: SkillSource::Plugin {
+                                plugin: plugin_id.clone(),
+                            },
+                        });
+                    }
+                    None => {
+                        log::warn!(
+                            "[glyph skills scan] could not parse plugin skill path={:?}",
+                            sub_path
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn glyph_list_installed_skills(
+    app: tauri::AppHandle,
+) -> Result<Vec<InstalledSkill>, String> {
+    let home = app
+        .path()
+        .home_dir()
+        .map_err(|e| format!("no home dir: {}", e))?;
+    let claude_dir = home.join(".claude");
+    log::info!("[glyph skills scan] start dir={:?}", claude_dir);
+    let mut out: Vec<InstalledSkill> = Vec::new();
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    // ~/.claude/ may not exist on a fresh machine that has never run
+    // claude. Treat that as "empty result", not a hard error — the
+    // palette should still work with bundled skills only.
+    if claude_dir.exists() {
+        scan_user_skills_dir(&claude_dir.join("skills"), &mut out, &mut seen);
+        scan_plugin_skills_via_manifest(
+            &claude_dir.join("plugins"),
+            &mut out,
+            &mut seen,
+        );
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    let user_count = out
+        .iter()
+        .filter(|s| matches!(s.source, SkillSource::User))
+        .count();
+    let plugin_count = out
+        .iter()
+        .filter(|s| matches!(s.source, SkillSource::Plugin { .. }))
+        .count();
+    log::info!(
+        "[glyph skills scan] done user={} plugin={} total={}",
+        user_count,
+        plugin_count,
+        out.len()
+    );
+    Ok(out)
+}
+
 // Open a remote URL in the user's default browser. Used by the
 // external-shortcut slash commands (/upgrade, /privacy-settings, /desktop,
 // /mobile, etc.) — these are pure navigation actions that delegate to the
@@ -8666,6 +9084,11 @@ pub fn run() {
             glyph_git_checkout,
             glyph_open_url,
             glyph_claude_home,
+            // _plans/2026-05-28-skills-palette-section.md — read-only
+            // scan of ~/.claude/skills + the plugin manifest so the
+            // palette can show descriptions and a source badge per
+            // skill row.
+            glyph_list_installed_skills,
             glyph_list_claude_sessions,
             glyph_spawn_session_window,
             glyph_take_pending_session,

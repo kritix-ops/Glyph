@@ -83,6 +83,12 @@ export interface LayoutSettingsShape {
 }
 export interface ComposerSettingsShape {
   submitOnEnter: boolean
+  // _plans/2026-05-28-skills-palette-section.md — when true, the
+  // slash-command palette includes every skill found under
+  // ~/.claude/skills/ and the installed plugin manifest. Optional so
+  // older saved settings files load forward and pick up the default
+  // (true) via the deep-merge in App.tsx's load effect.
+  includeInstalledSkills?: boolean
 }
 // PR-3 shapes - kept narrow to match the App-side types without
 // importing from App.tsx.
@@ -2207,6 +2213,32 @@ function ComposerSection({ settings, onPatch, defaultComposer }: ComposerSection
             checked={current.submitOnEnter}
             onChange={(v) => patchComposer({ submitOnEnter: v })}
             label={current.submitOnEnter ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        {/* _plans/2026-05-28-skills-palette-section.md — show / hide
+            user-installed and plugin skills in the slash-command palette. */}
+        <SettingRow
+          label={t('composerSection.includeInstalledSkills')}
+          hint={t('composerSection.includeInstalledSkillsHint')}
+          resetDisabled={
+            (current.includeInstalledSkills ?? true) ===
+            (defaultComposer.includeInstalledSkills ?? true)
+          }
+          onReset={() =>
+            patchComposer({
+              includeInstalledSkills:
+                defaultComposer.includeInstalledSkills ?? true,
+            })
+          }
+        >
+          <ToggleSwitch
+            checked={current.includeInstalledSkills ?? true}
+            onChange={(v) => patchComposer({ includeInstalledSkills: v })}
+            label={
+              (current.includeInstalledSkills ?? true)
+                ? t('common.enabled')
+                : t('common.disabled')
+            }
           />
         </SettingRow>
       </div>

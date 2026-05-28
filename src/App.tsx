@@ -13285,6 +13285,16 @@ function SlashPalette({ items, selectedIndex, onSelect, onHover }: SlashPaletteP
                   {item.description}
                 </span>
               )}
+              {item.source && (
+                // _plans/2026-05-28-skills-palette-section.md — source
+                // badge for skill rows. Renders as a small muted pill
+                // ("user" or "plugin:vercel") so the user knows where
+                // a skill came from at a glance. Bundled skills (which
+                // arrive via the `command` kind) never set this.
+                <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-surface-1 text-fg-3 shrink-0">
+                  {item.source}
+                </span>
+              )}
               {item.value !== item.label && (
                 <span className="ml-auto text-[11px] text-fg-3 font-mono shrink-0">
                   {item.value}
@@ -19557,6 +19567,53 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cwd, (active?.addedDirs ?? []).join('|')])
 
+  // _plans/2026-05-28-skills-palette-section.md — read-only scan of
+  // ~/.claude/skills + the plugin manifest. Runs once at mount. The
+  // scan is machine-global (skills don't vary per Glyph account; per
+  // lib.rs comments at line ~4344, CLAUDE_CONFIG_DIR only relocates
+  // .credentials.json, not skills/), so we don't re-fetch per session.
+  // The toggle in Settings → Composer gates the *merge* into the
+  // palette, NOT the scan itself — `skillMetadata` stays populated
+  // either way so any skill name that does arrive via the session
+  // init payload still gets its description and badge.
+  const [installedSkills, setInstalledSkills] = useState<InstalledSkill[]>([])
+  useEffect(() => {
+    let cancelled = false
+    void invoke<InstalledSkill[]>('glyph_list_installed_skills')
+      .then((list) => {
+        if (cancelled) return
+        console.info('[glyph skills scan] received', {
+          count: list.length,
+          user: list.filter((s) => s.source.kind === 'user').length,
+          plugin: list.filter((s) => s.source.kind === 'plugin').length,
+        })
+        setInstalledSkills(list)
+      })
+      .catch((err) => {
+        // ~/.claude/ missing or unreadable is not fatal: the palette
+        // still works with bundled + init-payload skills. Log the
+        // failure so a user reporting "my skills don't show up" has
+        // something to point at.
+        console.warn('[glyph skills scan] failed', err)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
+  // Derive the lookup map the palette renderer reads. Source kind is
+  // collapsed to a flat label string ("user" or "plugin:<name>") so
+  // the renderer doesn't have to know the wire shape.
+  const skillMetadata = useMemo<Record<string, SkillMetadata>>(() => {
+    const out: Record<string, SkillMetadata> = {}
+    for (const s of installedSkills) {
+      const label =
+        s.source.kind === 'plugin' ? `plugin:${s.source.plugin}` : 'user'
+      out[s.name] = { description: s.description, source: label }
+    }
+    return out
+  }, [installedSkills])
+
   // Claude's slash-command / skill / agent / plugin / MCP inventory is an
   // install-wide property, not a per-session one - every tab in the same app
   // talks to the same `claude` binary with the same set of registered things.
@@ -19565,6 +19622,17 @@ function App() {
   // palette for every other tab, including brand-new tabs that haven't yet
   // sent their first message. The active session is preferred so its own live
   // data wins if it diverges (rare), with other sessions as fallback.
+  //
+  // _plans/2026-05-28-skills-palette-section.md: the `skills` slot is then
+  // augmented with the filesystem-scanned names so user-installed skills
+  // appear in the palette on first launch even before any session has
+  // streamed its init message. The merge respects the Composer setting —
+  // when `includeInstalledSkills` is false, only the per-session init list
+  // is used.
+  const includeInstalledSkills =
+    glyphSettings.composer?.includeInstalledSkills ??
+    DEFAULT_COMPOSER.includeInstalledSkills ??
+    true
   const globalInventory = useMemo<PaletteInventory>(() => {
     const sources = active
       ? [active, ...sessions.filter((s) => s.uid !== active.uid)]
@@ -19576,21 +19644,26 @@ function App() {
       }
       return []
     }
+    const sessionSkills = pickFirst('skills')
+    const skills = includeInstalledSkills
+      ? Array.from(new Set([...sessionSkills, ...installedSkills.map((s) => s.name)]))
+      : sessionSkills
     return {
       slashCommands: pickFirst('slashCommands'),
-      skills: pickFirst('skills'),
+      skills,
       agents: pickFirst('agents'),
       plugins: pickFirst('plugins'),
       mcpServers: pickFirst('mcpServers'),
     }
-  }, [active, sessions])
+  }, [active, sessions, installedSkills, includeInstalledSkills])
 
   // Stable palette items for the `/` typeahead. Recomputed only when the
-  // aggregated inventory changes; unrelated re-renders (queue churn, streaming,
-  // etc.) don't shuffle palette identity and bust the Composer's filter memo.
+  // aggregated inventory or the skill-description map changes; unrelated
+  // re-renders (queue churn, streaming, etc.) don't shuffle palette identity
+  // and bust the Composer's filter memo.
   const paletteItems = useMemo(
-    () => buildPaletteItems(globalInventory),
-    [globalInventory]
+    () => buildPaletteItems(globalInventory, skillMetadata),
+    [globalInventory, skillMetadata]
   )
 
   useEffect(() => {
