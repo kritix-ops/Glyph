@@ -216,11 +216,9 @@ pub enum ProbeVerdict {
 }
 
 impl ProbeVerdict {
-    /// The CLI version this verdict was probed against. Wired into the
-    /// drift detector + probe-cache invalidation in the follow-up
-    /// `cli_probe` module commit; suppressed here so the intermediate
-    /// build stays warning-free.
-    #[allow(dead_code)]
+    /// The CLI version this verdict was probed against. Used by
+    /// `cli_probe::cache_is_fresh` to invalidate stale verdicts and by
+    /// the drift detector to display which version Glyph last verified.
     pub fn cli_version(&self) -> &str {
         match self {
             ProbeVerdict::Pass { cli_version, .. } => cli_version,

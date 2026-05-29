@@ -5,6 +5,11 @@
 mod boot;
 mod boot_manifest;
 mod changelog_probe;
+// Phase 2 of _plans/2026-05-29-cli-version-handling.md: runtime
+// capability probe + on-disk verdict cache. Wired into the startup
+// preflight task below and exposed to Settings -> Claude Coverage via
+// `glyph_recheck_cli_probe`.
+mod cli_probe;
 // Per-account Claude Code config editor: Permissions, apiKeyHelper,
 // (PR 2: Hooks). User-level Skills + Agents land in PR 3. See
 // _plans/2026-05-25-claude-code-config-ui.md.
@@ -8879,24 +8884,45 @@ pub fn run() {
                         let mut slot = info.0.lock().unwrap();
                         *slot = Some(version.clone());
                     }
-                    // Phase 2: log the compat verdict using the new
-                    // floor + (currently absent) probe verdict. The probe
-                    // module will overwrite the verdict after it runs,
-                    // and a follow-up commit re-logs the post-probe status.
+                    // Phase 2: log the pre-probe compat verdict, then
+                    // run the runtime capability probe to populate
+                    // (or refresh) the on-disk + in-memory ProbeVerdict.
                     let probe_state: tauri::State<ClaudeProbeVerdict> =
                         preflight_handle.state();
-                    let probe = {
+                    let probe_before = {
                         let slot = probe_state.0.lock().unwrap();
                         slot.clone()
                     };
-                    let status =
-                        harness::compat_status(Some(version), probe.as_ref());
+                    let status_before = harness::compat_status(
+                        Some(version),
+                        probe_before.as_ref(),
+                    );
                     log::info!(
-                        "[cli compat] installed={} floor={} tested_against={} status={:?}",
+                        "[cli compat] pre-probe installed={} floor={} tested_against={} status={:?}",
                         version,
                         harness::GLYPH_KNOWN_GOOD_MIN_CLAUDE_VERSION,
                         harness::GLYPH_TESTED_AGAINST_CLAUDE_VERSION,
-                        status
+                        status_before
+                    );
+
+                    cli_probe::run_startup_probe(
+                        preflight_handle.clone(),
+                        version.clone(),
+                    )
+                    .await;
+
+                    let probe_after = {
+                        let slot = probe_state.0.lock().unwrap();
+                        slot.clone()
+                    };
+                    let status_after = harness::compat_status(
+                        Some(version),
+                        probe_after.as_ref(),
+                    );
+                    log::info!(
+                        "[cli compat] post-probe installed={} status={:?}",
+                        version,
+                        status_after
                     );
                 }
             });
@@ -9019,6 +9045,11 @@ pub fn run() {
             // Phase 5 (_plans/2026-05-21-phase5-safety-nets.md): version
             // info for the Settings row + mismatch notice.
             glyph_get_claude_version,
+            // Phase 2 of _plans/2026-05-29-cli-version-handling.md:
+            // manual re-run of the runtime capability probe from
+            // Settings -> Claude Coverage. Auto-run at startup also
+            // hits cli_probe via the preflight task.
+            cli_probe::glyph_recheck_cli_probe,
             // Phase 6b (_plans/2026-05-21-phase6b-image-vision-input.md):
             // image encoder preview so the frontend can verify a file
             // will go through as vision before hitting Send.
