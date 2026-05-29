@@ -1930,6 +1930,8 @@ const DEFAULT_STATUS_BAR: StatusBarConfig = {
 // drawing a garbage percentage off a guessed denominator.
 const MODEL_CONTEXT_WINDOW: Record<string, number> = {
   opus: 200_000,
+  'claude-opus-4-8': 200_000,
+  'claude-opus-4-8[1m]': 1_000_000,
   'claude-opus-4-7': 200_000,
   'claude-opus-4-7[1m]': 1_000_000,
   sonnet: 200_000,
@@ -3683,6 +3685,8 @@ function modelChoices(): Array<{ value: string; label: string }> {
   return [
     { value: '', label: i18n.t('chat:toolbar.modelDefault') },
     { value: 'opus', label: 'Opus' },
+    { value: 'claude-opus-4-8', label: 'Opus 4.8' },
+    { value: 'claude-opus-4-8[1m]', label: 'Opus 4.8 · 1M context' },
     { value: 'claude-opus-4-7', label: 'Opus 4.7' },
     { value: 'claude-opus-4-7[1m]', label: 'Opus 4.7 · 1M context' },
     { value: 'sonnet', label: 'Sonnet' },
