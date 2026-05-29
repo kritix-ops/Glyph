@@ -842,9 +842,17 @@ const en: HeResources = {
         'The Claude CLI updates itself automatically. To force an update right now, run this command in a terminal:',
       manualUpdateCopy: 'Copy',
       manualUpdateCopied: 'Copied',
+      runProbe: 'Run compatibility check',
+      runProbeRunning: 'Checking…',
+      reportProbeFailure: 'Report',
+      dismissProbeFailure: 'Continue anyway',
+      probeDismissedHint: 'dismissed for this CLI version',
       versionMismatchWarn: 'Warn on CLI compatibility issues',
       versionMismatchWarnHint:
         'Shows a notice in the first session after launch when the installed Claude CLI is below the minimum supported version, the runtime probe detected a contract break, or the version could not be determined. Fires at most once per Glyph launch.',
+      probeCompatEnabled: 'Run compatibility check on each new CLI version',
+      probeCompatEnabledHint:
+        'Spawns a short `claude --print` session at startup whenever the installed CLI version differs from the last verified one, then validates that the system/init event still carries every field Glyph relies on. Costs one tiny Claude API turn per CLI version change (sub-cent). Off skips the subprocess but the floor check still runs.',
       loadUserMemory: 'Load global CLAUDE.md',
       loadUserMemoryHint:
         "Reads ~/.claude/CLAUDE.md (plus @-imports and any *.md files inside ~/.claude/rules/) and prepends the merged text to every Claude spawn's system prompt. On by default — matches the behavior of the terminal CLI. Turn off if you want Glyph sessions to ignore your personal global rules. Restart Glyph for the change to take effect.",

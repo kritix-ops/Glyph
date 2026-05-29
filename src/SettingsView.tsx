@@ -46,6 +46,46 @@ import {
   resolveThemeLabel,
 } from './themes/registry'
 
+// Phase 2 follow-up of _plans/2026-05-29-cli-version-handling.md.
+// Hardcoded repo slug for the probe-failure report URL. Matches the
+// Rust-side `GLYPH_REPO_SLUG` constant used by `build_crash_report_issue_url`
+// (lib.rs). Kept here as a module-level const so the helper below stays
+// pure (no IPC trip for a URL the renderer can build itself).
+const GLYPH_PROBE_REPORT_REPO_SLUG = 'kritix-ops/Glyph'
+
+// Build a pre-filled GitHub issue URL the user can review and submit.
+// Body includes everything Phase 2 captures about the probe failure so
+// the maintainer has full context without follow-up questions. No PII
+// is included; the user reviews in their browser before submitting.
+function buildProbeFailureReportUrl(
+  info: SettingsClaudeVersionInfo
+): string {
+  const installed = info.installed ?? '(unknown)'
+  const detail = info.probeDetail ?? '(no detail)'
+  const title = `cli probe failed against claude ${installed}`
+  const body = [
+    '**Probe verdict**',
+    '',
+    `- Installed CLI: \`${installed}\``,
+    `- Glyph minimum supported: \`${info.floor}\``,
+    `- Glyph verified against: \`${info.testedAgainst}\``,
+    `- Probe detail: \`${detail}\``,
+    '',
+    '**Steps to reproduce**',
+    '',
+    `1. Update Claude CLI to \`${installed}\``,
+    '2. Open Glyph',
+    '3. Coverage panel reports `probeFailed` with the above detail',
+    '',
+    '(Auto-generated from Settings → Claude Coverage → Report.)',
+  ].join('\n')
+  return (
+    `https://github.com/${GLYPH_PROBE_REPORT_REPO_SLUG}/issues/new` +
+    `?labels=cli-incompat&title=${encodeURIComponent(title)}` +
+    `&body=${encodeURIComponent(body)}`
+  )
+}
+
 // _plans/2026-05-23-github-management.md Phase C: self-contained
 // section that owns its account list + sign-in modal. No prop wiring
 // needed - the section talks to the backend directly via Tauri commands.
@@ -287,6 +327,9 @@ export interface HarnessSettingsShape {
   // _plans/2026-05-24-fork-session-handoff.md Phase 6. Fork (briefing)
   // tunables. Mirrors HarnessForkSettings on the App side.
   fork?: HarnessForkSettingsShape
+  // Phase 2 of _plans/2026-05-29-cli-version-handling.md. Runtime
+  // capability probe gating + per-version probe-failure dismissal.
+  probeCompat?: HarnessProbeCompatShape
 }
 
 export interface HarnessForkSettingsShape {
@@ -319,6 +362,17 @@ export interface HarnessRateLimitShape {
 // from App.tsx). Default warn=true; user can suppress.
 export interface HarnessVersionMismatchShape {
   warn?: boolean
+}
+
+// Phase 2 of _plans/2026-05-29-cli-version-handling.md. `enabled`
+// (default ON via `!== false`) gates the runtime capability probe at
+// startup. `dismissedFor` records the CLI version the user clicked
+// "Continue anyway" against; while installed === dismissedFor, the
+// probeFailed banner is hidden. Cleared automatically when the
+// installed CLI version changes.
+export interface HarnessProbeCompatShape {
+  enabled?: boolean
+  dismissedFor?: string
 }
 
 // Phase 5 + Phase 2 of _plans/2026-05-29-cli-version-handling.md: claude
@@ -3757,6 +3811,12 @@ function ClaudeCoverageSection({
   // Phase 5: same default-on pattern for the version-mismatch warning.
   const versionMismatchWarn =
     settings.harness?.versionMismatch?.warn !== false
+  // Items 1-3 follow-up: runtime probe gate + per-version dismissal.
+  // Both default-on / not-dismissed; only explicit user action sets
+  // them to false / non-null.
+  const probeCompatEnabled =
+    settings.harness?.probeCompat?.enabled !== false
+  const probeDismissedFor = settings.harness?.probeCompat?.dismissedFor
 
   // Phase 5 final fix (2026-05-21): the App-level claudeVersionInfo
   // hydration kept getting stuck on "Loading…" across restarts because
@@ -3772,6 +3832,39 @@ function ClaudeCoverageSection({
   // Phase 2: ephemeral "copied" feedback for the manual-update
   // `claude update` copy-button. Resets after 2s.
   const [manualUpdateCopied, setManualUpdateCopied] = useState(false)
+  // Items 1-3 follow-up: manual "Run check" button state. Disabled
+  // + label flips to "Running…" while the probe runs. Errors surface
+  // as a small inline message under the button.
+  const [probeRechecking, setProbeRechecking] = useState(false)
+  const [probeRecheckError, setProbeRecheckError] = useState<string | null>(
+    null
+  )
+  const runProbeRecheck = useCallback(async () => {
+    if (probeRechecking) return
+    console.info('[cli compat] manual recheck dispatched from settings')
+    setProbeRechecking(true)
+    setProbeRecheckError(null)
+    try {
+      await invoke('glyph_recheck_cli_probe')
+      // The backend command writes the verdict into Tauri state, but
+      // glyph_get_claude_version reads from the same Mutex, so we have
+      // to re-invoke it to pick up the new value. Single round-trip.
+      const info = await invoke<SettingsClaudeVersionInfo>(
+        'glyph_get_claude_version'
+      )
+      setLocalVersion(info)
+      console.info('[cli compat] manual recheck completed', {
+        status: info.status,
+        probeDetail: info.probeDetail,
+      })
+    } catch (e) {
+      const msg = typeof e === 'string' ? e : String(e)
+      console.warn('[cli compat] manual recheck failed', { error: msg })
+      setProbeRecheckError(msg)
+    } finally {
+      setProbeRechecking(false)
+    }
+  }, [probeRechecking])
   useEffect(() => {
     console.info('[settings claude-coverage] mounted — fetching version')
     let cancelled = false
@@ -3977,55 +4070,152 @@ function ClaudeCoverageSection({
           {t('claudeCoverageSection.versionHeading')}
         </h3>
         {claudeVersionInfo ? (
-          <div
-            className={
-              'rounded-lg border px-3 py-2.5 flex items-start gap-3 ' +
-              versionStatusStyles[claudeVersionInfo.status].pillBg
-            }
-          >
-            <span
-              aria-hidden
-              className={
-                'w-2 h-2 rounded-full shrink-0 mt-1.5 ' +
-                versionStatusStyles[claudeVersionInfo.status].iconBg
-              }
-            />
-            <div className="flex-1 min-w-0 text-[12.5px] leading-snug space-y-0.5">
-              <div className={versionStatusStyles[claudeVersionInfo.status].pillText}>
-                {versionStatusLabel(claudeVersionInfo.status)}
-              </div>
-              <div className="text-fg-2 font-mono" dir="ltr">
-                {t('claudeCoverageSection.versionInstalled')}:{' '}
-                {claudeVersionInfo.installed ??
-                  t('claudeCoverageSection.versionUnknown')}
-                {' · '}
-                {t('claudeCoverageSection.versionFloor')}:{' '}
-                {claudeVersionInfo.floor}
-                {' · '}
-                {t('claudeCoverageSection.versionTestedAgainst')}:{' '}
-                {claudeVersionInfo.testedAgainst}
-              </div>
-              {/* Phase 2: surface the probe's missing-field detail directly
-                  in the pill so the user can paste it into a bug report
-                  without leaving Settings. Only present on probeFailed. */}
-              {claudeVersionInfo.status === 'probeFailed' &&
-                claudeVersionInfo.probeDetail && (
+          (() => {
+            // Items 1-3 follow-up: while the user has "Continue anyway"
+            // dismissed the probeFailed verdict for the currently
+            // installed version, render the pill as if it were Healthy.
+            // The original probeFailed verdict is still in
+            // claudeVersionInfo.status; isDismissed is the gate.
+            const isDismissed =
+              claudeVersionInfo.status === 'probeFailed' &&
+              probeDismissedFor != null &&
+              probeDismissedFor === claudeVersionInfo.installed
+            const effectiveStatus: SettingsClaudeVersionStatus = isDismissed
+              ? 'healthy'
+              : claudeVersionInfo.status
+            return (
+              <div
+                className={
+                  'rounded-lg border px-3 py-2.5 flex items-start gap-3 ' +
+                  versionStatusStyles[effectiveStatus].pillBg
+                }
+              >
+                <span
+                  aria-hidden
+                  className={
+                    'w-2 h-2 rounded-full shrink-0 mt-1.5 ' +
+                    versionStatusStyles[effectiveStatus].iconBg
+                  }
+                />
+                <div className="flex-1 min-w-0 text-[12.5px] leading-snug space-y-0.5">
                   <div
-                    className={
-                      'pt-1 font-mono ' +
-                      versionStatusStyles[claudeVersionInfo.status].pillText
-                    }
-                    dir="ltr"
+                    className={versionStatusStyles[effectiveStatus].pillText}
                   >
-                    {t('claudeCoverageSection.probeFailedDetail')}:{' '}
-                    {claudeVersionInfo.probeDetail}
+                    {versionStatusLabel(effectiveStatus)}
+                    {isDismissed && (
+                      <span className="opacity-70 font-normal">
+                        {' · '}
+                        {t('claudeCoverageSection.probeDismissedHint')}
+                      </span>
+                    )}
                   </div>
-                )}
-            </div>
-          </div>
+                  <div className="text-fg-2 font-mono" dir="ltr">
+                    {t('claudeCoverageSection.versionInstalled')}:{' '}
+                    {claudeVersionInfo.installed ??
+                      t('claudeCoverageSection.versionUnknown')}
+                    {' · '}
+                    {t('claudeCoverageSection.versionFloor')}:{' '}
+                    {claudeVersionInfo.floor}
+                    {' · '}
+                    {t('claudeCoverageSection.versionTestedAgainst')}:{' '}
+                    {claudeVersionInfo.testedAgainst}
+                  </div>
+                  {/* Phase 2: surface the probe's missing-field detail
+                      directly in the pill. Hidden while dismissed; the
+                      user already acknowledged this specific verdict. */}
+                  {!isDismissed &&
+                    claudeVersionInfo.status === 'probeFailed' &&
+                    claudeVersionInfo.probeDetail && (
+                      <div
+                        className={
+                          'pt-1 font-mono ' +
+                          versionStatusStyles[effectiveStatus].pillText
+                        }
+                        dir="ltr"
+                      >
+                        {t('claudeCoverageSection.probeFailedDetail')}:{' '}
+                        {claudeVersionInfo.probeDetail}
+                      </div>
+                    )}
+                  {/* Items 1-3 follow-up: when a real probeFailed verdict
+                      is live (not dismissed), surface two actions inline:
+                      Report (opens a pre-filled GitHub issue) and
+                      Continue anyway (writes dismissedFor=installed and
+                      flips the pill to Healthy for this version). */}
+                  {!isDismissed &&
+                    claudeVersionInfo.status === 'probeFailed' && (
+                      <div className="pt-2 flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const url =
+                              buildProbeFailureReportUrl(claudeVersionInfo)
+                            console.info('[cli compat] open report draft', {
+                              urlLen: url.length,
+                            })
+                            void openUrl(url)
+                          }}
+                          className="text-[12px] px-2.5 py-1 rounded-md bg-fg-1 text-white hover:opacity-90"
+                        >
+                          {t('claudeCoverageSection.reportProbeFailure')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const installed = claudeVersionInfo.installed
+                            if (installed == null) return
+                            console.info(
+                              '[cli compat] dismiss probeFailure for installed version',
+                              { installed }
+                            )
+                            onPatch({
+                              harness: {
+                                ...(settings.harness ?? {}),
+                                probeCompat: {
+                                  ...(settings.harness?.probeCompat ?? {}),
+                                  dismissedFor: installed,
+                                },
+                              },
+                            })
+                          }}
+                          className="text-[12px] px-2.5 py-1 rounded-md border border-strong bg-surface-0 text-fg-1 hover:bg-surface-1"
+                        >
+                          {t('claudeCoverageSection.dismissProbeFailure')}
+                        </button>
+                      </div>
+                    )}
+                </div>
+              </div>
+            )
+          })()
         ) : (
           <p className="text-xs text-fg-3">{t('common.loading')}</p>
         )}
+        {/* Items 1-3 follow-up: manual probe re-run trigger. Calls the
+            backend command directly (bypassing the cache-freshness gate
+            startup flow uses), refreshes the local version info, and
+            surfaces any error inline. Auto-probe still runs on launch
+            when the CLI version changes; this button is for the rare
+            "I want to verify right now" flow. */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={probeRechecking}
+            onClick={() => {
+              void runProbeRecheck()
+            }}
+            className="text-[12px] px-2.5 py-1 rounded-md border border-strong bg-surface-0 text-fg-1 hover:bg-surface-1 disabled:opacity-50"
+          >
+            {probeRechecking
+              ? t('claudeCoverageSection.runProbeRunning')
+              : t('claudeCoverageSection.runProbe')}
+          </button>
+          {probeRecheckError && (
+            <span className="text-[12px] text-red-700" dir="ltr">
+              {probeRecheckError}
+            </span>
+          )}
+        </div>
         {/* Phase 2: manual-update affordance. The CLI auto-updates itself in
             the background, so this is rarely needed. When a user wants
             to force an update right now (e.g. to clear a probeFailed
@@ -4092,6 +4282,39 @@ function ClaudeCoverageSection({
             }}
             label={
               versionMismatchWarn
+                ? t('common.enabled')
+                : t('common.disabled')
+            }
+          />
+        </SettingRow>
+        {/* Items 1-3 follow-up: gate the runtime capability probe. When
+            disabled, the cache is still hydrated at startup but no new
+            subprocess fires when the CLI version changes; status falls
+            back to Healthy. Manual "Run check" button above ignores
+            this gate by design. */}
+        <SettingRow
+          label={t('claudeCoverageSection.probeCompatEnabled')}
+          hint={t('claudeCoverageSection.probeCompatEnabledHint')}
+        >
+          <ToggleSwitch
+            checked={probeCompatEnabled}
+            onChange={(next) => {
+              console.info(
+                '[settings claude-coverage] toggle probeCompat.enabled',
+                { next }
+              )
+              onPatch({
+                harness: {
+                  ...(settings.harness ?? {}),
+                  probeCompat: {
+                    ...(settings.harness?.probeCompat ?? {}),
+                    enabled: next,
+                  },
+                },
+              })
+            }}
+            label={
+              probeCompatEnabled
                 ? t('common.enabled')
                 : t('common.disabled')
             }

@@ -340,10 +340,36 @@ pub fn cache_is_fresh(cached: &ProbeVerdict, installed: &str) -> bool {
     cached.cli_version().trim() == installed.trim()
 }
 
+/// Read the persisted setting that gates the startup probe. Defaults
+/// to `true` (probe runs) when the settings file is absent, unreadable,
+/// or doesn't carry the key. Conservative: a missing setting must NOT
+/// silently disable the safety net.
+///
+/// Manual re-checks via `glyph_recheck_cli_probe` ignore this gate by
+/// design; the user explicitly clicking a button is consent enough.
+fn probe_enabled_in_settings() -> bool {
+    let Some(settings) = crate::boot_manifest::read_settings_value() else {
+        return true;
+    };
+    settings
+        .get("harness")
+        .and_then(|h| h.get("probeCompat"))
+        .and_then(|p| p.get("enabled"))
+        .and_then(|e| e.as_bool())
+        .unwrap_or(true)
+}
+
 /// Run the startup probe flow: hydrate the cache, decide whether to
 /// re-probe, do it if needed, persist the verdict, and update the
 /// shared state. Called from the existing preflight task in lib.rs
 /// after the installed version has been captured.
+///
+/// The user-facing setting `harness.probeCompat.enabled` (default ON)
+/// gates the subprocess spawn. When disabled, the cache is still
+/// hydrated so a previously-Verified verdict carries over across
+/// launches, but the live probe never runs and a missing/stale cache
+/// leaves the verdict empty (status falls back to Healthy: above-floor,
+/// no probe verdict).
 pub async fn run_startup_probe(app: AppHandle, installed_version: String) {
     let cached = read_cache(&app).await;
     if let Some(ref v) = cached {
@@ -365,6 +391,13 @@ pub async fn run_startup_probe(app: AppHandle, installed_version: String) {
             "[cli probe] startup probe (no cache) installed_version={}",
             installed_version
         );
+    }
+
+    if !probe_enabled_in_settings() {
+        log::info!(
+            "[cli probe] startup skip (disabled by harness.probeCompat.enabled=false)"
+        );
+        return;
     }
 
     let verdict = probe_cli_compat(&installed_version).await;

@@ -1801,6 +1801,9 @@ interface HarnessSettings {
   // the Fork (briefing) action on /resume picker rows. All fields
   // optional; handlers fall back to baked-in defaults when missing.
   fork?: HarnessForkSettings
+  // Phase 2 of _plans/2026-05-29-cli-version-handling.md. Runtime
+  // capability probe gating + per-version probe-failure dismissal.
+  probeCompat?: HarnessProbeCompatSettings
 }
 
 interface HarnessForkSettings {
@@ -1857,6 +1860,18 @@ interface LintingSettings {
 // toggle in Settings → Claude Coverage.
 interface HarnessVersionMismatchSettings {
   warn?: boolean
+}
+
+// Phase 2 of _plans/2026-05-29-cli-version-handling.md. Controls the
+// runtime capability probe: `enabled` (default true via `!== false`)
+// gates whether the probe subprocess fires when the installed CLI
+// version differs from the cached verdict. `dismissedFor` records the
+// CLI version string the user has clicked "Continue anyway" against;
+// while installed === dismissedFor, the probeFailed banner stays
+// hidden. Cleared automatically the moment the CLI version changes.
+interface HarnessProbeCompatSettings {
+  enabled?: boolean
+  dismissedFor?: string
 }
 
 // Wire shape returned by glyph_get_claude_version. Mirrors the Rust
@@ -20756,16 +20771,36 @@ function App() {
       // the user actually needs to take action (CLI is below floor, the
       // probe detected a contract break, or the version could not be
       // determined).
+      //
+      // Items 1-3 follow-up (2026-05-29): respect the user's
+      // "Continue anyway" decision. When dismissedFor === installed,
+      // suppress a probeFailed notice (the user already acknowledged
+      // this specific version). The dismissal auto-clears the moment
+      // the installed version changes.
+      const dismissedFor =
+        glyphSettingsRef.current?.harness?.probeCompat?.dismissedFor
+      const probeFailureDismissed =
+        info != null &&
+        info.status === 'probeFailed' &&
+        dismissedFor != null &&
+        dismissedFor === info.installed
       const isActionable =
         info != null &&
+        !probeFailureDismissed &&
         (info.status === 'tooOld' ||
           info.status === 'probeFailed' ||
           info.status === 'unknown')
       if (!info || !warnOn || !isActionable) {
         if (info && !isActionable) {
           console.info('[cli compat notice] suppressed', {
-            reason: warnOn ? 'status-not-actionable' : 'warn-off',
+            reason: !warnOn
+              ? 'warn-off'
+              : probeFailureDismissed
+              ? 'probe-failure-dismissed-for-version'
+              : 'status-not-actionable',
             status: info?.status,
+            installed: info?.installed,
+            dismissedFor: dismissedFor ?? null,
           })
         }
         return

@@ -886,9 +886,17 @@ const he = {
         'Claude CLI מעדכן את עצמו אוטומטית. כדי לכפות עדכון עכשיו, הפעל את הפקודה הבאה בטרמינל:',
       manualUpdateCopy: 'העתק',
       manualUpdateCopied: 'הועתק',
+      runProbe: 'הפעל בדיקת תאימות',
+      runProbeRunning: 'בודק…',
+      reportProbeFailure: 'דווח',
+      dismissProbeFailure: 'המשך בכל זאת',
+      probeDismissedHint: 'נדחה עבור גרסה זו',
       versionMismatchWarn: 'אזהרה על בעיות תאימות של ה-CLI',
       versionMismatchWarnHint:
         'מציג הודעה בשיחה הראשונה אחרי הפעלה כש-Claude CLI מתחת לגרסה המינימלית הנתמכת, כשבדיקת התאימות זיהתה שינוי בחוזה האירועים, או כשלא ניתן לזהות את הגרסה. ההודעה מופיעה פעם אחת בלבד עד ההפעלה הבאה.',
+      probeCompatEnabled: 'הפעל בדיקת תאימות בכל גרסת CLI חדשה',
+      probeCompatEnabledHint:
+        'מפעיל הפעלת `claude --print` קצרה בעת ההפעלה כאשר גרסת ה-CLI המותקנת שונה מהאחרונה שאומתה, ובודק שאירוע system/init עדיין נושא כל שדה ש-Glyph מסתמך עליו. עולה קריאת API קצרצרה אחת לכל שינוי גרסה (פחות מסנט). כיבוי מדלג על תת-התהליך אך בדיקת המינימום עדיין רצה.',
       // 2026-05-24: load global CLAUDE.md (~/.claude/CLAUDE.md + rules/*.md).
       loadUserMemory: 'טען CLAUDE.md גלובלי',
       loadUserMemoryHint:
