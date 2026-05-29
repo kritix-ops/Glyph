@@ -158,7 +158,7 @@ pub fn classify(tool_name: &str) -> ToolMeta {
 // `semver` crate is well-maintained but solves problems we don't have
 // here (pre-release suffixes, build metadata, range queries).
 
-pub const GLYPH_TESTED_AGAINST_CLAUDE_VERSION: &str = "2.1.142";
+pub const GLYPH_TESTED_AGAINST_CLAUDE_VERSION: &str = "2.1.156";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn version_status_newer_on_higher_patch() {
-        // Pinned is 2.1.142; 2.1.999 is newer.
+        // 2.1.999 is well above any near-term pinned patch level.
         assert_eq!(version_status("2.1.999"), VersionStatus::Newer);
     }
 
@@ -340,7 +340,9 @@ mod tests {
 
     #[test]
     fn version_status_older_on_lower_patch() {
-        assert_eq!(version_status("2.1.141"), VersionStatus::Older);
+        // 2.1.0 is the floor of the 2.1.x series, guaranteed older than
+        // any pinned patch level we'll target.
+        assert_eq!(version_status("2.1.0"), VersionStatus::Older);
     }
 
     #[test]
@@ -353,17 +355,19 @@ mod tests {
         assert_eq!(version_status(""), VersionStatus::Unknown);
         assert_eq!(version_status("not.a.version"), VersionStatus::Unknown);
         assert_eq!(version_status("2.1"), VersionStatus::Unknown);
-        assert_eq!(version_status("2.1.142.5"), VersionStatus::Unknown);
+        assert_eq!(version_status("2.1.156.5"), VersionStatus::Unknown);
         // Pre-release suffixes intentionally fail to parse so the
         // maintainer sees a clear "Unknown" rather than a misleading
-        // Match/Older verdict on something like 2.1.142-rc.1.
-        assert_eq!(version_status("2.1.142-rc.1"), VersionStatus::Unknown);
+        // Match/Older verdict on something like 2.1.156-rc.1.
+        assert_eq!(version_status("2.1.156-rc.1"), VersionStatus::Unknown);
     }
 
     #[test]
     fn version_status_trims_whitespace() {
         // claude --version output sometimes has a trailing newline.
         // parse_version trims at the start; verify end-to-end here.
-        assert_eq!(version_status(" 2.1.142 "), VersionStatus::Match);
+        // Use the pinned const so this test stays correct across pin bumps.
+        let padded = format!(" {} ", GLYPH_TESTED_AGAINST_CLAUDE_VERSION);
+        assert_eq!(version_status(&padded), VersionStatus::Match);
     }
 }
