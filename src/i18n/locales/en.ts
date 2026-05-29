@@ -1769,12 +1769,16 @@ const en: HeResources = {
       currentLine: 'Currently on ',
     },
     skills: {
-      title: '🧠 Installed skills · /skills-editor',
+      title: '🧠 Skills · /skills',
       closeAria: 'Close',
       loading: 'Loading skills list…',
       emptyPrefix: 'No skills installed. Add one in ',
       emptySuffix: '.',
-      footer: 'Click a skill to open its SKILL.md for editing.',
+      footer: 'Click a skill to insert /name into the composer. Use the edit button to open SKILL.md.',
+      runAria: 'Run /{{name}}',
+      editMd: 'Edit md',
+      editMdTitle: 'Open SKILL.md for editing',
+      editMdAria: 'Edit SKILL.md for /{{name}}',
     },
     hooks: {
       title: '🪝 Hooks · /hooks',

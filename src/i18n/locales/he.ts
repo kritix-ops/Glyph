@@ -1804,12 +1804,16 @@ const modals = {
     currentLine: 'כרגע ב-',
   },
   skills: {
-    title: '🧠 כישורים מותקנים · /skills-editor',
+    title: '🧠 Skills · /skills',
     closeAria: 'סגור',
     loading: 'טוען רשימת כישורים…',
     emptyPrefix: 'אין כישורים מותקנים. הוסף אחד ב-',
     emptySuffix: '.',
-    footer: 'לחיצה תפתח את ה-SKILL.md של הכישור לעריכה.',
+    footer: 'לחיצה תכניס /<שם> לתיבת הכתיבה. כפתור העריכה פותח את ה-SKILL.md.',
+    runAria: 'הפעל /{{name}}',
+    editMd: 'ערוך md',
+    editMdTitle: 'פתח את SKILL.md לעריכה',
+    editMdAria: 'ערוך SKILL.md של /{{name}}',
   },
   hooks: {
     title: '🪝 Hooks · /hooks',

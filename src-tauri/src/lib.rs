@@ -3687,6 +3687,10 @@ struct InstalledSkill {
     name: String,
     description: String,
     source: SkillSource,
+    // Absolute path to the SKILL.md file we read. The Skills launcher
+    // modal uses this for the secondary "edit md" affordance so a
+    // user can jump straight to the source from the launcher row.
+    skill_md_path: String,
 }
 
 const MAX_SKILL_DESCRIPTION_LEN: usize = 200;
@@ -3847,7 +3851,7 @@ fn truncate_description(s: &str) -> String {
 // caller logs the reason.
 fn read_skill_folder(
     dir: &std::path::Path,
-) -> Option<(String, String, String)> {
+) -> Option<(String, String, String, String)> {
     // Reject symlinked skill folders. No canonicalize: that would
     // resolve the symlink and let it escape the scope guard the
     // caller already enforced.
@@ -3868,7 +3872,8 @@ fn read_skill_folder(
         return None;
     }
     let description = truncate_description(&parsed_desc.unwrap_or_default());
-    Some((raw_name, description, folder_name))
+    let skill_md_path = skill_md.to_string_lossy().to_string();
+    Some((raw_name, description, folder_name, skill_md_path))
 }
 
 fn scan_user_skills_dir(
@@ -3894,7 +3899,7 @@ fn scan_user_skills_dir(
             continue;
         }
         match read_skill_folder(&path) {
-            Some((name, description, _folder)) => {
+            Some((name, description, _folder, skill_md_path)) => {
                 if seen.contains(&name) {
                     log::warn!(
                         "[glyph skills scan] duplicate user skill name={} skipped path={:?}",
@@ -3908,6 +3913,7 @@ fn scan_user_skills_dir(
                     name,
                     description,
                     source: SkillSource::User,
+                    skill_md_path,
                 });
             }
             None => {
@@ -3990,7 +3996,7 @@ fn scan_plugin_skills_via_manifest(
                     continue;
                 }
                 match read_skill_folder(&sub_path) {
-                    Some((bare_name, description, _folder)) => {
+                    Some((bare_name, description, _folder, skill_md_path)) => {
                         let qualified = format!("{}:{}", plugin_id, bare_name);
                         if seen.contains(&qualified) {
                             log::warn!(
@@ -4006,6 +4012,7 @@ fn scan_plugin_skills_via_manifest(
                             source: SkillSource::Plugin {
                                 plugin: plugin_id.clone(),
                             },
+                            skill_md_path,
                         });
                     }
                     None => {

@@ -892,6 +892,9 @@ export interface InstalledSkill {
   name: string
   description: string
   source: { kind: 'user' } | { kind: 'plugin'; plugin: string }
+  // Absolute path to SKILL.md so the launcher modal's secondary
+  // "edit md" affordance can jump straight to the source.
+  skillMdPath: string
 }
 
 export interface SkillMetadata {
@@ -7230,48 +7233,118 @@ function BranchPickerModal({ cwd, onCheckout, onClose }: BranchPickerModalProps)
   )
 }
 
-// List installed user skills (each is a directory at ~/.claude/skills/<name>
-// containing a SKILL.md). Verified 2026-05-15: on Yoav's machine skills like
-// llm-council, hebrew-content-writer, etc. live under ~/.claude/skills/<name>/
-// with SKILL.md as the primary file. Clicking a row opens that file in the
-// existing FileViewerModal (edit mode) so the user can tweak the skill.
+// Skills launcher modal. Primary action per row injects /<name> into
+// the focused Composer (via the `glyph:inject-slash` window event the
+// Composer subscribes to) and closes the modal. Secondary "edit md"
+// button per row preserves the older file-viewer path for skills that
+// have a SKILL.md on disk (user-installed + plugin skills; bundled
+// skills ship inside the claude CLI binary so there's nothing to open).
+//
+// Data sources:
+//   - Bundled skills come from BUNDLED_SKILLS (a hard-coded set; their
+//     descriptions live in COMMAND_DESCRIPTIONS, the same map the
+//     palette uses).
+//   - User + plugin skills come from glyph_list_installed_skills via
+//     App's `installedSkills` state.
+//
+// _plans/2026-05-28-skills-palette-section.md follow-up: the original
+// modal opened the SKILL.md in a file viewer regardless of click target,
+// which was the source of Yoav's "skills should actually let me use
+// them, not just read the md" complaint. This rewrite makes Run the
+// default and demotes the edit-md path to a small icon.
+interface SkillRowEntry {
+  name: string
+  description?: string
+  // Source label rendered as a small pill. "bundled", "user", or
+  // "plugin:<name>".
+  sourceLabel: string
+  // Absolute path to SKILL.md, only present for user / plugin skills
+  // (bundled skills don't live on disk in a place the user edits).
+  // The edit-md icon button is suppressed when this is undefined.
+  skillMdPath?: string
+}
+
 interface SkillsEditorModalProps {
   claudeHome: string
+  // App-level scan result. Empty array when scan failed or no skills
+  // installed; the modal still shows bundled skills below.
+  installedSkills: InstalledSkill[]
+  // UID of the currently-focused session so the Composer's
+  // glyph:inject-slash listener routes the injection to the right pane.
+  sessionUid: string
+  // Secondary edit-md affordance: hand the SKILL.md path to whatever
+  // viewer the host wants. Wired to the same callback the old modal
+  // used so existing file-viewer integration keeps working.
   onOpenFile: (path: string) => void
   onClose: () => void
 }
 
-function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModalProps) {
+function SkillsEditorModal({
+  claudeHome,
+  installedSkills,
+  sessionUid,
+  onOpenFile,
+  onClose,
+}: SkillsEditorModalProps) {
   const { t: tr } = useTranslation('modals')
-   
-  console.info('[glyph skills-editor] SkillsEditorModal rendered', { claudeHome })
-  const [skills, setSkills] = useState<FsEntry[] | null>(null)
-  const [loadError, setLoadError] = useState<string | null>(null)
+
+  console.info('[glyph skills-launcher] rendered', {
+    claudeHome,
+    installedCount: installedSkills.length,
+    sessionUid,
+  })
+
+  // Build the combined launcher list. Bundled skills first by source
+  // priority (they're the most commonly used), then user, then plugin.
+  // Within each source group, alphabetical by name.
+  const rows = useMemo<SkillRowEntry[]>(() => {
+    const out: SkillRowEntry[] = []
+    const seen = new Set<string>()
+    const bundledNames = Array.from(BUNDLED_SKILLS).sort()
+    for (const name of bundledNames) {
+      if (seen.has(name)) continue
+      seen.add(name)
+      out.push({
+        name,
+        description: COMMAND_DESCRIPTIONS[name],
+        sourceLabel: 'bundled',
+      })
+    }
+    const user = installedSkills
+      .filter((s) => s.source.kind === 'user')
+      .sort((a, b) => a.name.localeCompare(b.name))
+    for (const s of user) {
+      if (seen.has(s.name)) continue
+      seen.add(s.name)
+      out.push({
+        name: s.name,
+        description: s.description || undefined,
+        sourceLabel: 'user',
+        skillMdPath: s.skillMdPath,
+      })
+    }
+    const plugin = installedSkills
+      .filter((s) => s.source.kind === 'plugin')
+      .sort((a, b) => a.name.localeCompare(b.name))
+    for (const s of plugin) {
+      if (seen.has(s.name)) continue
+      seen.add(s.name)
+      const pluginName =
+        s.source.kind === 'plugin' ? s.source.plugin : 'unknown'
+      out.push({
+        name: s.name,
+        description: s.description || undefined,
+        sourceLabel: `plugin:${pluginName}`,
+        skillMdPath: s.skillMdPath,
+      })
+    }
+    return out
+  }, [installedSkills])
+
   useEffect(() => {
-     
-    console.info('[glyph skills-editor] modal mounted - listing skills')
-    let cancelled = false
-    // claudeHome ends in `.claude` with no trailing separator; use whichever
-    // separator the home string itself uses so we stay cross-platform.
-    const skillsDir =
-      claudeHome.includes('\\') ? `${claudeHome}\\skills` : `${claudeHome}/skills`
-    ;(async () => {
-      try {
-         
-        console.info('[glyph backend] invoke list_directory', { path: skillsDir })
-        const entries = await invoke<FsEntry[]>('list_directory', { path: skillsDir })
-         
-        console.info('[glyph backend] list_directory result', { count: entries.length })
-        if (cancelled) return
-        // Skills are folders; filter out stray files.
-        setSkills(entries.filter((e) => e.is_dir))
-      } catch (e) {
-         
-        console.error('[glyph skills-editor] list_directory failed:', e)
-        if (cancelled) return
-        setLoadError(String(e))
-      }
-    })()
+    console.info('[glyph skills-launcher] modal mounted', {
+      rowCount: rows.length,
+    })
     const onKey = (ev: KeyboardEvent) => {
       if (ev.defaultPrevented) return
       if (ev.key === 'Escape') {
@@ -7281,12 +7354,20 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
     }
     window.addEventListener('keydown', onKey)
     return () => {
-      cancelled = true
       window.removeEventListener('keydown', onKey)
-       
-      console.info('[glyph skills-editor] modal unmounted')
+      console.info('[glyph skills-launcher] modal unmounted')
     }
-  }, [claudeHome, onClose])
+  }, [onClose, rows.length])
+
+  const launch = (name: string) => {
+    console.info('[glyph skills-launcher] launch', { name, sessionUid })
+    window.dispatchEvent(
+      new CustomEvent('glyph:inject-slash', {
+        detail: { value: name, sessionUid },
+      })
+    )
+    onClose()
+  }
 
   return (
     <div
@@ -7296,7 +7377,7 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
       <div
         dir="rtl"
         onClick={(e) => e.stopPropagation()}
-        className="max-w-xl w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden flex flex-col max-h-[80vh]"
+        className="max-w-2xl w-full bg-surface-0 rounded-2xl shadow-2xl border border-default overflow-hidden flex flex-col max-h-[80vh]"
       >
         <div className="px-6 py-4 border-b border-default flex items-center justify-between">
           <h2 className="text-lg font-semibold text-fg-1">
@@ -7311,15 +7392,7 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
           </button>
         </div>
         <div className="px-6 py-3 overflow-y-auto flex-1">
-          {loadError && (
-            <div className="text-red-700 bg-red-50 border border-red-200 rounded px-3 py-2 text-sm whitespace-pre-wrap">
-              {loadError}
-            </div>
-          )}
-          {skills == null && !loadError && (
-            <div className="text-sm text-fg-2">{tr('skills.loading')}</div>
-          )}
-          {skills != null && skills.length === 0 && (
+          {rows.length === 0 && (
             <div className="text-sm text-fg-2">
               {tr('skills.emptyPrefix')}
               <span dir="ltr" className="font-mono text-xs">
@@ -7328,34 +7401,55 @@ function SkillsEditorModal({ claudeHome, onOpenFile, onClose }: SkillsEditorModa
               {tr('skills.emptySuffix')}
             </div>
           )}
-          {skills != null && skills.length > 0 && (
-            <div className="text-sm">
-              {skills.map((s) => {
-                const skillFile =
-                  claudeHome.includes('\\')
-                    ? `${s.path}\\SKILL.md`
-                    : `${s.path}/SKILL.md`
-                return (
+          {rows.length > 0 && (
+            <div className="text-sm flex flex-col gap-1">
+              {rows.map((row) => (
+                <div
+                  key={`${row.sourceLabel}:${row.name}`}
+                  className="group flex items-start gap-3 px-3 py-2 rounded border border-transparent hover:bg-surface-1 hover:border-default"
+                >
                   <button
-                    key={s.path}
                     type="button"
-                    onClick={() => {
-                       
-                      console.info('[glyph skills-editor] pick', { name: s.name, file: skillFile })
-                      onOpenFile(skillFile)
-                    }}
-                    className="w-full text-right flex items-center gap-3 px-3 py-2 rounded border border-transparent hover:bg-surface-1 hover:border-default"
+                    onClick={() => launch(row.name)}
+                    className="flex-1 text-start flex flex-col gap-0.5 min-w-0"
+                    aria-label={tr('skills.runAria', { name: row.name })}
                   >
-                    <span aria-hidden>🧠</span>
-                    <span className="font-mono text-fg-1" dir="ltr">
-                      {s.name}
+                    <span className="flex items-center gap-2 flex-wrap">
+                      <span className="font-mono text-fg-1" dir="ltr">
+                        /{row.name}
+                      </span>
+                      <span className="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-surface-1 text-fg-3">
+                        {row.sourceLabel}
+                      </span>
                     </span>
-                    <span className="ml-auto text-[11px] text-fg-3" dir="ltr">
-                      SKILL.md
-                    </span>
+                    {row.description && (
+                      <span
+                        className="text-xs text-fg-2 leading-relaxed"
+                        dir="auto"
+                      >
+                        {row.description}
+                      </span>
+                    )}
                   </button>
-                )
-              })}
+                  {row.skillMdPath && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        console.info('[glyph skills-launcher] edit-md', {
+                          name: row.name,
+                          path: row.skillMdPath,
+                        })
+                        onOpenFile(row.skillMdPath!)
+                      }}
+                      className="shrink-0 self-center text-fg-3 hover:text-fg-1 text-[11px] px-2 py-1 rounded border border-default hover:bg-surface-1"
+                      title={tr('skills.editMdTitle')}
+                      aria-label={tr('skills.editMdAria', { name: row.name })}
+                    >
+                      {tr('skills.editMd')}
+                    </button>
+                  )}
+                </div>
+              ))}
             </div>
           )}
         </div>
@@ -14036,6 +14130,39 @@ function Composer({
       t.setSelectionRange(pos, pos)
     }, 0)
   }
+
+  // _plans/2026-05-28-skills-palette-section.md follow-up — Skills
+  // launcher modal dispatches `glyph:inject-slash` when the user clicks
+  // a skill row's primary Run button. We listen here so the injection
+  // path is the same one the palette uses (setDraft + focus). Per-pane
+  // filter via sessionUid so a multi-tab user only injects into the
+  // focused Composer, mirroring the toggleVoice event pattern above.
+  useEffect(() => {
+    const onInject = (e: Event) => {
+      const detail = (e as CustomEvent).detail as
+        | { value?: string; sessionUid?: string }
+        | undefined
+      if (
+        detail?.sessionUid !== undefined &&
+        detail.sessionUid !== sessionUid
+      ) {
+        return
+      }
+      const value = detail?.value
+      if (!value || typeof value !== 'string') return
+      console.info('[glyph composer] inject-slash', { value, sessionUid })
+      setDraft(`/${value} `)
+      setTimeout(() => {
+        const t = taRef.current
+        if (!t) return
+        t.focus()
+        const pos = value.length + 2
+        t.setSelectionRange(pos, pos)
+      }, 0)
+    }
+    window.addEventListener('glyph:inject-slash', onInject)
+    return () => window.removeEventListener('glyph:inject-slash', onInject)
+  }, [sessionUid])
 
   // Revoke blob URLs when attachments are removed/cleared so we don't leak memory.
   useEffect(() => {
@@ -26565,9 +26692,10 @@ function App() {
       {skillsEditorOpen && claudeHome && active && (
         <SkillsEditorModal
           claudeHome={claudeHome}
+          installedSkills={installedSkills}
+          sessionUid={active.uid}
           onOpenFile={(path) => {
-             
-            console.info('[glyph skills-editor] opening skill file', { path })
+            console.info('[glyph skills-launcher] opening skill file', { path })
             setSkillsEditorOpen(false)
             setViewerState({ path, edit: true })
           }}
