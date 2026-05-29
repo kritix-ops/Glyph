@@ -869,18 +869,26 @@ const he = {
       gapKindAgent: 'סוכן',
       gapKindCliVersion: 'גרסת CLI',
       gapKindStreamEventKey: 'אירוע stream-json',
-      // Phase 5: version mismatch row + warning toggle.
+      // Phase 5 + Phase 2 of _plans/2026-05-29-cli-version-handling.md:
+      // floor + runtime probe replaces the old Match/Newer/Older trichotomy.
       versionHeading: 'גרסת Claude CLI',
       versionInstalled: 'מותקן',
-      versionTestedAgainst: 'Glyph נבחן מול',
-      versionStatusMatch: 'תאימות מלאה',
-      versionStatusNewer: 'גרסה חדשה יותר',
-      versionStatusOlder: 'גרסה ישנה יותר',
+      versionFloor: 'מינימום נתמך',
+      versionTestedAgainst: 'Glyph אומת מול',
+      versionStatusVerified: 'מאומת',
+      versionStatusHealthy: 'תואם',
+      versionStatusProbeFailed: 'זוהתה בעיית תאימות',
+      versionStatusTooOld: 'מתחת לגרסה המינימלית הנתמכת',
       versionStatusUnknown: 'לא ניתן לזהות',
       versionUnknown: '(לא ידוע)',
-      versionMismatchWarn: 'אזהרה על אי-תאימות גרסה',
+      probeFailedDetail: 'פרטים',
+      manualUpdateHint:
+        'Claude CLI מעדכן את עצמו אוטומטית. כדי לכפות עדכון עכשיו, הפעל את הפקודה הבאה בטרמינל:',
+      manualUpdateCopy: 'העתק',
+      manualUpdateCopied: 'הועתק',
+      versionMismatchWarn: 'אזהרה על בעיות תאימות של ה-CLI',
       versionMismatchWarnHint:
-        'מציג הודעה בשיחה הראשונה אחרי הפעלה כש-Claude CLI לא תואם לגרסה ש-Glyph נבחן מולה. ההודעה מופיעה פעם אחת בלבד עד ההפעלה הבאה.',
+        'מציג הודעה בשיחה הראשונה אחרי הפעלה כש-Claude CLI מתחת לגרסה המינימלית הנתמכת, כשבדיקת התאימות זיהתה שינוי בחוזה האירועים, או כשלא ניתן לזהות את הגרסה. ההודעה מופיעה פעם אחת בלבד עד ההפעלה הבאה.',
       // 2026-05-24: load global CLAUDE.md (~/.claude/CLAUDE.md + rules/*.md).
       loadUserMemory: 'טען CLAUDE.md גלובלי',
       loadUserMemoryHint:

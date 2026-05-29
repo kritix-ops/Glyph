@@ -1861,12 +1861,25 @@ interface HarnessVersionMismatchSettings {
 
 // Wire shape returned by glyph_get_claude_version. Mirrors the Rust
 // ClaudeVersionInfo struct (camelCase via serde rename).
-type ClaudeVersionStatus = 'match' | 'newer' | 'older' | 'unknown'
+//
+// Phase 2 of _plans/2026-05-29-cli-version-handling.md replaced the old
+// Match/Newer/Older trichotomy with a floor + runtime capability probe.
+// "verified" = probe ran and validated this exact version. "healthy" =
+// above floor but probe hasn't run yet or is disabled (default safe
+// state, no warning). "probeFailed" / "tooOld" = actionable warnings.
+type ClaudeVersionStatus =
+  | 'verified'
+  | 'healthy'
+  | 'probeFailed'
+  | 'tooOld'
+  | 'unknown'
 
 interface ClaudeVersionInfo {
   installed: string | null
   testedAgainst: string
+  floor: string
   status: ClaudeVersionStatus
+  probeDetail: string | null
 }
 
 // Phase 4: feature-drift detector wire types. Match the
@@ -20737,32 +20750,48 @@ function App() {
       const info = claudeVersionInfoRef.current
       const warnOn =
         glyphSettingsRef.current?.harness?.versionMismatch?.warn !== false
-      if (!info || !warnOn || info.status === 'match') {
-        if (info && info.status !== 'match') {
-          console.info('[harness version mismatch_notice] suppressed', {
-            reason: warnOn ? 'no-info-yet' : 'warn-off',
+      // Phase 2: only the actionable statuses fire the in-session notice.
+      // "verified" + "healthy" mean the CLI is fine (above floor, probe
+      // succeeded or pending). No notice. The notice fires only when
+      // the user actually needs to take action (CLI is below floor, the
+      // probe detected a contract break, or the version could not be
+      // determined).
+      const isActionable =
+        info != null &&
+        (info.status === 'tooOld' ||
+          info.status === 'probeFailed' ||
+          info.status === 'unknown')
+      if (!info || !warnOn || !isActionable) {
+        if (info && !isActionable) {
+          console.info('[cli compat notice] suppressed', {
+            reason: warnOn ? 'status-not-actionable' : 'warn-off',
             status: info?.status,
           })
         }
         return
       }
       versionNoticeShownThisLaunchRef.current = true
-      console.info('[harness version mismatch_notice] fired', {
+      console.info('[cli compat notice] fired', {
         sessionUid: payload.session_uid,
         installed: info.installed,
+        floor: info.floor,
         testedAgainst: info.testedAgainst,
         status: info.status,
+        probeDetail: info.probeDetail,
       })
-      // Pick the right phrasing per status; English-first body so the
-      // technical bits stay grep-friendly, Hebrew preamble for the
-      // RTL-first audience.
+      // Phase 2: per-status phrasing. English-first body so the
+      // technical bits stay grep-friendly. The manual-update line is
+      // the same on every status. The user always has the same lever
+      // (run `claude update` in a terminal).
       const installedShown = info.installed ?? '(unknown)'
+      const updateLine =
+        'The Claude CLI updates itself automatically. To force an update now, run `claude update` in a terminal.'
       const text =
-        info.status === 'newer'
-          ? `⚠ Claude CLI ${installedShown} is newer than Glyph's tested-against version ${info.testedAgainst}. New features may surface via the unknown-event path. Open Settings → Claude Coverage to dismiss this warning.`
-          : info.status === 'older'
-          ? `⚠ Claude CLI ${installedShown} is older than Glyph's tested-against version ${info.testedAgainst}. Some Glyph behavior may expect features your CLI doesn't have. Open Settings → Claude Coverage to dismiss this warning.`
-          : `⚠ Claude CLI version could not be determined. Glyph was tested against ${info.testedAgainst}. Open Settings → Claude Coverage to dismiss this warning.`
+        info.status === 'tooOld'
+          ? `⚠ Claude CLI ${installedShown} is older than Glyph's minimum supported version (${info.floor}). Some Glyph features may not work. ${updateLine} Open Settings → Claude Coverage to dismiss this warning.`
+          : info.status === 'probeFailed'
+          ? `⚠ Claude CLI ${installedShown} changed an event shape Glyph relies on (${info.probeDetail ?? 'unspecified'}). Glyph was last verified against ${info.testedAgainst}. ${updateLine} Open Settings → Claude Coverage to dismiss this warning.`
+          : `⚠ Claude CLI version could not be determined. Glyph was last verified against ${info.testedAgainst}. ${updateLine} Open Settings → Claude Coverage to dismiss this warning.`
       setSessions((prev) =>
         prev.map((s) =>
           s.uid !== payload.session_uid

@@ -117,15 +117,31 @@ struct AuthLoginChild(Arc<Mutex<Option<Child>>>);
 #[derive(Default, Clone)]
 struct ClaudeCliVersionInfo(Arc<Mutex<Option<String>>>);
 
-// Frontend shape returned by glyph_get_claude_version. `tested_against`
-// mirrors GLYPH_TESTED_AGAINST_CLAUDE_VERSION so the UI can render both
-// sides without needing a second invoke. `status` is the resolved verdict.
+// Phase 2 of _plans/2026-05-29-cli-version-handling.md:
+// in-memory cache of the most recent capability probe verdict. None
+// before the probe has ever run (or if disabled by setting). The disk
+// cache lives at app-local-data/cli_probe_cache.json; this Mutex is the
+// fast-path read for glyph_get_claude_version + startup logging.
+#[derive(Default, Clone)]
+struct ClaudeProbeVerdict(Arc<Mutex<Option<harness::ProbeVerdict>>>);
+
+// Frontend shape returned by glyph_get_claude_version. The Coverage panel
+// renders both consts and the resolved status without needing a second
+// invoke.
+//
+// Phase 2: `tested_against` is now the latest CI-auto-bumped upper marker
+// (informational only: newer installed versions do NOT fire a warning
+// on their own). `floor` is the new soft minimum (installed < floor =>
+// TooOld banner). `probe_detail` carries the missing-field text when
+// status is ProbeFailed.
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct ClaudeVersionInfo {
     installed: Option<String>,
     tested_against: String,
-    status: harness::VersionStatus,
+    floor: String,
+    status: harness::CliCompatStatus,
+    probe_detail: Option<String>,
 }
 
 // Payload structs are `pub(crate)` so the dispatcher module (dispatch.rs,
@@ -4935,14 +4951,33 @@ async fn glyph_get_claude_version(
         let slot = info.0.lock().unwrap();
         slot.clone()
     };
-    let status = match installed.as_deref() {
-        Some(v) => harness::version_status(v),
-        None => harness::VersionStatus::Unknown,
+    let probe_state: tauri::State<ClaudeProbeVerdict> = app.state();
+    let probe = {
+        let slot = probe_state.0.lock().unwrap();
+        slot.clone()
+    };
+    let status = harness::compat_status(installed.as_deref(), probe.as_ref());
+    // Surface the missing-field detail only when the verdict actually
+    // matches the currently installed version (compat_status already
+    // ignored stale verdicts; this match mirrors that filter so the UI
+    // doesn't render a banner for a verdict that was demoted to Healthy).
+    let probe_detail = match (&probe, installed.as_deref()) {
+        (
+            Some(harness::ProbeVerdict::Fail {
+                cli_version,
+                detail,
+                ..
+            }),
+            Some(installed_str),
+        ) if cli_version.trim() == installed_str.trim() => Some(detail.clone()),
+        _ => None,
     };
     Ok(ClaudeVersionInfo {
         installed,
         tested_against: harness::GLYPH_TESTED_AGAINST_CLAUDE_VERSION.to_string(),
+        floor: harness::GLYPH_KNOWN_GOOD_MIN_CLAUDE_VERSION.to_string(),
         status,
+        probe_detail,
     })
 }
 
@@ -8482,6 +8517,10 @@ pub fn run() {
         // version-mismatch notice + Settings → Claude Coverage row can
         // render without a second `claude --version` shell-out.
         .manage(ClaudeCliVersionInfo::default())
+        // Phase 2 of _plans/2026-05-29-cli-version-handling.md: in-memory
+        // cache of the runtime capability probe verdict. Hydrated from
+        // disk on startup; updated when the probe runs.
+        .manage(ClaudeProbeVerdict::default())
         // Phase 4 of _plans/2026-05-20-claude-harness-coverage-infrastructure.md:
         // in-memory snapshot of "what claude advertised last time we saw a
         // system/init payload, plus every event key the dispatcher has ever
@@ -8840,10 +8879,22 @@ pub fn run() {
                         let mut slot = info.0.lock().unwrap();
                         *slot = Some(version.clone());
                     }
-                    let status = harness::version_status(version);
+                    // Phase 2: log the compat verdict using the new
+                    // floor + (currently absent) probe verdict. The probe
+                    // module will overwrite the verdict after it runs,
+                    // and a follow-up commit re-logs the post-probe status.
+                    let probe_state: tauri::State<ClaudeProbeVerdict> =
+                        preflight_handle.state();
+                    let probe = {
+                        let slot = probe_state.0.lock().unwrap();
+                        slot.clone()
+                    };
+                    let status =
+                        harness::compat_status(Some(version), probe.as_ref());
                     log::info!(
-                        "[harness version] installed={} tested={} status={:?}",
+                        "[cli compat] installed={} floor={} tested_against={} status={:?}",
                         version,
+                        harness::GLYPH_KNOWN_GOOD_MIN_CLAUDE_VERSION,
                         harness::GLYPH_TESTED_AGAINST_CLAUDE_VERSION,
                         status
                     );

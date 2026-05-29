@@ -321,18 +321,25 @@ export interface HarnessVersionMismatchShape {
   warn?: boolean
 }
 
-// Phase 5: claude version info shape returned by glyph_get_claude_version.
-// Re-declared from App.tsx for the same decoupling reason.
+// Phase 5 + Phase 2 of _plans/2026-05-29-cli-version-handling.md: claude
+// version info shape returned by glyph_get_claude_version. Re-declared
+// from App.tsx for the same decoupling reason. The "verified"/"healthy"
+// pair both mean OK to use (verified = probe ran and validated this
+// exact version, healthy = above floor but probe pending or disabled).
+// "probeFailed" and "tooOld" are the actionable warning states.
 export type SettingsClaudeVersionStatus =
-  | 'match'
-  | 'newer'
-  | 'older'
+  | 'verified'
+  | 'healthy'
+  | 'probeFailed'
+  | 'tooOld'
   | 'unknown'
 
 export interface SettingsClaudeVersionInfo {
   installed: string | null
   testedAgainst: string
+  floor: string
   status: SettingsClaudeVersionStatus
+  probeDetail: string | null
 }
 
 // Phase 4 (_plans/2026-05-20-phase4-drift-detector.md). Mirrors the
@@ -3762,6 +3769,9 @@ function ClaudeCoverageSection({
   // non-null OR we hit the timeout.
   const [localVersion, setLocalVersion] =
     useState<SettingsClaudeVersionInfo | null>(claudeVersionInfoProp)
+  // Phase 2: ephemeral "copied" feedback for the manual-update
+  // `claude update` copy-button. Resets after 2s.
+  const [manualUpdateCopied, setManualUpdateCopied] = useState(false)
   useEffect(() => {
     console.info('[settings claude-coverage] mounted — fetching version')
     let cancelled = false
@@ -3771,7 +3781,9 @@ function ClaudeCoverageSection({
     const FALLBACK: SettingsClaudeVersionInfo = {
       installed: null,
       testedAgainst: '?',
+      floor: '?',
       status: 'unknown',
+      probeDetail: null,
     }
     const tryFetch = async (): Promise<boolean> => {
       attempts += 1
@@ -3901,31 +3913,39 @@ function ClaudeCoverageSection({
       kind
     )
 
-  // Phase 5: pill style + label per version status. Match=neutral green,
-  // others=amber so the user's eye lands on the mismatch row.
+  // Phase 5 + Phase 2 of CLI-version-handling: pill style + label per
+  // compat status. Verified + Healthy both render green (the CLI is
+  // fine, no action needed). ProbeFailed = red (a contract break was
+  // detected, the user needs to know). TooOld = amber (works but
+  // missing features). Unknown = gray (haven't determined yet).
   const versionStatusStyles: Record<
     SettingsClaudeVersionStatus,
     { pillBg: string; pillText: string; iconBg: string }
   > = {
-    match: {
+    verified: {
       pillBg: 'bg-emerald-50 border-emerald-200',
       pillText: 'text-emerald-800',
       iconBg: 'bg-emerald-500',
     },
-    newer: {
-      pillBg: 'bg-amber-50 border-amber-200',
-      pillText: 'text-amber-800',
-      iconBg: 'bg-amber-500',
+    healthy: {
+      pillBg: 'bg-emerald-50 border-emerald-200',
+      pillText: 'text-emerald-800',
+      iconBg: 'bg-emerald-500',
     },
-    older: {
+    probeFailed: {
+      pillBg: 'bg-red-50 border-red-200',
+      pillText: 'text-red-800',
+      iconBg: 'bg-red-500',
+    },
+    tooOld: {
       pillBg: 'bg-amber-50 border-amber-200',
       pillText: 'text-amber-800',
       iconBg: 'bg-amber-500',
     },
     unknown: {
-      pillBg: 'bg-amber-50 border-amber-200',
-      pillText: 'text-amber-800',
-      iconBg: 'bg-amber-500',
+      pillBg: 'bg-slate-50 border-slate-200',
+      pillText: 'text-slate-700',
+      iconBg: 'bg-slate-400',
     },
   }
   const versionStatusLabel = (s: SettingsClaudeVersionStatus) =>
@@ -3959,14 +3979,14 @@ function ClaudeCoverageSection({
         {claudeVersionInfo ? (
           <div
             className={
-              'rounded-lg border px-3 py-2.5 flex items-center gap-3 ' +
+              'rounded-lg border px-3 py-2.5 flex items-start gap-3 ' +
               versionStatusStyles[claudeVersionInfo.status].pillBg
             }
           >
             <span
               aria-hidden
               className={
-                'w-2 h-2 rounded-full shrink-0 ' +
+                'w-2 h-2 rounded-full shrink-0 mt-1.5 ' +
                 versionStatusStyles[claudeVersionInfo.status].iconBg
               }
             />
@@ -3979,14 +3999,76 @@ function ClaudeCoverageSection({
                 {claudeVersionInfo.installed ??
                   t('claudeCoverageSection.versionUnknown')}
                 {' · '}
+                {t('claudeCoverageSection.versionFloor')}:{' '}
+                {claudeVersionInfo.floor}
+                {' · '}
                 {t('claudeCoverageSection.versionTestedAgainst')}:{' '}
                 {claudeVersionInfo.testedAgainst}
               </div>
+              {/* Phase 2: surface the probe's missing-field detail directly
+                  in the pill so the user can paste it into a bug report
+                  without leaving Settings. Only present on probeFailed. */}
+              {claudeVersionInfo.status === 'probeFailed' &&
+                claudeVersionInfo.probeDetail && (
+                  <div
+                    className={
+                      'pt-1 font-mono ' +
+                      versionStatusStyles[claudeVersionInfo.status].pillText
+                    }
+                    dir="ltr"
+                  >
+                    {t('claudeCoverageSection.probeFailedDetail')}:{' '}
+                    {claudeVersionInfo.probeDetail}
+                  </div>
+                )}
             </div>
           </div>
         ) : (
           <p className="text-xs text-fg-3">{t('common.loading')}</p>
         )}
+        {/* Phase 2: manual-update affordance. The CLI auto-updates itself in
+            the background, so this is rarely needed. When a user wants
+            to force an update right now (e.g. to clear a probeFailed
+            verdict), the path is `claude update` in a terminal. Copy-button
+            avoids retyping. No subprocess spawn from Glyph itself, by
+            design: the CLI owns its own install path, signing, and lock
+            handling. */}
+        <div className="rounded-lg border border-strong bg-surface-0 px-3 py-2.5 space-y-1.5">
+          <p className="text-[12.5px] text-fg-2 leading-snug">
+            {t('claudeCoverageSection.manualUpdateHint')}
+          </p>
+          <div className="flex items-center gap-2">
+            <code
+              className="text-[12px] font-mono px-2 py-1 rounded bg-surface-1 text-fg-1 border border-strong/60 select-all"
+              dir="ltr"
+            >
+              claude update
+            </code>
+            <button
+              type="button"
+              onClick={() => {
+                void (async () => {
+                  try {
+                    await navigator.clipboard.writeText('claude update')
+                    console.info('[cli compat] manual-update command copied')
+                    setManualUpdateCopied(true)
+                    window.setTimeout(
+                      () => setManualUpdateCopied(false),
+                      2000
+                    )
+                  } catch (e) {
+                    console.warn('[cli compat] copy failed', { error: e })
+                  }
+                })()
+              }}
+              className="text-[12px] px-2.5 py-1 rounded-md border border-strong bg-surface-0 text-fg-1 hover:bg-surface-1"
+            >
+              {manualUpdateCopied
+                ? t('claudeCoverageSection.manualUpdateCopied')
+                : t('claudeCoverageSection.manualUpdateCopy')}
+            </button>
+          </div>
+        </div>
         <SettingRow
           label={t('claudeCoverageSection.versionMismatchWarn')}
           hint={t('claudeCoverageSection.versionMismatchWarnHint')}
