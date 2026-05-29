@@ -1,0 +1,197 @@
+# Phase 2c of _plans/2026-05-29-cli-version-handling.md.
+#
+# Removes the "I forgot to bump the const" failure mode for
+# GLYPH_TESTED_AGAINST_CLAUDE_VERSION. Runs weekly, checks npm for a
+# newer @anthropic-ai/claude-code, edits the const if it's newer, runs
+# the cargo lib + fixture replay tests, and opens a PR if everything is
+# green. Manual review still gates the merge.
+#
+# The runtime capability probe (src-tauri/src/cli_probe.rs) is the
+# actual safety net for breaking CLI changes detected against a live
+# binary. This workflow just keeps the informational upper marker honest
+# so the Coverage panel renders accurate "verified up to" copy.
+
+name: cli-auto-bump
+
+on:
+  schedule:
+    # Mondays at 06:00 UTC. Roughly 08:00 Israel local; the PR is
+    # waiting in the queue before the maintainer starts the workday.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+# Only one auto-bump run at a time. A second run starting before the
+# first finishes is a waste of CI minutes; queue rather than racing.
+concurrency:
+  group: cli-auto-bump
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+jobs:
+  bump:
+    name: Auto-bump tested-against pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Tauri Linux deps
+        # Same set as .github/workflows/ci.yml. Needed because cargo
+        # check pulls the Tauri crate which links against webkit/gtk
+        # dev headers, even though we're only running lib + integration
+        # tests.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev
+
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Resolve latest published @anthropic-ai/claude-code
+        id: latest
+        run: |
+          set -euo pipefail
+          LATEST=$(npm view @anthropic-ai/claude-code version)
+          if [ -z "$LATEST" ]; then
+            echo "::error::npm view returned empty version"
+            exit 1
+          fi
+          echo "version=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "Latest published: $LATEST"
+
+      - name: Read current pin
+        id: current
+        run: |
+          set -euo pipefail
+          PIN=$(grep -E '^pub const GLYPH_TESTED_AGAINST_CLAUDE_VERSION' \
+            src-tauri/src/harness.rs \
+            | sed -E 's/.*"([^"]+)".*/\1/')
+          if [ -z "$PIN" ]; then
+            echo "::error::could not parse current pin from harness.rs"
+            exit 1
+          fi
+          echo "version=$PIN" >> "$GITHUB_OUTPUT"
+          echo "Current pin: $PIN"
+
+      - name: Decide whether to bump
+        id: decide
+        run: |
+          LATEST="${{ steps.latest.outputs.version }}"
+          PIN="${{ steps.current.outputs.version }}"
+          if [ "$LATEST" = "$PIN" ]; then
+            echo "Pin already at latest ($PIN). Nothing to do."
+            echo "should_bump=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # sort -V is semver-aware enough for the Claude CLI's X.Y.Z
+          # scheme. If LATEST sorts above PIN, it is newer.
+          NEWER=$(printf '%s\n%s\n' "$LATEST" "$PIN" | sort -V | tail -1)
+          if [ "$NEWER" != "$LATEST" ]; then
+            echo "Latest $LATEST is not newer than pin $PIN. Skipping."
+            echo "should_bump=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Will bump $PIN -> $LATEST"
+          echo "should_bump=true" >> "$GITHUB_OUTPUT"
+
+      - name: Edit the const
+        if: steps.decide.outputs.should_bump == 'true'
+        run: |
+          LATEST="${{ steps.latest.outputs.version }}"
+          sed -i -E \
+            "s|(pub const GLYPH_TESTED_AGAINST_CLAUDE_VERSION: &str = )\"[^\"]+\";|\\1\"$LATEST\";|" \
+            src-tauri/src/harness.rs
+          echo "Generated diff:"
+          git diff -- src-tauri/src/harness.rs
+
+      - name: cargo test --lib
+        if: steps.decide.outputs.should_bump == 'true'
+        working-directory: src-tauri
+        run: cargo test --lib --no-fail-fast
+
+      - name: cargo test --test fixture_replay
+        if: steps.decide.outputs.should_bump == 'true'
+        working-directory: src-tauri
+        run: cargo test --test fixture_replay --no-fail-fast
+
+      - name: Open PR
+        if: steps.decide.outputs.should_bump == 'true'
+        uses: peter-evans/create-pull-request@v8
+        with:
+          commit-message: |
+            chore(harness): auto-bump tested-against pin to ${{ steps.latest.outputs.version }}
+
+            Bumped from ${{ steps.current.outputs.version }}. Generated
+            by .github/workflows/cli-auto-bump.yml after cargo lib +
+            fixture replay tests passed against the new const value.
+          branch: chore/auto-bump-cli-${{ steps.latest.outputs.version }}
+          delete-branch: true
+          title: 'chore(harness): auto-bump tested-against pin to ${{ steps.latest.outputs.version }}'
+          body: |
+            Bumps `GLYPH_TESTED_AGAINST_CLAUDE_VERSION` from `${{ steps.current.outputs.version }}` to `${{ steps.latest.outputs.version }}`.
+
+            The runtime capability probe in `src-tauri/src/cli_probe.rs` is the actual safety net for breaking CLI changes detected against a live binary. This PR keeps the informational "verified up to" marker honest.
+
+            Cargo lib tests + fixture replay both passed on the runner against the new const value.
+
+            Manual review checklist:
+
+            - Eyeball the [CHANGELOG entries](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md) between `${{ steps.current.outputs.version }}` and `${{ steps.latest.outputs.version }}` for anything that touches the stream-json contract, tool inventory, or MCP protocol
+            - Optional: capture a fresh `system/init` sample from the new CLI and update `src-tauri/fixtures/dispatch/` if any event shapes drifted
+            - Merge when satisfied; no urgency. The floor const protects against actually-broken versions.
+          labels: |
+            auto-bump
+            dependencies
+
+      - name: Report failure as issue
+        # Fires only when an earlier step in this job failed AND we
+        # actually attempted a bump. Skips the "no-op week" case where
+        # `should_bump` was false.
+        if: failure() && steps.decide.outputs.should_bump == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const latest = '${{ steps.latest.outputs.version }}';
+            const pin = '${{ steps.current.outputs.version }}';
+            const runUrl =
+              `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}` +
+              `/actions/runs/${context.runId}`;
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `cli-auto-bump: cargo tests failed bumping ${pin} -> ${latest}`,
+              body: [
+                `The auto-bump workflow attempted to bump \`GLYPH_TESTED_AGAINST_CLAUDE_VERSION\` from \`${pin}\` to \`${latest}\` and the cargo lib or fixture replay tests failed.`,
+                ``,
+                `This usually means the codebase regressed on main (someone broke a test), not that the new CLI is incompatible. Check the workflow log for the specific failure.`,
+                ``,
+                `Workflow run: ${runUrl}`,
+              ].join('\n'),
+              labels: ['cli-incompat', 'auto-bump']
+            });
