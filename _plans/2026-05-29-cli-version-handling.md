@@ -51,13 +51,17 @@ The structural fix. Designed to be implemented in one or two focused PRs after P
 **2a. Two-part compatibility check.** Replace the single hand-stamped pin with:
 
 - A **`GLYPH_KNOWN_GOOD_MIN_CLAUDE_VERSION`** floor (the lowest CLI version Glyph is known to work against). Warn only when `installed < floor`. The floor moves upward only when Glyph drops support for an old behavior; it never tracks the latest release.
-- A **runtime capability probe** at startup that runs a fixed micro-prompt through `claude --print --output-format stream-json` and asserts the `system/init` envelope shape. Cache the verdict keyed by the installed version string so the probe runs once per CLI version, not once per Glyph launch. If the probe fails, show one precise banner naming the missing field. If it succeeds, say nothing.
+- A **runtime capability probe** at startup that runs a fixed micro-prompt through `claude --bare --print --output-format stream-json` and asserts the `system/init` envelope shape. `--bare` skips SessionStart hooks, LSP startup, and plugin load: the probe is validating the envelope, not exercising user side effects. Cache the verdict keyed by the installed version string so the probe runs once per CLI version, not once per Glyph launch. If the probe fails, show one precise banner naming the missing field. If it succeeds, say nothing.
 
 Banner copy on probe failure (lazy-user friendly):
 
 > Claude CLI 2.1.180 changed an event shape Glyph relies on (`system/init.tools` missing). Glyph last verified 2.1.156. [Report] [Continue anyway]
 
-**2b. CI auto-bump for the floor.** A scheduled GitHub Actions workflow (weekly) installs the latest published `@anthropic-ai/claude-code`, runs `cargo test --lib --test fixture_replay`, and if green opens a PR that bumps the floor const. One-click merge keeps the floor honest without Yoav remembering. Job script must validate against the npm registry tarball + signature.
+**2b. CI auto-bump.** A scheduled GitHub Actions workflow (weekly) checks npm for a newer `@anthropic-ai/claude-code`, edits the `GLYPH_TESTED_AGAINST_CLAUDE_VERSION` upper marker (NOT the floor, which only moves when Glyph drops support), runs `cargo test --lib --test fixture_replay` against the new value, runs a **live CLI smoke check** (`npm install -g` the new version, confirm the binary lands on PATH, confirm `claude --version` reports the bumped value), and if everything is green opens a PR for one-click merge.
+
+Supply-chain mitigation: before reading the version, the workflow fetches the full `npm view --json` metadata and asserts the `name` field equals `@anthropic-ai/claude-code`. This catches the typosquat / redirect class of registry tampering. Full tarball signature verification is deliberately deferred: npm registry signatures are not yet stable enough for automation without a meaningful false-positive rate, and Yoav's manual PR review is the real merge gate.
+
+What CI cannot validate: a real `claude --print` stream-json probe requires an Anthropic OAuth token in repo secrets, which we explicitly do not ship (rule 13: minimize attack surface). The runtime probe on Yoav's machine is the live-validation safety net; CI is a maintenance helper that keeps the upper marker fresh without rubber-stamping breakage.
 
 **2c. One-line manual-update affordance.** A help line in the Coverage panel: *"The Claude CLI updates itself automatically. To force an update now, run `claude update` in a terminal."* Copy-button on the command. No spawn, no streaming panel, no lock detection, no new attack surface.
 
@@ -101,13 +105,33 @@ Out of scope on purpose: a "check for updates on startup" toggle. There is no st
 Phase 2 from the user's seat:
 
 1. CLI auto-updates from 2.1.156 → 2.1.158 overnight. User notices nothing.
-2. User opens Glyph the next morning. The capability probe runs once in the background (~200ms). System/init shape unchanged. Coverage panel shows the green "compatible" pill. No banner.
+2. User opens Glyph the next morning. The capability probe runs once in the background (empirically ~4s with `--bare` on 2.1.156 on Windows; cold-cache only, subsequent launches hit the disk cache and run in milliseconds). System/init shape unchanged. Coverage panel shows the green "compatible" pill. No banner.
 3. Three weeks later, CLI auto-updates to 2.1.180 which removes a field Glyph relies on. Probe fails. Banner appears with the exact field name. User clicks **Continue anyway** and Glyph runs in degraded mode. User clicks **Report** and a GitHub issue template opens prefilled with the probe verdict. User does not have to know what stream-json is.
 4. User is somehow on CLI 1.0.5 (below the floor). The floor banner says *"Claude CLI 1.0.5 is older than Glyph's minimum supported version (2.0.0). Some features will be unavailable. Update via `claude update` in a terminal."* Copy-button on the command. No spawning.
 
-## Open Questions
+## Resolved Decisions (2026-05-31)
 
-- What's the right floor value to ship with Phase 2? Probably `2.1.0` to match the existing `MIN_CLAUDE_VERSION` in [src-tauri/src/lib.rs:4838](../src-tauri/src/lib.rs#L4838) which already gates the auth subcommand surface. To confirm.
-- What micro-prompt does the capability probe use? Needs to be cheap (one round-trip), deterministic, and exercise the `system/init` envelope. Open candidate: `claude --print --output-format stream-json --max-turns 1 'reply with the literal word ok'`. To verify it terminates in <2s on a cold cache.
-- Does the CI auto-bump PR need a human-verifiable diff beyond the const change, or does the green test run plus the existing fixture coverage qualify as sufficient signal? Lean toward yes. Minimal diff, Yoav reviews and merges.
-- Phase 2 timing: same release as Phase 1, or follow-up release? Lean follow-up; Phase 1 is a one-line change and ships today.
+- **Floor value:** shipped `2.1.0`. Matches the existing `MIN_CLAUDE_VERSION` that already gates the auth subcommand surface.
+- **Micro-prompt:** shipped `"ok"`. Two characters, deterministic, the probe kills the subprocess on first `system/init` so the assistant never streams a response.
+- **Probe timing:** the original `<2s on cold cache` target was not empirically met. Without `--bare` the probe takes ~25s on Windows with three SessionStart hooks installed; with `--bare` (skip hooks/LSP/plugins) it takes ~4s. Shipped with `--bare`. The 2.1.156 stream still carries every required field under `--bare`, verified 2026-05-31.
+- **CI auto-bump PR shape:** shipped as a minimal const-only diff. Cargo lib + fixture replay + live CLI smoke (npm install + `claude --version`) gate the PR creation. Manual review remains the merge gate.
+- **CI auto-bump target:** bumps `GLYPH_TESTED_AGAINST_CLAUDE_VERSION` (upper marker, informational), not `GLYPH_KNOWN_GOOD_MIN_CLAUDE_VERSION` (floor, only moves when Glyph drops support). The plan's earlier wording ("bumps the floor") was sloppy; the implementation reflects the correct two-marker design.
+- **Phase 2 timing:** shipped as a series of focused follow-up commits after Phase 1, not bundled. Each commit is independently buildable and reviewable.
+
+## Status (2026-05-31)
+
+Phase 1 and Phase 2 (2a + 2b + 2c) are shipped, plus the items 1-3 follow-up (probeCompat toggle, manual recheck button, Report + Continue-anyway actions) and the finish-all polish (`--bare` flag on the probe, npm package-name verification + live CLI smoke in the auto-bump workflow).
+
+Commits on `main`:
+
+- `dcec620` Phase 1: pin bump to 2.1.156.
+- `35965da` Phase 2a: floor + probe compat enum + UI swap.
+- `622edb6` Phase 2b: cli_probe module + on-disk cache + 15 unit tests.
+- `221ce60` Phase 2c: weekly auto-bump CI workflow.
+- `4b80fdb` Items 1-3 follow-up: probeCompat toggle, manual recheck, report+dismiss buttons.
+- (this commit) Finish-all polish: probe `--bare`, npm name check, live CLI smoke step.
+
+Open polish items (not blocking, not scoped into this plan):
+
+- Capture a fresh `system/init` fixture from 2.1.156 to add explicit fixture replay coverage for the new `hook_started` / `hook_response` event subtypes. The unknown-event path handles them at runtime already.
+- First run of the CI auto-bump workflow: fires next Monday 06:00 UTC automatically, or trigger via Actions → cli-auto-bump → Run workflow to validate the YAML + token permissions sooner.

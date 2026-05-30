@@ -34,10 +34,16 @@
 //   never finishes).
 // - Validate stream-event types beyond system/init (the dispatcher's
 //   unknown-event path handles new event types as drift, not breakage).
-// - Pass `--bare` or `--strict-mcp-config`. The probe runs the user's
-//   actual configuration so hooks, plugins, and MCP servers exercise
-//   the same code paths real sessions do. Side effect: SessionStart
-//   hooks fire. Documented in the plan; revisit if it causes pain.
+//
+// What the probe DOES pass:
+// - `--bare` to skip SessionStart hooks, LSP startup, and plugin load.
+//   Empirically (2026-05-31, claude 2.1.156, Yoav's Windows install
+//   with 3 SessionStart hooks) the difference is ~25s without --bare
+//   vs ~4s with. The probe is only validating the system/init envelope
+//   shape, not exercising user-configured side effects, so skipping
+//   that machinery is correct: hooks fire in real sessions; we don't
+//   need them firing during a startup smoke check the user didn't ask
+//   for. system/init still carries all 7 required fields with --bare.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -231,6 +237,9 @@ pub async fn probe_cli_compat(cli_version_hint: &str) -> ProbeVerdict {
     log::info!("[cli probe] begin cli_version_hint={}", cli_version_hint);
 
     let spawn_result = Command::new("claude")
+        // --bare skips SessionStart hooks, LSP startup, and plugin load.
+        // See module-level comment for the empirical 25s -> 4s timing.
+        .arg("--bare")
         .arg("--print")
         .arg("--output-format")
         .arg("stream-json")

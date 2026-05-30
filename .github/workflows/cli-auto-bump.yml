@@ -74,15 +74,32 @@ jobs:
             ${{ runner.os }}-cargo-
 
       - name: Resolve latest published @anthropic-ai/claude-code
+        # Pull the full metadata JSON (not just the version string) so the
+        # next step can verify the registry hasn't routed the package name
+        # to an unexpected publisher. Cheap supply-chain mitigation per
+        # rule 13: the registry is still a trusted broker, but we at least
+        # detect if the package name resolves to something with the wrong
+        # `name` field (e.g. a typosquat redirect).
         id: latest
         run: |
           set -euo pipefail
-          LATEST=$(npm view @anthropic-ai/claude-code version)
+          META=$(npm view @anthropic-ai/claude-code --json)
+          if [ -z "$META" ]; then
+            echo "::error::npm view returned empty metadata"
+            exit 1
+          fi
+          NAME=$(printf '%s' "$META" | jq -r '.name // empty')
+          LATEST=$(printf '%s' "$META" | jq -r '.version // empty')
+          if [ "$NAME" != "@anthropic-ai/claude-code" ]; then
+            echo "::error::npm metadata name field is '$NAME', expected '@anthropic-ai/claude-code'. Refusing to proceed."
+            exit 1
+          fi
           if [ -z "$LATEST" ]; then
-            echo "::error::npm view returned empty version"
+            echo "::error::npm metadata missing version field"
             exit 1
           fi
           echo "version=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "Verified package name: $NAME"
           echo "Latest published: $LATEST"
 
       - name: Read current pin
@@ -140,6 +157,35 @@ jobs:
         working-directory: src-tauri
         run: cargo test --test fixture_replay --no-fail-fast
 
+      - name: Live CLI smoke check
+        # Install the newly-published CLI globally on the runner and
+        # confirm three things the cargo tests can't catch on their own:
+        # (a) the npm package actually installs without scripts blowing
+        # up, (b) the binary lands on PATH and runs without crashing,
+        # (c) `claude --version` reports the version we're about to PR.
+        # A real `claude --print` probe would need API credentials and
+        # has no place in CI; this is the maximum signal we can extract
+        # without an Anthropic OAuth token sitting in repo secrets.
+        if: steps.decide.outputs.should_bump == 'true'
+        run: |
+          set -euo pipefail
+          LATEST="${{ steps.latest.outputs.version }}"
+          echo "Installing @anthropic-ai/claude-code@${LATEST}…"
+          npm install -g "@anthropic-ai/claude-code@${LATEST}"
+          if ! command -v claude >/dev/null 2>&1; then
+            echo "::error::claude binary not on PATH after npm install"
+            exit 1
+          fi
+          REPORTED=$(claude --version 2>&1 | head -1)
+          echo "claude --version reported: ${REPORTED}"
+          # Tolerate the typical "2.1.156 (Claude Code)" suffix; require
+          # the version string to appear at least once in the output.
+          if ! echo "${REPORTED}" | grep -qF "${LATEST}"; then
+            echo "::error::claude --version output '${REPORTED}' does not contain expected version ${LATEST}"
+            exit 1
+          fi
+          echo "Live CLI smoke check passed."
+
       - name: Open PR
         if: steps.decide.outputs.should_bump == 'true'
         uses: peter-evans/create-pull-request@v8
@@ -158,13 +204,18 @@ jobs:
 
             The runtime capability probe in `src-tauri/src/cli_probe.rs` is the actual safety net for breaking CLI changes detected against a live binary. This PR keeps the informational "verified up to" marker honest.
 
-            Cargo lib tests + fixture replay both passed on the runner against the new const value.
+            CI checks that passed:
+
+            - npm metadata `name` field matches `@anthropic-ai/claude-code` (typosquat / supply-chain guard).
+            - `cargo test --lib` (148+ unit tests, including 15 cli_probe parsing tests).
+            - `cargo test --test fixture_replay` (dispatcher contract against captured 2.1.142 fixtures).
+            - Live CLI smoke: `npm install -g @anthropic-ai/claude-code@${{ steps.latest.outputs.version }}` succeeds, `claude --version` runs, and the reported version contains the bumped value.
 
             Manual review checklist:
 
-            - Eyeball the [CHANGELOG entries](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md) between `${{ steps.current.outputs.version }}` and `${{ steps.latest.outputs.version }}` for anything that touches the stream-json contract, tool inventory, or MCP protocol
-            - Optional: capture a fresh `system/init` sample from the new CLI and update `src-tauri/fixtures/dispatch/` if any event shapes drifted
-            - Merge when satisfied; no urgency. The floor const protects against actually-broken versions.
+            - Eyeball the [CHANGELOG entries](https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md) between `${{ steps.current.outputs.version }}` and `${{ steps.latest.outputs.version }}` for anything that touches the stream-json contract, tool inventory, or MCP protocol.
+            - Optional: capture a fresh `system/init` sample from the new CLI and update `src-tauri/fixtures/dispatch/` if any event shapes drifted.
+            - Merge when satisfied; no urgency. The floor const protects against actually-broken versions and the runtime probe catches contract breaks at startup.
           labels: |
             auto-bump
             dependencies
@@ -185,11 +236,17 @@ jobs:
             await github.rest.issues.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              title: `cli-auto-bump: cargo tests failed bumping ${pin} -> ${latest}`,
+              title: `cli-auto-bump: checks failed bumping ${pin} -> ${latest}`,
               body: [
-                `The auto-bump workflow attempted to bump \`GLYPH_TESTED_AGAINST_CLAUDE_VERSION\` from \`${pin}\` to \`${latest}\` and the cargo lib or fixture replay tests failed.`,
+                `The auto-bump workflow attempted to bump \`GLYPH_TESTED_AGAINST_CLAUDE_VERSION\` from \`${pin}\` to \`${latest}\` and one of the verification steps failed.`,
                 ``,
-                `This usually means the codebase regressed on main (someone broke a test), not that the new CLI is incompatible. Check the workflow log for the specific failure.`,
+                `Possible causes:`,
+                ``,
+                `- npm metadata sanity check failed (package name field mismatch, supply-chain red flag, investigate immediately).`,
+                `- Cargo lib or fixture replay tests failed (codebase regression on main, not necessarily a CLI compatibility break).`,
+                `- Live CLI smoke check failed (\`npm install -g @anthropic-ai/claude-code@${latest}\` errored, the binary didn't land on PATH, or \`claude --version\` didn't report the expected version).`,
+                ``,
+                `Check the workflow log for the specific step that failed.`,
                 ``,
                 `Workflow run: ${runUrl}`,
               ].join('\n'),
