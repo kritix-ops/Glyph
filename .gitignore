@@ -32,6 +32,12 @@ dist-ssr
 Thumbs.db
 desktop.ini
 
+# Local screen recordings / scratch media — captured while developing,
+# never repo assets. Real product media (if any) lives under src/assets
+# and is added explicitly, not swept in by a wildcard.
+*.mp4
+*.mov
+
 # Legacy / per-user runtime data — attachments and any other workspace-scoped
 # Glyph state must NEVER be checked in. The live app uses app_local_data_dir.
 .glyph/

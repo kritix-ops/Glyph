@@ -307,6 +307,16 @@ const he = {
       pin: 'הצמד',
       notNow: 'לא עכשיו',
       dontAsk: 'אל תשאל יותר על התיקייה הזו',
+      // הצגות נוספות לפי מצב הכפתור: בזמן validate_binding ובכישלון.
+      // "נסה שוב" תופס את מקום "הצמד" אחרי שגיאה כדי שהפעולה הראשית
+      // תישאר ברורה. הודעת השגיאה עצמה מגיעה מ‑Rust ומוצגת מילולית.
+      pinning: 'מצמיד…',
+      retry: 'נסה שוב',
+      // פעולות התאוששות מוצגות רק אחרי כישלון. "החלף חשבון" פותח את
+      // הבוחר הידני שמאפשר לבחור חשבון אחר; "התחבר ל‑GitHub" פותח
+      // זרימת device‑code שמובילה לדפדפן עם קוד חד‑פעמי.
+      switchAccount: 'החלף חשבון…',
+      signIn: 'התחבר ל‑GitHub…',
     },
     workspaceBand: {
       empty: 'בחר סביבת עבודה…',
@@ -335,6 +345,7 @@ const he = {
       voiceStartAuto: 'התחל הקלטת קול (עברית + אנגלית, זיהוי אוטומטי)',
       jumpToLatest: 'קפוץ להודעה האחרונה',
       showNewMessages: '↓ הצג הודעות חדשות',
+      resizeHandle: 'גרור כדי לשנות את גובה תיבת הכתיבה',
     },
     codeCopy: {
       copy: 'העתק',
@@ -376,6 +387,31 @@ const he = {
       many: '{{count}} הודעות בתור',
       autoSend: 'שולח אוטומטית עוד רגע - דבר שוב כדי לעצור',
       autoSendCountdown: 'שולח אוטומטית בעוד {{seconds}}ש - דבר שוב כדי לעצור',
+      // _plans/2026-05-27-queue-inspector.md. Aria label לכפתור הצ׳יפ
+      // שפותח את הפאנל לבדיקה / עריכה / מחיקה / סידור-מחדש של הודעות בתור.
+      inspectorButtonLabel: 'פתח רשימת תור הודעות',
+      inspector: {
+        title: 'הודעות בתור',
+        empty: 'אין הודעות בתור',
+        added: 'נוסף {{relative}}',
+        edited: 'נערך {{relative}}',
+        justNow: 'ממש עכשיו',
+        lessThanMinute: 'לפני פחות מדקה',
+        minuteAgo: 'לפני דקה',
+        minutesAgo: 'לפני {{count}} דקות',
+        hourAgo: 'לפני שעה',
+        hoursAgo: 'לפני {{count}} שעות',
+        attachments_one: 'קובץ אחד מצורף',
+        attachments_many: '{{count}} קבצים מצורפים',
+        sendNow: 'שלח עכשיו',
+        remove: 'הסר מהתור',
+        edit: 'ערוך הודעה זו',
+        editPlaceholder: 'ערוך את ההודעה',
+        save: 'שמור',
+        cancel: 'בטל',
+        moveUp: 'הזז למעלה (קרוב יותר לתחילת התור)',
+        moveDown: 'הזז למטה (רחוק יותר מתחילת התור)',
+      },
     },
     toolbar: {
       model: 'מודל (Model)',
@@ -454,6 +490,27 @@ const he = {
       openExternal: 'פתח באפליקציית ברירת המחדל',
       previewFailed: 'לא ניתן להציג תצוגה מקדימה של הקובץ הזה.',
     },
+    // _plans/2026-05-27-md-reader-overlay.md. קורא קבצי Markdown / טקסט
+    // בתוך האפליקציה, נפתח בלחיצה על אזכור קובץ בצ׳אט.
+    mdReader: {
+      dialogLabel: 'קורא קבצים',
+      openExternal: 'פתח באפליקציית ברירת המחדל',
+      revealInFolder: 'הצג בתיקייה',
+      close: 'סגור (Esc)',
+      loading: 'טוען…',
+      errNotFoundTitle: 'לא ניתן לפתוח את הקובץ',
+      errNotFoundBody: 'הקובץ לא נמצא בנתיב שזוהה.',
+      errNotFileTitle: 'זה לא קובץ',
+      errNotFileBody: 'הנתיב מצביע על תיקייה, לא על קובץ.',
+      errTooLargeTitle: 'הקובץ גדול מדי לתצוגה מקדימה',
+      errTooLargeBody:
+        'הקובץ בגודל {{sizeMB}} מ״ב, מעל למגבלת התצוגה ({{limitMB}} מ״ב). פתח אותו באפליקציית ברירת המחדל במקום.',
+      errReadTitle: 'לא ניתן להציג את הקובץ',
+      errNoCwdTitle: 'אין מרחב עבודה לפענוח הנתיב',
+      errNoCwdBody:
+        'זהו נתיב יחסי אך אין מרחב עבודה פעיל. פתח פרויקט תחילה ונסה שוב.',
+      errBadPathTitle: 'נתיב לא תקין',
+    },
     // ThinkingBubble: extended-thinking summary + redacted variant.
     thinking: {
       label: 'חשיבה',
@@ -518,6 +575,27 @@ const he = {
       // standard abbreviation for seconds is שנ׳. The counter ticks in
       // single digits up to a few minutes, so compactness matters.
       elapsed: '{{seconds}}שנ׳',
+    },
+    // _plans/2026-05-28-live-activity-indicator.md. תוויות קצרות כדי
+    // שהפיל יישאר בשורה אחת גם בפנלים צרים. ה־snippet שמופיע לצידן
+    // נושא את התוכן עצמו.
+    liveActivity: {
+      kindLabel: {
+        thinking: 'חושב',
+        tool: 'מריץ',
+        text: 'כותב',
+        waiting: 'ממתין',
+        processing: 'מעבד',
+      },
+      jumpHint: 'קפוץ לשלב הפעיל',
+    },
+    // _plans/2026-05-29-sticky-prompt-header.md. כותרת צמודה בראש
+    // הצ׳אט שמציגה את ההודעה שעליה Claude עונה כרגע. מתחלפת כשגוללים
+    // בין תורים.
+    stickyPromptHeader: {
+      ariaLabel: 'כעת עונה על',
+      jumpHint: 'קפוץ להודעה זו',
+      attachmentsMore: '+{{count}} נוספים',
     },
     // History search modal.
     historySearch: {
@@ -1015,6 +1093,11 @@ const he = {
       loginFail: 'ההתחברות נכשלה: ',
       defaultBadge: 'ברירת מחדל',
       setDefault: 'הפוך לברירת מחדל',
+      reLogin: 'התחבר מחדש',
+      reLoginTitle: 'התחבר מחדש לחשבון הזה (כשהאישורים פגו או קיבלת שגיאת 401)',
+      reLoginModalTitle: 'התחבר מחדש לחשבון',
+      reLoginModalBody:
+        'נחליף את האישורים של החשבון הזה ב-Glyph. הסשנים וההגדרות הפרטיות של החשבון יישארו כמו שהם.',
       refresh: 'רענן סטטוס',
       remove: 'הסר חשבון',
       removeConfirmTitle: 'להסיר את ',
@@ -1188,8 +1271,8 @@ const he = {
       density: 'צפיפות הצ\'אט',
       densityHint: 'כמה אוויר משאירים בין הודעות. דחוס לסקירת הקשר מהירה, מרווח לקריאה ארוכה.',
       composerHeight: 'גובה תיבת כתיבה',
-      composerHeightHint: 'הגובה המינימלי של שדה הכתיבה כשהוא ריק (פיקסלים). טווח: 36-200.',
-      soon: 'בקרוב: רוחב סרגלי הצד, מצב פתוח/סגור בעת הפעלה, גובה מקסימלי של תיבת כתיבה.',
+      composerHeightHint: 'הגובה הבסיסי של שדה הכתיבה (פיקסלים). אפשר גם לגרור את הידית מעל תיבת הכתיבה כדי לשנות את הגובה ישירות. טווח: 36-600.',
+      soon: 'בקרוב: רוחב סרגלי הצד, מצב פתוח/סגור בעת הפעלה.',
     },
     composerSection: {
       title: 'תיבת כתיבה',
@@ -1257,6 +1340,12 @@ const he = {
       todosMissedUsageReminder: 'תזכורת השלמה אחרי תור שדילג על הכלי',
       todosMissedUsageReminderHint:
         'אם Claude ביצע שלושה כלים או יותר בלי לתעד תוכנית, התור הבא יקבל תזכורת נוספת להשתמש בכלי. שקט מצידך - התזכורת נוחתת ב-prompt, לא בצ׳אט.',
+      // _plans/2026-05-27-queue-inspector.md. תור הודעות בזמן
+      // ש-Claude עונה — תיוג זמן שמספר לClaude מתי באמת נכתבה ההודעה.
+      queueGroupTitle: 'תור הודעות',
+      queueTellClaudeWhenQueued: 'ספר ל-Claude מתי הודעות נכנסו לתור',
+      queueTellClaudeWhenQueuedHint:
+        'כשממשיכים לכתוב בזמן ש-Claude עונה, ההודעות נכנסות לתור ונשלחות אחרי שהתשובה הנוכחית מסתיימת. כשהאופציה דלוקה (ברירת מחדל), כל הודעה כזו מגיעה ל-Claude עם תיוג זמן זעיר שמספר לו מתי באמת נכתבה — כך הוא מבין שמדובר בהמשכים, לא בבקשות חדשות. כיבוי משאיר את ההודעות זהות להודעות מיידיות.',
       // _plans/2026-05-27-md-reader-overlay.md. קורא קבצי Markdown /
       // טקסט בתוך האפליקציה, נפתח בלחיצה על אזכור קובץ בצ׳אט.
       mdReaderGroupTitle: 'קורא Markdown',
@@ -1284,6 +1373,16 @@ const he = {
       mdReaderMaxFileSizeMB: 'גודל קובץ מקסימלי לתצוגה מקדימה (מ״ב)',
       mdReaderMaxFileSizeMBHint:
         'קבצים גדולים מהמגבלה הזו ידלגו על התצוגה המקדימה במודאל ויציגו במקום זאת כפתור "פתח באפליקציית ברירת המחדל", כדי לשמור על תגובתיות הקורא.',
+      // _plans/2026-05-28-live-activity-indicator.md.
+      liveActivityGroupTitle: 'מחוון פעילות חי',
+      liveActivityEnabled: 'הצג מה Claude עושה כעת מעל תיבת הקלט',
+      liveActivityEnabledHint:
+        'פיל קומפקטי מעל תיבת הקלט מציג את הפעולה האחרונה של Claude בזמן ריצת תור - שורת חשיבה, הכלי שמתבצע, או השורה הנכתבת. לחיצה קופצת לכרטיס החי בצ׳אט. כבוי = ללא פיל; שאר הצ׳אט ללא שינוי.',
+      // _plans/2026-05-29-sticky-prompt-header.md.
+      stickyPromptHeaderGroupTitle: 'כותרת הודעה צמודה',
+      stickyPromptHeaderEnabled: 'הצמד את ההודעה הפעילה בראש הצ׳אט',
+      stickyPromptHeaderEnabledHint:
+        'כאשר גוללים בתוך תגובה ארוכה של Claude, שורה צמודה בראש הצ׳אט מציגה את ההודעה שעליה התגובה עונה. הכותרת מתחלפת בעת מעבר בין תורים ונעלמת כשההודעה עצמה חוזרת לתצוגה. לחיצה קופצת חזרה להודעה.',
     },
     defaultsSection: {
       title: 'ברירות מחדל לסשנים חדשים',
@@ -1662,6 +1761,14 @@ const modals = {
   askUser: {
     headerSent: 'AskUserQuestion · נשלח',
     headerAsking: 'AskUserQuestion · Claude שואל אותך',
+    // _plans/2026-06-22-stale-permission-requests.md. Header + status
+    // for a card whose underlying MCP request_id is gone (typically
+    // after an app restart). The wording is matter-of-fact and tells
+    // the user what to do next — kick off a fresh turn — instead of
+    // surfacing the raw "no pending request <uuid>" backend error.
+    headerStale: 'AskUserQuestion · השאלה הזו כבר לא פעילה',
+    statusStale:
+      'השאלה הזו נשמרה משיחה קודמת. Claude כבר לא ממתין לתשובה — שלח הודעה חדשה כדי להמשיך, ו-Claude יוכל לשאול אותך שוב במידת הצורך.',
     otherOption: 'אחר / Other…',
     otherPlaceholder: 'הקלד את התשובה החופשית שלך…',
     statusSent: 'התשובות שלך נשלחו ל-Claude.',
@@ -1678,6 +1785,11 @@ const modals = {
   exitPlanMode: {
     headerAsking: 'ExitPlanMode · Claude מבקש את אישורך לתוכנית',
     headerSent: 'ExitPlanMode · נבחר: {{choice}}',
+    // _plans/2026-06-22-stale-permission-requests.md. Same stale-card
+    // contract as askUser.headerStale / askUser.statusStale.
+    headerStale: 'ExitPlanMode · הבקשה הזו כבר לא פעילה',
+    statusStale:
+      'התוכנית הזו נשמרה משיחה קודמת. Claude כבר לא ממתין לאישור — שלח הודעה חדשה כדי להמשיך, ו-Claude יציע תוכנית מעודכנת.',
     noPlan: '(אין תוכן לתוכנית)',
     customPlaceholder:
       'הקלד הוראה מותאמת אישית ל-Claude… (לדוגמה: "אשר אבל דלג על שלב 3", "שנה את הגישה ל-X")',

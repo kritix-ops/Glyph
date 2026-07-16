@@ -302,10 +302,46 @@ export interface ChatTodosSettingsShape {
   missedUsageReminder?: boolean
   autoOpenOnFirstTodo?: boolean
 }
+// _plans/2026-05-27-queue-inspector.md. Mirrors App-side
+// ChatQueueSettings. Single toggle today (tellClaudeWhenQueued);
+// future queue knobs (max length, auto-collapse inspector, etc.)
+// land alongside it in this same shape.
+export interface ChatQueueSettingsShape {
+  tellClaudeWhenQueued?: boolean
+}
+// _plans/2026-05-27-md-reader-overlay.md. Mirrors App-side
+// ChatMarkdownReaderSettings. All fields optional for forward-compat
+// — older saved files merge forward against the App-side defaults.
+export type MdReaderFontSizeShape = 'small' | 'medium' | 'large'
+export type MdReaderColumnWidthShape = 'narrow' | 'medium' | 'wide'
+export interface ChatMarkdownReaderSettingsShape {
+  enabled?: boolean
+  plainText?: boolean
+  extensions?: readonly string[]
+  fontSize?: MdReaderFontSizeShape
+  columnWidth?: MdReaderColumnWidthShape
+  maxFileSizeMB?: number
+}
 export interface ChatSettingsShape {
   hide?: ChatHideSettingsShape
   timestamps?: ChatTimestampSettingsShape
   todos?: ChatTodosSettingsShape
+  queue?: ChatQueueSettingsShape
+  markdownReader?: ChatMarkdownReaderSettingsShape
+  // _plans/2026-05-28-live-activity-indicator.md. Mirror of the App-
+  // side ChatLiveActivitySettings. Single on/off toggle for v1.
+  liveActivity?: ChatLiveActivitySettingsShape
+  // _plans/2026-05-29-sticky-prompt-header.md. Mirror of the App-
+  // side ChatStickyPromptHeaderSettings.
+  stickyPromptHeader?: ChatStickyPromptHeaderSettingsShape
+}
+
+export interface ChatLiveActivitySettingsShape {
+  enabled?: boolean
+}
+
+export interface ChatStickyPromptHeaderSettingsShape {
+  enabled?: boolean
 }
 
 export interface HarnessSettingsShape {
@@ -2211,7 +2247,7 @@ function LayoutSection({ settings, onPatch, defaultLayout }: LayoutSectionProps)
           <NumberStepper
             value={current.composerMinHeight}
             min={36}
-            max={200}
+            max={600}
             step={4}
             unit="px"
             onChange={(v) => patchLayout({ composerMinHeight: v })}
@@ -2531,7 +2567,138 @@ function ChatSection({ settings, onPatch, defaultChat }: ChatSectionProps) {
         defaultChat={defaultChat}
         onPatch={onPatch}
       />
+
+      {/* _plans/2026-05-27-queue-inspector.md. Tell Claude when each
+          queued message was actually written via a <glyph:queued/>
+          tag prepended on drain. Sits next to todos because both
+          shape what Claude sees in the prompt (model-context tuning)
+          rather than how the transcript renders. */}
+      <QueueGroup
+        currentChat={currentChat}
+        defaultChat={defaultChat}
+        onPatch={onPatch}
+      />
+
+      {/* _plans/2026-05-27-md-reader-overlay.md. In-app reader for .md
+          / .txt / .log mentions in chat. Master toggle + autolink
+          behavior + reader display tunables. Sits last because it's
+          a presentation/affordance concern, not a transcript-filtering
+          one (hide/timestamps) or a persistent feature (todos). */}
+      <MarkdownReaderGroup
+        currentChat={currentChat}
+        defaultChat={defaultChat}
+        onPatch={onPatch}
+      />
+
+      {/* _plans/2026-05-28-live-activity-indicator.md. Anchored pill
+          above the composer that surfaces what Claude is doing right
+          now. Single on/off toggle; per-kind opt-out intentionally
+          not exposed in v1. */}
+      <LiveActivityGroup
+        currentChat={currentChat}
+        defaultChat={defaultChat}
+        onPatch={onPatch}
+      />
+
+      {/* _plans/2026-05-29-sticky-prompt-header.md. Pinned header at
+          the top of the chat scroll that shows the user prompt for
+          the response currently in view. */}
+      <StickyPromptHeaderGroup
+        currentChat={currentChat}
+        defaultChat={defaultChat}
+        onPatch={onPatch}
+      />
     </section>
+  )
+}
+
+// _plans/2026-05-29-sticky-prompt-header.md. Mirrors LiveActivityGroup.
+interface StickyPromptHeaderGroupProps {
+  currentChat: ChatSettingsShape
+  defaultChat: ChatSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+}
+function StickyPromptHeaderGroup({ currentChat, defaultChat, onPatch }: StickyPromptHeaderGroupProps) {
+  const { t } = useTranslation('settings')
+  const defaultSticky = defaultChat.stickyPromptHeader ?? {}
+  const currentSticky = currentChat.stickyPromptHeader ?? defaultSticky
+  const enabled = currentSticky.enabled !== false
+  const defaultEnabled = defaultSticky.enabled !== false
+  const patchSticky = (patch: Partial<ChatStickyPromptHeaderSettingsShape>) => {
+    console.info('[glyph settings] chat.stickyPromptHeader changed', { patch })
+    onPatch({
+      chat: {
+        ...currentChat,
+        stickyPromptHeader: { ...currentSticky, ...patch },
+      },
+    })
+  }
+  return (
+    <>
+      <h3 className="text-sm font-semibold text-fg-1 mt-6 mb-2">
+        {t('chatSection.stickyPromptHeaderGroupTitle')}
+      </h3>
+      <div className="rounded-lg border border-default bg-surface-0">
+        <SettingRow
+          label={t('chatSection.stickyPromptHeaderEnabled')}
+          hint={t('chatSection.stickyPromptHeaderEnabledHint')}
+          resetDisabled={enabled === defaultEnabled}
+          onReset={() => patchSticky({ enabled: defaultEnabled })}
+        >
+          <ToggleSwitch
+            checked={enabled}
+            onChange={(v) => patchSticky({ enabled: v })}
+            label={enabled ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+      </div>
+    </>
+  )
+}
+
+// _plans/2026-05-28-live-activity-indicator.md. Mirrors the
+// TodosGroup / QueueGroup pattern: a small subcomponent that patches
+// into chat.liveActivity without disturbing the rest of `chat`.
+interface LiveActivityGroupProps {
+  currentChat: ChatSettingsShape
+  defaultChat: ChatSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+}
+function LiveActivityGroup({ currentChat, defaultChat, onPatch }: LiveActivityGroupProps) {
+  const { t } = useTranslation('settings')
+  const defaultLive = defaultChat.liveActivity ?? {}
+  const currentLive = currentChat.liveActivity ?? defaultLive
+  const enabled = currentLive.enabled !== false
+  const defaultEnabled = defaultLive.enabled !== false
+  const patchLive = (patch: Partial<ChatLiveActivitySettingsShape>) => {
+    console.info('[glyph settings] chat.liveActivity changed', { patch })
+    onPatch({
+      chat: {
+        ...currentChat,
+        liveActivity: { ...currentLive, ...patch },
+      },
+    })
+  }
+  return (
+    <>
+      <h3 className="text-sm font-semibold text-fg-1 mt-6 mb-2">
+        {t('chatSection.liveActivityGroupTitle')}
+      </h3>
+      <div className="rounded-lg border border-default bg-surface-0">
+        <SettingRow
+          label={t('chatSection.liveActivityEnabled')}
+          hint={t('chatSection.liveActivityEnabledHint')}
+          resetDisabled={enabled === defaultEnabled}
+          onReset={() => patchLive({ enabled: defaultEnabled })}
+        >
+          <ToggleSwitch
+            checked={enabled}
+            onChange={(v) => patchLive({ enabled: v })}
+            label={enabled ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+      </div>
+    </>
   )
 }
 
@@ -2667,6 +2834,224 @@ function TodosGroup({ currentChat, defaultChat, onPatch }: TodosGroupProps) {
             label={
               missedUsageReminder ? t('common.enabled') : t('common.disabled')
             }
+          />
+        </SettingRow>
+      </div>
+    </>
+  )
+}
+
+// _plans/2026-05-27-queue-inspector.md. Single-toggle subcomponent for
+// the queue-drain protocol. Mirrors the TodosGroup pattern: merges
+// into chat.queue sub-tree without disturbing the rest of `chat`.
+// One control — whether the <glyph:queued/> timing tag is prepended
+// when a queued message reaches Claude. Default ON; flipping off
+// makes queued sends look identical to immediate ones.
+interface QueueGroupProps {
+  currentChat: ChatSettingsShape
+  defaultChat: ChatSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+}
+function QueueGroup({ currentChat, defaultChat, onPatch }: QueueGroupProps) {
+  const { t } = useTranslation('settings')
+  const defaultQueue = defaultChat.queue ?? {}
+  const currentQueue = currentChat.queue ?? defaultQueue
+  const tellClaude = currentQueue.tellClaudeWhenQueued !== false
+  const patchQueue = (patch: Partial<ChatQueueSettingsShape>) => {
+    console.info('[glyph settings] chat.queue changed', { patch })
+    onPatch({
+      chat: {
+        ...currentChat,
+        queue: { ...currentQueue, ...patch },
+      },
+    })
+  }
+  return (
+    <>
+      <h3 className="text-sm font-semibold text-fg-1 mt-6 mb-2">
+        {t('chatSection.queueGroupTitle')}
+      </h3>
+      <div className="rounded-lg border border-default bg-surface-0">
+        <SettingRow
+          label={t('chatSection.queueTellClaudeWhenQueued')}
+          hint={t('chatSection.queueTellClaudeWhenQueuedHint')}
+          resetDisabled={
+            tellClaude === (defaultQueue.tellClaudeWhenQueued !== false)
+          }
+          onReset={() =>
+            patchQueue({
+              tellClaudeWhenQueued: defaultQueue.tellClaudeWhenQueued !== false,
+            })
+          }
+        >
+          <ToggleSwitch
+            checked={tellClaude}
+            onChange={(v) => patchQueue({ tellClaudeWhenQueued: v })}
+            label={tellClaude ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+      </div>
+    </>
+  )
+}
+
+// _plans/2026-05-27-md-reader-overlay.md. Standalone subcomponent for
+// the in-app reader settings. Mirrors the TodosGroup pattern: merges
+// into chat.markdownReader sub-tree without disturbing the rest of
+// `chat`. Six controls — master toggle, plain-text autolink, allowed
+// extensions (comma-separated), font size, column width, max file
+// size (MB). Defaults chosen so a lazy user (rule 10) gets the
+// obvious behavior without touching anything.
+interface MarkdownReaderGroupProps {
+  currentChat: ChatSettingsShape
+  defaultChat: ChatSettingsShape
+  onPatch: (patch: Partial<GlyphSettingsShape>) => void
+}
+function MarkdownReaderGroup({
+  currentChat,
+  defaultChat,
+  onPatch,
+}: MarkdownReaderGroupProps) {
+  const { t } = useTranslation('settings')
+  const defaults = defaultChat.markdownReader ?? {}
+  const current = currentChat.markdownReader ?? defaults
+  const enabled = current.enabled !== false
+  const plainText = current.plainText !== false
+  const extensions = current.extensions ?? defaults.extensions ?? ['md', 'txt', 'log']
+  const fontSize: MdReaderFontSizeShape =
+    current.fontSize ?? defaults.fontSize ?? 'medium'
+  const columnWidth: MdReaderColumnWidthShape =
+    current.columnWidth ?? defaults.columnWidth ?? 'medium'
+  const maxFileSizeMB =
+    current.maxFileSizeMB ?? defaults.maxFileSizeMB ?? 5
+  const defaultExtensions = defaults.extensions ?? ['md', 'txt', 'log']
+  const defaultFontSize = defaults.fontSize ?? 'medium'
+  const defaultColumnWidth = defaults.columnWidth ?? 'medium'
+  const defaultMaxFileSizeMB = defaults.maxFileSizeMB ?? 5
+
+  const patchMd = (patch: Partial<ChatMarkdownReaderSettingsShape>) => {
+    console.info('[glyph settings] chat.markdownReader changed', { patch })
+    onPatch({
+      chat: {
+        ...currentChat,
+        markdownReader: { ...current, ...patch },
+      },
+    })
+  }
+
+  // Display the extensions list as a comma-separated string. Parse on
+  // change. We lowercase + strip dots + drop empties so a user typing
+  // ".MD, .Txt" lands a normalized ['md','txt'].
+  const extensionsText = extensions.join(', ')
+  const onExtensionsChange = (raw: string) => {
+    const parsed = raw
+      .split(',')
+      .map((e) => e.trim().toLowerCase().replace(/^\./, ''))
+      .filter((e) => e.length > 0)
+    patchMd({ extensions: parsed.length > 0 ? parsed : defaultExtensions })
+  }
+
+  return (
+    <>
+      <h3 className="text-sm font-semibold text-fg-1 mt-6 mb-2">
+        {t('chatSection.mdReaderGroupTitle')}
+      </h3>
+      <div className="rounded-lg border border-default bg-surface-0">
+        <SettingRow
+          label={t('chatSection.mdReaderEnabled')}
+          hint={t('chatSection.mdReaderEnabledHint')}
+          resetDisabled={enabled === (defaults.enabled !== false)}
+          onReset={() => patchMd({ enabled: defaults.enabled !== false })}
+        >
+          <ToggleSwitch
+            checked={enabled}
+            onChange={(v) => patchMd({ enabled: v })}
+            label={enabled ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('chatSection.mdReaderPlainText')}
+          hint={t('chatSection.mdReaderPlainTextHint')}
+          resetDisabled={plainText === (defaults.plainText !== false)}
+          onReset={() => patchMd({ plainText: defaults.plainText !== false })}
+        >
+          <ToggleSwitch
+            checked={plainText}
+            onChange={(v) => patchMd({ plainText: v })}
+            label={plainText ? t('common.enabled') : t('common.disabled')}
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('chatSection.mdReaderExtensions')}
+          hint={t('chatSection.mdReaderExtensionsHint')}
+          resetDisabled={
+            extensions.join(',') === defaultExtensions.join(',')
+          }
+          onReset={() => patchMd({ extensions: defaultExtensions })}
+        >
+          <input
+            type="text"
+            value={extensionsText}
+            onChange={(e) => onExtensionsChange(e.target.value)}
+            placeholder="md, txt, log"
+            className="rounded-md border border-strong bg-surface-0 text-fg-1 px-2 py-1.5 text-sm font-mono w-40 focus:outline-none focus:border-strong"
+            style={{ colorScheme: 'light dark' }}
+            dir="ltr"
+          />
+        </SettingRow>
+        <SettingRow
+          label={t('chatSection.mdReaderFontSize')}
+          hint={t('chatSection.mdReaderFontSizeHint')}
+          resetDisabled={fontSize === defaultFontSize}
+          onReset={() => patchMd({ fontSize: defaultFontSize })}
+        >
+          <select
+            value={fontSize}
+            onChange={(e) =>
+              patchMd({ fontSize: e.target.value as MdReaderFontSizeShape })
+            }
+            className="rounded-md border border-strong bg-surface-0 text-fg-1 px-2 py-1.5 text-sm focus:outline-none focus:border-strong"
+            style={{ colorScheme: 'light dark' }}
+          >
+            <option value="small">{t('chatSection.mdReaderFontSmall')}</option>
+            <option value="medium">{t('chatSection.mdReaderFontMedium')}</option>
+            <option value="large">{t('chatSection.mdReaderFontLarge')}</option>
+          </select>
+        </SettingRow>
+        <SettingRow
+          label={t('chatSection.mdReaderColumnWidth')}
+          hint={t('chatSection.mdReaderColumnWidthHint')}
+          resetDisabled={columnWidth === defaultColumnWidth}
+          onReset={() => patchMd({ columnWidth: defaultColumnWidth })}
+        >
+          <select
+            value={columnWidth}
+            onChange={(e) =>
+              patchMd({
+                columnWidth: e.target.value as MdReaderColumnWidthShape,
+              })
+            }
+            className="rounded-md border border-strong bg-surface-0 text-fg-1 px-2 py-1.5 text-sm focus:outline-none focus:border-strong"
+            style={{ colorScheme: 'light dark' }}
+          >
+            <option value="narrow">{t('chatSection.mdReaderWidthNarrow')}</option>
+            <option value="medium">{t('chatSection.mdReaderWidthMedium')}</option>
+            <option value="wide">{t('chatSection.mdReaderWidthWide')}</option>
+          </select>
+        </SettingRow>
+        <SettingRow
+          label={t('chatSection.mdReaderMaxFileSizeMB')}
+          hint={t('chatSection.mdReaderMaxFileSizeMBHint')}
+          resetDisabled={maxFileSizeMB === defaultMaxFileSizeMB}
+          onReset={() => patchMd({ maxFileSizeMB: defaultMaxFileSizeMB })}
+        >
+          <NumberStepper
+            value={maxFileSizeMB}
+            min={1}
+            max={50}
+            step={1}
+            unit="MB"
+            onChange={(v) => patchMd({ maxFileSizeMB: v })}
           />
         </SettingRow>
       </div>
@@ -3076,6 +3461,9 @@ type AddModalState =
   | { kind: 'closed' }
   | { kind: 'form'; label: string; mode: AddMode }
   | { kind: 'tos'; label: string; mode: AddMode }
+type ReLoginModalState =
+  | { kind: 'closed' }
+  | { kind: 'form'; acct: AccountShape; mode: AddMode }
 
 // Mirror of the backend's ACCOUNT_PALETTE in lib.rs. Kept in sync by
 // convention — both lists are the same 12 hex values, in the same
@@ -5096,6 +5484,7 @@ function AccountsSection() {
   const [loadError, setLoadError] = useState<string | null>(null)
   const [refreshingId, setRefreshingId] = useState<string | null>(null)
   const [add, setAdd] = useState<AddModalState>({ kind: 'closed' })
+  const [reLogin, setReLogin] = useState<ReLoginModalState>({ kind: 'closed' })
   const [login, setLogin] = useState<LoginInFlight | null>(null)
   const [remove, setRemove] = useState<RemoveConfirm | null>(null)
   // Inline-rename state: the account being edited + the in-flight label.
@@ -5351,6 +5740,62 @@ function AccountsSection() {
       await reload()
     } catch (e) {
       console.error('[glyph account] set_default failed', e)
+    }
+  }
+
+  // Re-login rotates credentials inside the existing per-account configDir
+  // (accounts/<uuid>/), so a 401 caused by an expired token is fixed
+  // without losing the account's session history or its per-account
+  // settings.json. The standalone `claude /login` CLI command writes to
+  // ~/.claude/ instead — that path does NOT reach this account's spawn.
+  //
+  // Pre-selects the mode that was last recorded on the account so the
+  // common case is one click. Falls back to claudeai for accounts that
+  // were added before authMethod was tracked, or that the CLI hasn't
+  // refreshed yet.
+  const startReLogin = (acct: AccountShape) => {
+    // The CLI's `authMethod` field is opaque text — we don't pin the
+    // exact strings here. Substring-matching on "console" or "api"
+    // catches the developer-Console / API-key family across CLI
+    // versions; everything else defaults to claudeai (the common case).
+    // Worst case the heuristic guesses wrong, the user flips the other
+    // radio in the modal — that's exactly what the modal is for.
+    const lastRaw = acct.lastKnown.authMethod ?? ''
+    const last = lastRaw.toLowerCase()
+    const mode: AddMode =
+      last.includes('console') || last.includes('api') ? 'console' : 'claudeai'
+    console.info('[glyph account] relogin open', {
+      id: acct.id,
+      label: acct.label,
+      currentAuthMethod: lastRaw || null,
+      preselectedMode: mode,
+    })
+    setReLogin({ kind: 'form', acct, mode })
+  }
+
+  const submitReLogin = async () => {
+    if (reLogin.kind !== 'form') return
+    const { acct, mode } = reLogin
+    console.info('[glyph account] relogin dispatch', { id: acct.id, mode })
+    setReLogin({ kind: 'closed' })
+    setLogin({
+      accountId: acct.id,
+      label: acct.label,
+      mode,
+      url: null,
+      error: null,
+    })
+    try {
+      await invoke('glyph_login_account', { accountId: acct.id, mode })
+    } catch (e) {
+      console.error('[glyph account] relogin failed', e)
+      setLogin({
+        accountId: acct.id,
+        label: acct.label,
+        mode,
+        url: null,
+        error: String(e),
+      })
     }
   }
 
@@ -5630,6 +6075,26 @@ function AccountsSection() {
                       {t('accounts.setDefault')}
                     </button>
                   )}
+                  {/* Re-login dispatches glyph_login_account against the
+                   *  existing accountId, so credentials land in the
+                   *  account's pinned configDir (accounts/<uuid>/) rather
+                   *  than in the global ~/.claude/. Amber accent when the
+                   *  account is in a logged-out state so the fix is
+                   *  visually obvious; neutral otherwise. */}
+                  <button
+                    type="button"
+                    onClick={() => startReLogin(acct)}
+                    disabled={login !== null}
+                    className={
+                      'text-xs px-2 py-1 rounded whitespace-nowrap disabled:opacity-50 ' +
+                      (status === false
+                        ? 'text-amber-700 bg-amber-50 hover:bg-amber-100'
+                        : 'text-fg-1 hover:bg-surface-2')
+                    }
+                    title={t('accounts.reLoginTitle')}
+                  >
+                    {t('accounts.reLogin')}
+                  </button>
                   <button
                     type="button"
                     onClick={() => void refresh(acct)}
@@ -5793,6 +6258,65 @@ function AccountsSection() {
           onCancel={() => setAdd({ kind: 'closed' })}
           onAccept={() => void acceptTosAndAdd()}
         />
+      )}
+
+      {/* ── Re-login mode picker: same shape as add modal but no label
+       *  field (the account already has one). Submitting rotates into
+       *  the shared LoginInFlight stream below. */}
+      {reLogin.kind === 'form' && (
+        <div className="fixed inset-0 z-40 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-surface-0 rounded-lg shadow-xl max-w-md w-full p-5 flex flex-col gap-4">
+            <h3 className="text-base font-semibold text-fg-1">
+              {t('accounts.reLoginModalTitle')}
+              <span dir="auto"> {reLogin.acct.label}</span>
+            </h3>
+            <p className="text-xs text-fg-2">{t('accounts.reLoginModalBody')}</p>
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                onClick={() => setReLogin({ ...reLogin, mode: 'claudeai' })}
+                className={
+                  'text-start rounded border px-3 py-2 ' +
+                  (reLogin.mode === 'claudeai'
+                    ? 'border-fg-1 bg-surface-1'
+                    : 'border-default hover:bg-surface-1')
+                }
+              >
+                <div className="text-sm font-medium">{t('accounts.modeClaudeai')}</div>
+                <div className="text-xs text-fg-2 mt-0.5">{t('accounts.modeClaudeaiHint')}</div>
+              </button>
+              <button
+                type="button"
+                onClick={() => setReLogin({ ...reLogin, mode: 'console' })}
+                className={
+                  'text-start rounded border px-3 py-2 ' +
+                  (reLogin.mode === 'console'
+                    ? 'border-fg-1 bg-surface-1'
+                    : 'border-default hover:bg-surface-1')
+                }
+              >
+                <div className="text-sm font-medium">{t('accounts.modeConsole')}</div>
+                <div className="text-xs text-fg-2 mt-0.5">{t('accounts.modeConsoleHint')}</div>
+              </button>
+            </div>
+            <div className="flex items-center justify-end gap-2 mt-2">
+              <button
+                type="button"
+                onClick={() => setReLogin({ kind: 'closed' })}
+                className="px-3 py-1.5 text-sm text-fg-1 hover:bg-surface-2 rounded"
+              >
+                {t('accounts.cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => void submitReLogin()}
+                className="px-3 py-1.5 text-sm rounded bg-fg-1 text-white hover:bg-fg-1"
+              >
+                {t('accounts.addContinue')}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* ── Login in flight: shows OAuth URL + cancel ── */}

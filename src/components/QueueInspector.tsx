@@ -49,6 +49,14 @@ export interface QueueInspectorProps {
   // entry and the matching pending bubble.
   onSendNow: (id: string) => void
   onRemove: (id: string) => void
+  // Edit-in-place save. The App-side handler stamps editedAtMs and
+  // mirrors the new text onto the matching pending bubble. Position
+  // in the queue is preserved.
+  onEditSave: (id: string, newText: string) => void
+  // One-step reorder. Called when the user clicks the row's up/down
+  // arrow. The handler is bounds-safe; this component just disables
+  // the arrows at the edges for visual clarity.
+  onReorder: (id: string, direction: 'up' | 'down') => void
 }
 
 function detectDir(text: string): 'rtl' | 'ltr' {
@@ -81,9 +89,55 @@ export function QueueInspector({
   onClose,
   onSendNow,
   onRemove,
+  onEditSave,
+  onReorder,
 }: QueueInspectorProps) {
   const { t } = useTranslation(['chat', 'common'])
   const popoverRef = useRef<HTMLDivElement | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+
+  // Edit-in-place state. Only one row can be edited at a time. Click
+  // a row's preview text → editingId becomes that id, editingText is
+  // seeded with the current text. Save fires onEditSave(id, newText)
+  // and clears the edit state; cancel just clears.
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editingText, setEditingText] = useState<string>('')
+
+  // If the edited item is drained or removed while edit mode is open,
+  // bail cleanly so the textarea doesn't reference a phantom id. The
+  // user's edit-in-progress is lost — they were warned by the missing
+  // item from the row list — and the next click can start fresh.
+  useEffect(() => {
+    if (editingId && !items.some((i) => i.id === editingId)) {
+      console.info('[glyph queue] item edit cancel', {
+        sessionUid,
+        id: editingId,
+        reason: 'item-vanished',
+      })
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: derived-state cleanup; the edited item has disappeared from the queue (drained or removed), so the editingId is now stale and must be cleared. Matches App.tsx's set-state-in-effect call sites for the same pattern (auto-close when external state invalidates the open flag).
+      setEditingId(null)
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- justified: paired with the editingId clear above for the same derived-state cleanup.
+      setEditingText('')
+    }
+  }, [editingId, items, sessionUid])
+
+  // Auto-focus the textarea the moment we enter edit mode. The
+  // setTimeout(0) defers focus until after React commits the textarea
+  // into the DOM so .focus() targets a real element.
+  useEffect(() => {
+    if (!editingId) return
+    const handle = window.setTimeout(() => {
+      textareaRef.current?.focus()
+      // Move caret to end so the user can keep typing without
+      // selecting-and-overwriting the existing content.
+      const el = textareaRef.current
+      if (el) {
+        const end = el.value.length
+        el.setSelectionRange(end, end)
+      }
+    }, 0)
+    return () => window.clearTimeout(handle)
+  }, [editingId])
 
   // `now` lives in state so the render path stays pure (no Date.now()
   // call during render). The effect below refreshes it immediately on
@@ -184,13 +238,67 @@ export function QueueInspector({
             {t('chat:queue.inspector.empty')}
           </li>
         ) : (
-          items.map((item) => {
+          items.map((item, idx) => {
+            const isEditing = editingId === item.id
+            const canMoveUp = idx > 0
+            const canMoveDown = idx < items.length - 1
             const collapsed = item.text.replace(/\s+/g, ' ').trim()
             const dir = detectDir(collapsed)
             const truncated =
               collapsed.length > PREVIEW_MAX
                 ? collapsed.slice(0, PREVIEW_MAX) + '…'
                 : collapsed
+            const startEdit = () => {
+              console.info('[glyph queue] item edit start', {
+                sessionUid,
+                id: item.id,
+                lenBefore: item.text.length,
+              })
+              setEditingId(item.id)
+              setEditingText(item.text)
+            }
+            const commitEdit = () => {
+              const next = editingText
+              // Empty / whitespace-only edits are treated as "I changed
+              // my mind, but I don't want to lose the message either."
+              // Decision: keep the original text, close the editor,
+              // log as a cancel. Sending a queued message that's
+              // effectively blank would just produce a confusing
+              // empty bubble on Claude's side once it drains.
+              if (next.trim() === '') {
+                console.info('[glyph queue] item edit cancel', {
+                  sessionUid,
+                  id: item.id,
+                  reason: 'empty-text',
+                })
+                setEditingId(null)
+                setEditingText('')
+                return
+              }
+              // No-change edits skip the editedAtMs stamp so we don't
+              // pollute the <glyph:queued/> tag with a phantom edit
+              // marker on a save the user didn't actually change.
+              if (next === item.text) {
+                console.info('[glyph queue] item edit cancel', {
+                  sessionUid,
+                  id: item.id,
+                  reason: 'unchanged',
+                })
+              } else {
+                onEditSave(item.id, next)
+              }
+              setEditingId(null)
+              setEditingText('')
+            }
+            const cancelEdit = () => {
+              console.info('[glyph queue] item edit cancel', {
+                sessionUid,
+                id: item.id,
+                reason: 'user-cancel',
+              })
+              setEditingId(null)
+              setEditingText('')
+            }
             return (
               <li key={item.id} className="px-3 py-2 flex items-start gap-2">
                 <div className="flex-1 min-w-0">
@@ -220,37 +328,120 @@ export function QueueInspector({
                       </span>
                     )}
                   </div>
-                  <div
-                    dir={dir}
-                    className="text-sm text-fg-1 truncate"
-                    title={collapsed}
-                  >
-                    {truncated || ' '}
+                  {isEditing ? (
+                    <>
+                      <textarea
+                        ref={textareaRef}
+                        value={editingText}
+                        onChange={(e) => setEditingText(e.target.value)}
+                        onKeyDown={(e) => {
+                          // Cmd+Enter / Ctrl+Enter saves. Mirrors the
+                          // composer's submit shortcut so muscle memory
+                          // carries over.
+                          if (
+                            e.key === 'Enter' &&
+                            (e.ctrlKey || e.metaKey)
+                          ) {
+                            e.preventDefault()
+                            commitEdit()
+                            return
+                          }
+                          // Esc cancels edit. stopPropagation so the
+                          // popover's global Esc handler doesn't ALSO
+                          // close the whole inspector — the user only
+                          // wanted to back out of this row's edit.
+                          if (e.key === 'Escape') {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            cancelEdit()
+                          }
+                        }}
+                        aria-label={t('chat:queue.inspector.editPlaceholder')}
+                        dir="auto"
+                        rows={4}
+                        className="w-full text-sm text-fg-1 bg-surface-0 border border-amber-300 rounded-md p-2 focus:outline-none focus:ring-2 focus:ring-amber-400"
+                      />
+                      <div className="flex items-center gap-2 mt-2 justify-end">
+                        <button
+                          type="button"
+                          onClick={cancelEdit}
+                          className="text-xs px-3 py-1 rounded-md text-fg-2 hover:bg-fg-3/10 focus:outline-none focus:ring-2 focus:ring-fg-3/40"
+                        >
+                          {t('chat:queue.inspector.cancel')}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={commitEdit}
+                          className="text-xs px-3 py-1 rounded-md bg-amber-600 text-white hover:bg-amber-700 focus:outline-none focus:ring-2 focus:ring-amber-300"
+                        >
+                          {t('chat:queue.inspector.save')}
+                        </button>
+                      </div>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={startEdit}
+                      aria-label={t('chat:queue.inspector.edit')}
+                      dir={dir}
+                      className="w-full text-start text-sm text-fg-1 truncate cursor-text rounded-sm hover:bg-amber-50 focus:outline-none focus:ring-2 focus:ring-amber-300"
+                      title={collapsed}
+                    >
+                      {truncated || ' '}
+                    </button>
+                  )}
+                </div>
+                {!isEditing && (
+                  <div className="flex items-center gap-1 shrink-0">
+                    {/* Up / Down arrows for one-step reorder. Direction-
+                        agnostic glyphs (vertical), so RTL doesn't flip
+                        them. Disabled (not just hidden) at the edges so
+                        the button row stays a stable width — the eye
+                        doesn't have to re-find the send-now / remove
+                        controls as items move around. */}
+                    <button
+                      type="button"
+                      onClick={() => onReorder(item.id, 'up')}
+                      disabled={!canMoveUp}
+                      aria-label={t('chat:queue.inspector.moveUp')}
+                      title={t('chat:queue.inspector.moveUp')}
+                      className="text-xs px-1.5 py-1 rounded-md text-fg-2 hover:bg-amber-100 disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-amber-300"
+                    >
+                      <span aria-hidden>▲</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onReorder(item.id, 'down')}
+                      disabled={!canMoveDown}
+                      aria-label={t('chat:queue.inspector.moveDown')}
+                      title={t('chat:queue.inspector.moveDown')}
+                      className="text-xs px-1.5 py-1 rounded-md text-fg-2 hover:bg-amber-100 disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed focus:outline-none focus:ring-2 focus:ring-amber-300"
+                    >
+                      <span aria-hidden>▼</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onSendNow(item.id)}
+                      aria-label={t('chat:queue.inspector.sendNow')}
+                      title={t('chat:queue.inspector.sendNow')}
+                      className="text-xs px-2 py-1 rounded-md text-amber-800 hover:bg-amber-100 focus:outline-none focus:ring-2 focus:ring-amber-300"
+                    >
+                      {/* Right-pointing triangle reads as "play / fire" in both LTR
+                          and RTL contexts because the symbol itself is direction-
+                          agnostic to most users. Aria label disambiguates. */}
+                      <span aria-hidden>▶</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRemove(item.id)}
+                      aria-label={t('chat:queue.inspector.remove')}
+                      title={t('chat:queue.inspector.remove')}
+                      className="text-xs px-2 py-1 rounded-md text-fg-2 hover:bg-red-50 hover:text-red-700 focus:outline-none focus:ring-2 focus:ring-red-300"
+                    >
+                      <span aria-hidden>×</span>
+                    </button>
                   </div>
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => onSendNow(item.id)}
-                    aria-label={t('chat:queue.inspector.sendNow')}
-                    title={t('chat:queue.inspector.sendNow')}
-                    className="text-xs px-2 py-1 rounded-md text-amber-800 hover:bg-amber-100 focus:outline-none focus:ring-2 focus:ring-amber-300"
-                  >
-                    {/* Right-pointing triangle reads as "play / fire" in both LTR
-                        and RTL contexts because the symbol itself is direction-
-                        agnostic to most users. Aria label disambiguates. */}
-                    <span aria-hidden>▶</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onRemove(item.id)}
-                    aria-label={t('chat:queue.inspector.remove')}
-                    title={t('chat:queue.inspector.remove')}
-                    className="text-xs px-2 py-1 rounded-md text-fg-2 hover:bg-red-50 hover:text-red-700 focus:outline-none focus:ring-2 focus:ring-red-300"
-                  >
-                    <span aria-hidden>×</span>
-                  </button>
-                </div>
+                )}
               </li>
             )
           })

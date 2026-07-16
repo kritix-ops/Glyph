@@ -294,6 +294,18 @@ const en: HeResources = {
       pin: 'Pin it',
       notNow: 'Not now',
       dontAsk: "Don't ask for this folder",
+      // Pending + error labels for the primary button. "Try again"
+      // replaces "Pin it" after a failure so the primary action stays
+      // unambiguous. The error string itself comes from Rust and is
+      // rendered verbatim.
+      pinning: 'Pinning…',
+      retry: 'Try again',
+      // Recovery actions surfaced only after a failed apply. "Switch
+      // account" opens the manual picker so the user can pick a
+      // different signed-in account; "Sign in to GitHub" launches the
+      // device-code flow (browser + one-time code).
+      switchAccount: 'Switch account…',
+      signIn: 'Sign in to GitHub…',
     },
     workspaceBand: {
       empty: 'Choose workspace…',
@@ -323,6 +335,7 @@ const en: HeResources = {
       voiceStartAuto: 'Start voice dictation (Hebrew + English, auto-detect)',
       jumpToLatest: 'Jump to latest message',
       showNewMessages: '↓ Show new messages',
+      resizeHandle: 'Drag to resize the composer',
     },
     codeCopy: {
       copy: 'Copy',
@@ -360,6 +373,31 @@ const en: HeResources = {
       many: '{{count}} messages in queue',
       autoSend: 'Auto-sending in a moment - speak again to cancel',
       autoSendCountdown: 'Auto-sending in {{seconds}}s - speak again to cancel',
+      // _plans/2026-05-27-queue-inspector.md. Aria label for the chip
+      // button that opens the inspector panel.
+      inspectorButtonLabel: 'Open queue inspector',
+      inspector: {
+        title: 'Queued messages',
+        empty: 'No messages in queue',
+        added: 'added {{relative}}',
+        edited: 'edited {{relative}}',
+        justNow: 'just now',
+        lessThanMinute: 'less than a minute ago',
+        minuteAgo: '1 minute ago',
+        minutesAgo: '{{count}} minutes ago',
+        hourAgo: '1 hour ago',
+        hoursAgo: '{{count}} hours ago',
+        attachments_one: '1 attachment',
+        attachments_many: '{{count}} attachments',
+        sendNow: 'Send now',
+        remove: 'Remove from queue',
+        edit: 'Edit this message',
+        editPlaceholder: 'Edit message',
+        save: 'Save',
+        cancel: 'Cancel',
+        moveUp: 'Move up (closer to the front of the queue)',
+        moveDown: 'Move down (further from the front of the queue)',
+      },
     },
     toolbar: {
       model: 'Model',
@@ -433,6 +471,27 @@ const en: HeResources = {
       openExternal: 'Open in default app',
       previewFailed: "Couldn't preview this attachment.",
     },
+    // _plans/2026-05-27-md-reader-overlay.md. In-app markdown / text
+    // reader modal opened by clicking a file mention in chat.
+    mdReader: {
+      dialogLabel: 'File reader',
+      openExternal: 'Open with default app',
+      revealInFolder: 'Reveal in folder',
+      close: 'Close (Esc)',
+      loading: 'Loading…',
+      errNotFoundTitle: "Can't open this file",
+      errNotFoundBody: "The file doesn't exist at the resolved path.",
+      errNotFileTitle: 'Not a file',
+      errNotFileBody: 'The resolved path points to a folder, not a file.',
+      errTooLargeTitle: 'File too large to preview here',
+      errTooLargeBody:
+        'This file is {{sizeMB}} MB, above the {{limitMB}} MB preview limit. Open it with your default app instead.',
+      errReadTitle: "Can't preview this file",
+      errNoCwdTitle: 'No workspace to resolve against',
+      errNoCwdBody:
+        'This is a relative path but no workspace is active. Open a project first, then try again.',
+      errBadPathTitle: 'Invalid path',
+    },
     thinking: {
       label: 'Thinking',
       labelRedacted: 'Thinking (redacted)',
@@ -482,6 +541,28 @@ const en: HeResources = {
     thinkingStatus: {
       label: 'Claude is thinking…',
       elapsed: '{{seconds}}s',
+    },
+    // _plans/2026-05-28-live-activity-indicator.md. Anchored pill that
+    // surfaces the latest in-flight activity above the composer. Kind
+    // labels stay short so the pill fits a single line at narrow
+    // widths; the snippet beside the label carries the real content.
+    liveActivity: {
+      kindLabel: {
+        thinking: 'Thinking',
+        tool: 'Running',
+        text: 'Writing',
+        waiting: 'Waiting',
+        processing: 'Processing',
+      },
+      jumpHint: 'Jump to live block',
+    },
+    // _plans/2026-05-29-sticky-prompt-header.md. Pinned header at
+    // the top of the chat scroll showing the user prompt that the
+    // response currently in view is answering.
+    stickyPromptHeader: {
+      ariaLabel: 'Currently replying to',
+      jumpHint: 'Jump to this prompt',
+      attachmentsMore: '+{{count}} more',
     },
     historySearch: {
       header: 'Search history',
@@ -966,6 +1047,11 @@ const en: HeResources = {
       loginFail: 'Sign-in failed: ',
       defaultBadge: 'Default',
       setDefault: 'Set as default',
+      reLogin: 'Re-login',
+      reLoginTitle: 'Re-authenticate this account (use when credentials expire or you hit a 401)',
+      reLoginModalTitle: 'Re-authenticate',
+      reLoginModalBody:
+        "We'll rotate this account's credentials inside Glyph. Your sessions and per-account settings stay intact.",
       refresh: 'Refresh status',
       remove: 'Remove account',
       removeConfirmTitle: 'Remove ',
@@ -1154,8 +1240,8 @@ const en: HeResources = {
         'How much air to leave between messages. Compact for quick scanning, comfortable for long reads.',
       composerHeight: 'Composer height',
       composerHeightHint:
-        'Minimum height of the composer when empty (pixels). Range: 36-200.',
-      soon: 'Coming soon: sidebar widths, open/closed state at startup, max composer height.',
+        'Idle height of the composer (pixels). You can also drag the grip on top of the composer to resize it directly. Range: 36-600.',
+      soon: 'Coming soon: sidebar widths, open/closed state at startup.',
     },
     composerSection: {
       title: 'Composer',
@@ -1223,6 +1309,13 @@ const en: HeResources = {
       todosMissedUsageReminder: 'Catch-up reminder on missed turns',
       todosMissedUsageReminderHint:
         'If Claude executes three or more tool calls without recording a plan, the next turn gets an extra reminder to use the tool. Silent for you - the reminder lands in the prompt, not the chat.',
+      // _plans/2026-05-27-queue-inspector.md. Tell Claude when each
+      // queued message was actually typed via a <glyph:queued/> tag
+      // prepended on drain.
+      queueGroupTitle: 'Message queue',
+      queueTellClaudeWhenQueued: 'Tell Claude when messages were queued',
+      queueTellClaudeWhenQueuedHint:
+        "When you keep typing while Claude is still responding, those messages queue up and send after the current turn finishes. With this on (default), each queued message reaches Claude with a tiny timing tag that tells it when you actually wrote it - so it understands these are follow-ups, not fresh interrupts. Off makes queued messages indistinguishable from immediate ones.",
       // _plans/2026-05-27-md-reader-overlay.md. In-app reader for .md /
       // .txt / .log mentions in chat. Master toggle + autolink behavior
       // + reader display tunables.
@@ -1251,6 +1344,20 @@ const en: HeResources = {
       mdReaderMaxFileSizeMB: 'Max file size to preview (MB)',
       mdReaderMaxFileSizeMBHint:
         'Files larger than this skip the in-modal preview and show an "Open with default app" fallback instead, to keep the renderer responsive.',
+      // _plans/2026-05-28-live-activity-indicator.md. Anchored pill
+      // above the composer that surfaces what Claude is doing right
+      // now (thinking / running a tool / writing / processing).
+      liveActivityGroupTitle: 'Live activity indicator',
+      liveActivityEnabled: 'Show what Claude is doing above the composer',
+      liveActivityEnabledHint:
+        'A compact pill anchored above the input shows the latest activity from Claude while a turn is in flight - thinking text, the tool being run, or the line being written. Click it to jump to the live card in the chat. Off = no pill, chat is unchanged otherwise.',
+      // _plans/2026-05-29-sticky-prompt-header.md. Pinned header at
+      // the top of the chat scroll showing the user prompt for the
+      // response currently in view.
+      stickyPromptHeaderGroupTitle: 'Sticky prompt header',
+      stickyPromptHeaderEnabled: 'Pin the active prompt at the top of the chat',
+      stickyPromptHeaderEnabledHint:
+        "As you scroll through Claude's long response, a pinned row at the top of the chat shows the prompt that response is answering. The header swaps as you scroll between turns and disappears once the prompt itself is back on screen. Click it to jump back to the prompt.",
     },
     defaultsSection: {
       title: 'Defaults for new sessions',
@@ -1630,6 +1737,14 @@ const en: HeResources = {
     askUser: {
       headerSent: 'AskUserQuestion · sent',
       headerAsking: 'AskUserQuestion · Claude is asking',
+      // _plans/2026-06-22-stale-permission-requests.md. Stale-card
+      // wording shown when the underlying MCP request_id is gone
+      // (typically after an app restart). Matter-of-fact tone so the
+      // user knows what to do next instead of seeing the raw
+      // "no pending request <uuid>" backend error.
+      headerStale: 'AskUserQuestion · this question is no longer active',
+      statusStale:
+        "This question was saved from an earlier session. Claude isn't waiting for an answer anymore — send a new message to continue, and Claude can ask again if it still needs to.",
       otherOption: 'Other…',
       otherPlaceholder: 'Type your free-text answer…',
       statusSent: 'Your answers were sent to Claude.',
@@ -1643,6 +1758,11 @@ const en: HeResources = {
     exitPlanMode: {
       headerAsking: 'ExitPlanMode · Claude is asking for your approval',
       headerSent: 'ExitPlanMode · selected: {{choice}}',
+      // _plans/2026-06-22-stale-permission-requests.md. Same stale-card
+      // contract as askUser.headerStale / askUser.statusStale.
+      headerStale: 'ExitPlanMode · this request is no longer active',
+      statusStale:
+        "This plan was saved from an earlier session. Claude isn't waiting for your approval anymore — send a new message to continue and Claude will propose an updated plan.",
       noPlan: '(no plan content)',
       customPlaceholder:
         'Type a custom instruction for Claude… (e.g.: "Approve but skip step 3", "Change approach to X")',

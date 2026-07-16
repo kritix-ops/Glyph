@@ -22,7 +22,23 @@ const SPLASH_LABEL: &str = "splash";
 const MAIN_LABEL: &str = "main";
 const FADE_MS: u64 = 200;
 const POST_FADE_STAGGER_MS: u64 = 50;
+
+// Watchdog timeout is build-mode dependent (_plans/2026-05-26-watchdog-dev-tuning.md).
+// In release builds the bundled JS parses fast — React's first paint and the
+// glyph-ready emit land well under a second on Yoav's machine, so 4s is
+// generous headroom for the "React crashed at mount" failure mode the
+// watchdog actually protects against. In debug builds (`npm run tauri dev`)
+// Vite has to cold-compile main.tsx + every import on first request, which
+// pushes glyph-ready out to 6-10s on the same machine — the 4s value would
+// fire mid-boot and reveal a blank chromed main window. 15s in dev gives
+// the cold compile the time it needs while still bounding the worst-case
+// stranded-splash scenario.
+#[cfg(debug_assertions)]
+const WATCHDOG_MS: u64 = 15_000;
+#[cfg(not(debug_assertions))]
 const WATCHDOG_MS: u64 = 4_000;
+
+const BUILD_MODE: &str = if cfg!(debug_assertions) { "debug" } else { "release" };
 
 // Tracks whether the main window has been revealed yet. The first
 // caller (whichever fires first — glyph-ready or watchdog) wins; the
@@ -253,10 +269,11 @@ pub fn install_ready_listener(app: &AppHandle) {
     eprintln!("[boot ready] listener installed (one-shot)");
 }
 
-// Arm the 4-second watchdog. If glyph-ready never arrives (React crash,
-// bundle parse failure, dev tools blocking page load), this kicks in
-// and force-closes the splash + shows the main window so the user
-// isn't stuck on a frozen splash forever.
+// Arm the watchdog. If glyph-ready never arrives (React crash, bundle
+// parse failure, dev tools blocking page load), this kicks in and
+// force-closes the splash + shows the main window so the user isn't
+// stuck on a frozen splash forever. Timeout is build-mode dependent —
+// see WATCHDOG_MS at the top of this file for the rationale.
 pub fn arm_watchdog(app: &AppHandle) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -266,12 +283,15 @@ pub fn arm_watchdog(app: &AppHandle) {
             return;
         }
         eprintln!(
-            "[splash watchdog] fired after {}ms without glyph-ready",
-            WATCHDOG_MS
+            "[splash watchdog] fired after {}ms without glyph-ready ({} build)",
+            WATCHDOG_MS, BUILD_MODE
         );
         force_close_splash_then_reveal(&handle, "watchdog");
     });
-    eprintln!("[splash watchdog] armed for {}ms", WATCHDOG_MS);
+    eprintln!(
+        "[splash watchdog] armed for {}ms ({} build)",
+        WATCHDOG_MS, BUILD_MODE
+    );
 }
 
 // Convenience for the no-splash code path: reveals the main window

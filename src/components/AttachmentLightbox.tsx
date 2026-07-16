@@ -22,8 +22,22 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { invoke } from '@tauri-apps/api/core'
+import { invoke, convertFileSrc } from '@tauri-apps/api/core'
 import type { AttachmentLightboxItem } from './AttachmentLightbox.context'
+
+// Durable src for the media stage. `previewUrl` is a transient blob:
+// URL — stripped from messages on disk round-trip (fromPersisted) and
+// revoked when the composer unmounts — so any image opened from a
+// past bubble after a reload has no previewUrl. The on-disk path,
+// however, is permanent and lives inside the asset-protocol scope
+// ($APPLOCALDATA/**, see tauri.conf.json), so convertFileSrc(path)
+// is a safe always-available fallback. We prefer previewUrl when it
+// IS present to avoid a needless asset:// fetch for freshly-pasted
+// images already in-memory as blobs.
+function resolveMediaSrc(item: AttachmentLightboxItem): string {
+  if (item.previewUrl) return item.previewUrl
+  return convertFileSrc(item.path)
+}
 
 // ───────────────────────── component ─────────────────────────
 
@@ -210,33 +224,37 @@ export function AttachmentLightbox({
         className="max-h-[90vh] max-w-[90vw] flex items-center justify-center"
         onClick={(e) => e.stopPropagation()}
       >
-        {current.kind === 'image' && current.previewUrl ? (
+        {current.kind === 'image' ? (
           <img
-            src={current.previewUrl}
+            src={resolveMediaSrc(current)}
             alt={current.name}
             className="max-h-[90vh] max-w-[90vw] object-contain rounded shadow-2xl"
             draggable={false}
             onError={() =>
               console.warn('[glyph attachment lightbox] image load failed', {
                 path: current.path,
+                hadPreviewUrl: Boolean(current.previewUrl),
               })
             }
           />
-        ) : current.kind === 'video' && current.previewUrl ? (
+        ) : current.kind === 'video' ? (
           <video
-            src={current.previewUrl}
+            src={resolveMediaSrc(current)}
             controls
             preload="metadata"
             className="max-h-[90vh] max-w-[90vw] rounded shadow-2xl bg-black"
             onError={() =>
               console.warn('[glyph attachment lightbox] video load failed', {
                 path: current.path,
+                hadPreviewUrl: Boolean(current.previewUrl),
               })
             }
           />
         ) : (
-          // Defensive fallback — media kind with no previewUrl. Offer
-          // the OS default app so the user isn't dead-ended.
+          // Defensive fallback — non-media kind reached the lightbox
+          // (shouldn't happen given the chip routes non-media via
+          // open_with_default_app). Offer the OS default app so the
+          // user isn't dead-ended.
           <div className="bg-surface-0 text-fg-1 rounded-xl px-6 py-8 flex flex-col items-center gap-3 max-w-md">
             <div className="text-sm text-center">
               {t('attachmentLightbox.previewFailed')}

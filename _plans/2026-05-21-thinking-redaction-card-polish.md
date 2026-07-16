@@ -1,7 +1,7 @@
 ---
 project: Glyph
 date: 2026-05-21
-status: approved (Yoav chose path C on 2026-05-21 after code audit)
+status: card polish shipped 2026-05-30 (commits f761bbf, ba18a05, 648e730); upstream feature request still outstanding
 parent: (none — small UX polish + upstream ask)
 phase: standalone
 duration: ~1 day for the card polish; upstream ask is fire-and-forget
@@ -130,7 +130,20 @@ Yoav captures the resulting URL back in this plan as a "Tracking" section once f
 
 ## Tracking
 
-- Anthropic feature request URL: _to fill in once filed_
+- Anthropic feature request URL: _not yet filed; Yoav owns_
+
+## Shipped
+
+Card polish landed across three commits, with the work bundled into broader changes:
+
+- `f761bbf` `fix(rtl,i18n): per-line direction on multi-line bubbles + extract hardcoded strings` — `ThinkingBubble` redacted branch rewrite (plain paragraph + "Why technically?" disclosure + per-paragraph dir + observability log), initial EN and HE i18n keys.
+- `ba18a05` `feat(qa): type-safety, observability, tests, CI, theme correctness, dep pinning` — this plan file.
+- `648e730` `feat(perf): ship Phase 1 startup-timing instrumentation` — Hebrew copy revisions from the hebrew-content-writer pass (אבל → אך, הגיעה → מגיעה, בהרצה עם → בעת הרצה עם, בקשה לפיצ׳ר → בקשת פיצ׳ר, second `חשיבה גלויה` → `תוכן החשיבה`).
+
+Outstanding, deferred to Yoav:
+
+- File the Anthropic feature request (draft body in the "Upstream feature request" section above).
+- Optionally annotate `f761bbf` via `git notes` so the thinking-card change is findable by topic in git history (the commit subject does not mention thinking).
 
 ## Open questions
 

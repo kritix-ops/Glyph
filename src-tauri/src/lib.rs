@@ -511,7 +511,6 @@ async fn start_session(
         // it via the Glyph todo MCP tools. Text matches the plan so
         // future contributors can audit prompt-against-plan. Gated
         // by `chat.todos.systemPromptNudge` (default ON).
-        //
         // Master toggle gates the nudge too - if the user turned the
         // whole todos feature off, no system-prompt block either.
         let todos_master_enabled =
@@ -1542,12 +1541,117 @@ fn state_file_path_for(
 #[tauri::command]
 async fn load_sessions(webview: tauri::WebviewWindow) -> Result<Value, String> {
     let label = webview.label().to_string();
-    let path = state_file_path_for(webview.app_handle(), &label)?;
+    let app = webview.app_handle();
+    let path = state_file_path_for(app, &label)?;
     if !path.exists() {
         return Ok(Value::Array(vec![]));
     }
     let s = std::fs::read_to_string(&path).map_err(|e| format!("read failed: {}", e))?;
-    serde_json::from_str::<Value>(&s).map_err(|e| format!("parse failed: {}", e))
+    let mut value: Value =
+        serde_json::from_str(&s).map_err(|e| format!("parse failed: {}", e))?;
+
+    // _plans/2026-06-22-stale-permission-requests.md.
+    //
+    // McpPendingRequests is an in-memory HashMap that starts empty on every
+    // app launch. Disk-persisted tool bubbles with permission_request_id +
+    // status:"running" survive across restarts, so on first load they
+    // appear as if the question were still live — but the matching oneshot
+    // sender is gone. Clicking Send would fail with a raw "no pending
+    // request <uuid>" error from glyph_respond_permission (see
+    // src/App.tsx AskUserQuestionCard.submit). Sanitize the JSON before
+    // handing it to React so those bubbles render in their terminal
+    // "stale" state instead of pretending to still be interactive.
+    let pending_state: tauri::State<McpPendingRequests> = app.state();
+    let live_ids: std::collections::HashSet<String> = pending_state
+        .0
+        .lock()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    sanitize_stale_permission_requests(&mut value, &live_ids);
+
+    Ok(value)
+}
+
+// Walks the loaded sessions JSON and marks every tool message whose
+// permission_request_id is NOT in the live pending map as terminally
+// stale: status flips to "error", a `staleRequest: true` flag is
+// added, and the request_id is removed so the React cards
+// (AskUserQuestionCard, ExitPlanModeCard, StuckSessionCard) render
+// frozen with a "this prompt expired" note instead of an interactive
+// submit button that points at a dead request_id.
+//
+// Only running tools are touched. Tools already in status "done" or
+// "error" are terminal — claude has already seen the result, the user
+// has already moved on, and the disk-persisted permission_request_id
+// is a stale breadcrumb the model never needs to interact with again.
+//
+// Tolerates both the object root (`{sessions: [...], archivedSessions:
+// [...], ...}` — current shape) and the legacy bare-array root that
+// older Glyph versions wrote, mirroring inject_or_heal_account_id.
+fn sanitize_stale_permission_requests(
+    value: &mut Value,
+    live_ids: &std::collections::HashSet<String>,
+) {
+    let sanitize_arr = |arr: &mut Vec<Value>| {
+        for session in arr.iter_mut() {
+            let Some(session_obj) = session.as_object_mut() else {
+                continue;
+            };
+            let Some(messages) = session_obj
+                .get_mut("messages")
+                .and_then(|x| x.as_array_mut())
+            else {
+                continue;
+            };
+            for msg in messages.iter_mut() {
+                let Some(msg_obj) = msg.as_object_mut() else {
+                    continue;
+                };
+                let Some(tool) = msg_obj.get_mut("tool").and_then(|x| x.as_object_mut())
+                else {
+                    continue;
+                };
+                let request_id = tool
+                    .get("permission_request_id")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let Some(request_id) = request_id else { continue };
+                let is_running = tool
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s == "running")
+                    .unwrap_or(false);
+                if !is_running {
+                    continue;
+                }
+                if live_ids.contains(&request_id) {
+                    continue;
+                }
+                let tool_name = tool
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                log::info!(
+                    "[mcp permission load] sanitize request_id={} tool={} reason=not_in_pending_map",
+                    request_id,
+                    tool_name
+                );
+                tool.insert("status".to_string(), Value::String("error".to_string()));
+                tool.insert("staleRequest".to_string(), Value::Bool(true));
+                tool.remove("permission_request_id");
+            }
+        }
+    };
+    if let Some(obj) = value.as_object_mut() {
+        for key in ["sessions", "archivedSessions"] {
+            if let Some(arr) = obj.get_mut(key).and_then(|x| x.as_array_mut()) {
+                sanitize_arr(arr);
+            }
+        }
+    } else if let Some(arr) = value.as_array_mut() {
+        sanitize_arr(arr);
+    }
 }
 
 #[tauri::command]
@@ -2079,19 +2183,40 @@ async fn glyph_take_pending_session(
 
 // Workspace persistence. Stored as a plain UTF-8 file so it is independent of
 // the sessions blob and survives schema changes there.
-fn workspace_file_path(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+//
+// Per-window keyed by webview label (matches `state_file_path_for`). The "main"
+// window keeps `workspace.txt` so the upgrade is lossless — popped-out and
+// spawned windows used to read the same shared file on mount (the "every
+// window inherits whatever was last picked anywhere" bug); they now get their
+// own file and start fresh until first pick.
+fn workspace_file_path_for(
+    app: &tauri::AppHandle,
+    label: &str,
+) -> Result<std::path::PathBuf, String> {
     let mut dir = app
         .path()
         .app_local_data_dir()
         .map_err(|e| format!("no app data dir: {}", e))?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir failed: {}", e))?;
-    dir.push("workspace.txt");
+    if label == "main" {
+        dir.push("workspace.txt");
+    } else {
+        // Same label sanitization as state_file_path_for — labels are
+        // generated server-side but belt-and-suspenders against any future
+        // caller passing path-traversal segments.
+        let safe: String = label
+            .chars()
+            .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        dir.push(format!("workspace-{}.txt", safe));
+    }
     Ok(dir)
 }
 
 #[tauri::command]
-async fn load_workspace(app: tauri::AppHandle) -> Result<Option<String>, String> {
-    let path = workspace_file_path(&app)?;
+async fn load_workspace(webview: tauri::WebviewWindow) -> Result<Option<String>, String> {
+    let label = webview.label().to_string();
+    let path = workspace_file_path_for(webview.app_handle(), &label)?;
     if !path.exists() {
         return Ok(None);
     }
@@ -2108,12 +2233,14 @@ async fn load_workspace(app: tauri::AppHandle) -> Result<Option<String>, String>
 }
 
 #[tauri::command]
-async fn save_workspace(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    let file = workspace_file_path(&app)?;
+async fn save_workspace(webview: tauri::WebviewWindow, path: String) -> Result<(), String> {
+    let label = webview.label().to_string();
+    let file = workspace_file_path_for(webview.app_handle(), &label)?;
     let mut tmp = file.clone();
     tmp.set_extension("txt.tmp");
-    std::fs::write(&tmp, path).map_err(|e| format!("write failed: {}", e))?;
+    std::fs::write(&tmp, &path).map_err(|e| format!("write failed: {}", e))?;
     std::fs::rename(&tmp, &file).map_err(|e| format!("rename failed: {}", e))?;
+    log::info!("[glyph workspace] save label={} path={}", label, path);
     Ok(())
 }
 
@@ -2227,6 +2354,55 @@ struct FsEntry {
 #[tauri::command]
 async fn read_file(path: String) -> Result<String, String> {
     std::fs::read_to_string(&path).map_err(|e| format!("read failed: {}", e))
+}
+
+// Lightweight pre-flight for the in-app markdown reader so we can refuse
+// to slurp huge files into a String. The reader calls this first; if
+// `size` exceeds the user's configured cap or `is_file` is false, it
+// shows a fallback state without invoking `read_file`. Returning a
+// struct (not three separate calls) keeps a single IPC round-trip on
+// the click path. Plan: _plans/2026-05-27-md-reader-overlay.md.
+#[derive(Serialize, Clone)]
+struct FileStat {
+    exists: bool,
+    is_file: bool,
+    size: u64,
+}
+
+#[tauri::command]
+async fn stat_file(path: String) -> Result<FileStat, String> {
+    let p = std::path::Path::new(&path);
+    log::info!("[md-reader stat] path={}", path);
+    match std::fs::metadata(p) {
+        Ok(m) => {
+            log::info!(
+                "[md-reader stat] ok exists=true is_file={} size={}",
+                m.is_file(),
+                m.len()
+            );
+            Ok(FileStat {
+                exists: true,
+                is_file: m.is_file(),
+                size: m.len(),
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            log::warn!(
+                "[md-reader stat] not-found path={} (verify the file exists at this exact path; \
+                 check parent directories, casing, and whether the cwd is what you expect)",
+                path
+            );
+            Ok(FileStat {
+                exists: false,
+                is_file: false,
+                size: 0,
+            })
+        }
+        Err(e) => {
+            log::warn!("[md-reader stat] failed path={} kind={:?} err={}", path, e.kind(), e);
+            Err(format!("stat failed ({:?}): {}", e.kind(), e))
+        }
+    }
 }
 
 #[tauri::command]
@@ -2527,6 +2703,66 @@ async fn glyph_respond_permission(
             Err(format!("no pending request {}", request_id))
         }
     }
+}
+
+// _plans/2026-06-22-stale-permission-requests.md follow-up.
+//
+// When the user cancels a session mid-permission-flow (e.g. claude is
+// awaiting an AskUserQuestion answer and the user hits Cancel), the
+// claude child gets `start_kill`'d in cancel_session above — but the
+// matching `McpPendingRequests` entries are not touched. Pre-fix
+// behavior: clicking Send on the now-orphaned card called
+// glyph_respond_permission, which found the entry, did
+// `let _ = tx.send(decision)` (silently Err because the receiver had
+// been dropped when the HTTP request future was cancelled), and
+// returned Ok. The user saw a "sent" card while claude was already
+// dead — exactly the kind of silent-success state principle 12 says
+// to avoid.
+//
+// This command lets the React side explicitly drain pending entries
+// belonging to a cancelled (or otherwise finalised) turn. Dropping
+// the senders is the entire effect — the matching HTTP handler
+// futures are already dropped on claude's death, so there is no
+// remote side to notify. Returns the count of entries actually
+// removed (useful for logs / tests).
+//
+// Auth: same as glyph_respond_permission — invoked only from the
+// React UI inside the Tauri webview, no remote callers.
+#[tauri::command]
+async fn glyph_drain_permissions(
+    app: AppHandle,
+    request_ids: Vec<String>,
+) -> Result<u32, String> {
+    if request_ids.is_empty() {
+        return Ok(0);
+    }
+    let pending: tauri::State<McpPendingRequests> = app.state();
+    let removed = drain_pending_requests(&pending, &request_ids)?;
+    log::info!(
+        "[mcp permission] drain requested={} removed={}",
+        request_ids.len(),
+        removed
+    );
+    Ok(removed)
+}
+
+// Inner removal so the unit tests can exercise the lock-and-strip
+// without spinning up a Tauri AppHandle.
+fn drain_pending_requests(
+    pending: &McpPendingRequests,
+    request_ids: &[String],
+) -> Result<u32, String> {
+    let mut map = pending
+        .0
+        .lock()
+        .map_err(|e| format!("pending map poisoned: {}", e))?;
+    let mut removed: u32 = 0;
+    for id in request_ids {
+        if map.remove(id).is_some() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 // _plans/2026-05-27-todos-mcp-only.md PR-C. Push the React-owned
@@ -7160,6 +7396,17 @@ struct ClaudeProjectSessionMeta {
     // JSONL is under a different account's dir, and `claude --resume`
     // fails with "No conversation found with session ID: …".
     account_id: Option<String>,
+    // The cwd claude was spawned under when this session was authored,
+    // parsed from the first JSONL line that carries a top-level `cwd`
+    // string field. Companion to `project_dir`: `project_dir` is the
+    // encoded directory name (lossy — `:` `\` `/` ` ` all collapse to
+    // `-`), while `cwd` is the original absolute path that can be
+    // passed back to `claude --resume` as `current_dir`. The frontend
+    // stamps this onto the freshly-created tab so the resume turn
+    // spawns under the SAME cwd the JSONL lives under. Without this,
+    // sidebar opens inherit the window's current workspace and
+    // `--resume` looks under the wrong project dir.
+    cwd: Option<String>,
 }
 
 // Per-session cap on the searchable text we ship to the frontend. 16
@@ -7299,6 +7546,29 @@ fn parse_first_user_message(preview: &str) -> (String, Option<String>) {
     (String::from("(אין תוכן)"), None)
 }
 
+// Scan the head of a session JSONL for the first line that carries a
+// top-level `cwd` string field. Claude writes every event line with a
+// `cwd` (the working directory the spawn ran in) — we use the first
+// one we find as the canonical cwd for this session. Returned to the
+// frontend so a sidebar-opened tab can be born with the correct
+// workspaceCwd instead of inheriting the window's current workspace.
+// Pairs with `account_id` for the two-axis routing problem (account +
+// cwd) that `claude --resume` needs to find the JSONL.
+fn parse_session_cwd(preview: &str) -> Option<String> {
+    for line in preview.lines() {
+        let value: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if let Some(c) = value.get("cwd").and_then(|v| v.as_str()) {
+            if !c.is_empty() {
+                return Some(c.to_string());
+            }
+        }
+    }
+    None
+}
+
 // Scan a single project directory's JSONL files and return their
 // metadata. Used by both the current-project and all-projects entry
 // points. Skips files that aren't `.jsonl`, files we can't read, and
@@ -7369,6 +7639,12 @@ fn scan_claude_project_dir(
         let (title, first_timestamp) = parse_first_user_message(&preview);
         let search_preview =
             extract_search_preview(&preview, SEARCH_PREVIEW_CAP_BYTES);
+        let session_cwd = parse_session_cwd(&preview);
+        log::info!(
+            "[glyph sessions claude] meta cwd resolved sid={} cwd={:?}",
+            session_id.get(..8).unwrap_or(session_id.as_str()),
+            session_cwd.as_deref()
+        );
         out.push(ClaudeProjectSessionMeta {
             session_id,
             project_dir: dir_name.clone(),
@@ -7378,6 +7654,7 @@ fn scan_claude_project_dir(
             last_modified: mtime,
             search_preview,
             account_id: account_id.map(|s| s.to_string()),
+            cwd: session_cwd,
         });
     }
     out.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
@@ -8428,6 +8705,240 @@ mod redact_tests {
     }
 }
 
+// _plans/2026-06-22-stale-permission-requests.md.
+//
+// sanitize_stale_permission_requests is the canonical fix for the
+// post-restart "no pending request <uuid>" error users hit when
+// re-rendered AskUserQuestion / ExitPlanMode / fallback bubbles outlive
+// the in-memory McpPendingRequests map. The helper is pure-data (takes
+// `&mut Value` + `&HashSet<String>`) so the test set covers it without
+// any Tauri state.
+#[cfg(test)]
+mod stale_permission_tests {
+    use super::sanitize_stale_permission_requests;
+    use serde_json::{json, Value};
+    use std::collections::HashSet;
+
+    fn build_state(messages: Value) -> Value {
+        json!({
+            "sessions": [
+                {
+                    "uid": "s1",
+                    "messages": messages,
+                }
+            ],
+            "archivedSessions": []
+        })
+    }
+
+    fn tool_message(name: &str, request_id: Option<&str>, status: &str) -> Value {
+        let mut tool = serde_json::Map::new();
+        tool.insert("name".to_string(), Value::String(name.to_string()));
+        tool.insert("input".to_string(), json!({}));
+        tool.insert("status".to_string(), Value::String(status.to_string()));
+        if let Some(id) = request_id {
+            tool.insert(
+                "permission_request_id".to_string(),
+                Value::String(id.to_string()),
+            );
+        }
+        json!({
+            "id": "m1",
+            "role": "tool",
+            "tool": Value::Object(tool),
+        })
+    }
+
+    #[test]
+    fn sanitize_marks_stale_running_tool() {
+        let mut state =
+            build_state(json!([tool_message("AskUserQuestion", Some("dead-id"), "running")]));
+        sanitize_stale_permission_requests(&mut state, &HashSet::new());
+        let tool = &state["sessions"][0]["messages"][0]["tool"];
+        assert_eq!(tool["status"], json!("error"));
+        assert_eq!(tool["staleRequest"], json!(true));
+        assert!(
+            tool.get("permission_request_id").is_none(),
+            "stale request id should be stripped so cards can't post against it"
+        );
+    }
+
+    #[test]
+    fn sanitize_leaves_known_id_alone() {
+        let mut state = build_state(json!([tool_message(
+            "AskUserQuestion",
+            Some("live-id"),
+            "running"
+        )]));
+        let live: HashSet<String> = ["live-id".to_string()].into_iter().collect();
+        sanitize_stale_permission_requests(&mut state, &live);
+        let tool = &state["sessions"][0]["messages"][0]["tool"];
+        assert_eq!(tool["status"], json!("running"));
+        assert_eq!(tool["permission_request_id"], json!("live-id"));
+        assert!(tool.get("staleRequest").is_none());
+    }
+
+    #[test]
+    fn sanitize_leaves_done_tool_alone() {
+        // Terminal tools (status:"done") are never touched: the model
+        // already saw the result, the bubble is informational, and the
+        // stale id is just a breadcrumb that doesn't need rewriting.
+        let mut state =
+            build_state(json!([tool_message("AskUserQuestion", Some("dead-id"), "done")]));
+        sanitize_stale_permission_requests(&mut state, &HashSet::new());
+        let tool = &state["sessions"][0]["messages"][0]["tool"];
+        assert_eq!(tool["status"], json!("done"));
+        assert_eq!(tool["permission_request_id"], json!("dead-id"));
+        assert!(tool.get("staleRequest").is_none());
+    }
+
+    #[test]
+    fn sanitize_leaves_tool_without_request_id_alone() {
+        let mut state = build_state(json!([tool_message("Bash", None, "running")]));
+        sanitize_stale_permission_requests(&mut state, &HashSet::new());
+        let tool = &state["sessions"][0]["messages"][0]["tool"];
+        assert_eq!(tool["status"], json!("running"));
+        assert!(tool.get("staleRequest").is_none());
+    }
+
+    #[test]
+    fn sanitize_walks_archived_sessions() {
+        let mut state = json!({
+            "sessions": [],
+            "archivedSessions": [
+                {
+                    "uid": "arch",
+                    "messages": [tool_message("ExitPlanMode", Some("dead-arch"), "running")]
+                }
+            ]
+        });
+        sanitize_stale_permission_requests(&mut state, &HashSet::new());
+        let tool = &state["archivedSessions"][0]["messages"][0]["tool"];
+        assert_eq!(tool["status"], json!("error"));
+        assert_eq!(tool["staleRequest"], json!(true));
+        assert!(tool.get("permission_request_id").is_none());
+    }
+
+    #[test]
+    fn sanitize_tolerates_bare_array_root() {
+        // Legacy Glyph state files used a bare-array root. The helper
+        // must accept both shapes for the same reason
+        // inject_or_heal_account_id does.
+        let mut state = json!([
+            {
+                "uid": "legacy",
+                "messages": [tool_message("AskUserQuestion", Some("dead-legacy"), "running")]
+            }
+        ]);
+        sanitize_stale_permission_requests(&mut state, &HashSet::new());
+        let tool = &state[0]["messages"][0]["tool"];
+        assert_eq!(tool["status"], json!("error"));
+        assert_eq!(tool["staleRequest"], json!(true));
+    }
+
+    // _plans/2026-06-22-stale-permission-requests.md follow-up.
+    // drain_pending_requests is what the sdk:cancelled handler in
+    // src/App.tsx eventually calls via the glyph_drain_permissions
+    // tauri command. The tests below pin the behaviour without
+    // needing a real Tauri AppHandle — they construct
+    // McpPendingRequests directly and verify the lock-and-strip.
+    #[test]
+    fn drain_removes_listed_ids_and_counts_them() {
+        use crate::mcp::McpPendingRequests;
+        use tokio::sync::oneshot;
+        let pending = McpPendingRequests::default();
+        let mut receivers = Vec::new();
+        for id in ["a", "b", "c"] {
+            let (tx, rx) = oneshot::channel::<Value>();
+            pending.0.lock().unwrap().insert(id.to_string(), tx);
+            receivers.push((id.to_string(), rx));
+        }
+        let removed = super::drain_pending_requests(
+            &pending,
+            &["a".to_string(), "b".to_string()],
+        )
+        .unwrap();
+        assert_eq!(removed, 2);
+        let map = pending.0.lock().unwrap();
+        assert!(!map.contains_key("a"));
+        assert!(!map.contains_key("b"));
+        assert!(map.contains_key("c"), "untouched id must survive");
+    }
+
+    #[test]
+    fn drain_ignores_unknown_ids() {
+        // The React side derives its list of request_ids from local
+        // state. A stale id (already removed by a concurrent submit)
+        // must be a no-op, not an error.
+        use crate::mcp::McpPendingRequests;
+        use tokio::sync::oneshot;
+        let pending = McpPendingRequests::default();
+        let (tx, _rx) = oneshot::channel::<Value>();
+        pending.0.lock().unwrap().insert("known".to_string(), tx);
+        let removed = super::drain_pending_requests(
+            &pending,
+            &["unknown".to_string(), "known".to_string()],
+        )
+        .unwrap();
+        assert_eq!(removed, 1);
+        assert!(!pending.0.lock().unwrap().contains_key("known"));
+    }
+
+    #[test]
+    fn drain_empty_list_is_zero() {
+        use crate::mcp::McpPendingRequests;
+        let pending = McpPendingRequests::default();
+        let removed = super::drain_pending_requests(&pending, &[]).unwrap();
+        assert_eq!(removed, 0);
+    }
+
+    #[test]
+    fn drain_drops_sender_so_receiver_returns_err() {
+        // The whole point of the drain command is that the matching MCP
+        // HTTP handler's `rx.await` no longer wakes with a real
+        // decision. After drain, the sender is dropped; the receiver
+        // (held by the handler future, which is also typically dropped
+        // already on cancel) sees a RecvError.
+        use crate::mcp::McpPendingRequests;
+        use tokio::sync::oneshot;
+        let pending = McpPendingRequests::default();
+        let (tx, rx) = oneshot::channel::<Value>();
+        pending.0.lock().unwrap().insert("doomed".to_string(), tx);
+        let removed =
+            super::drain_pending_requests(&pending, &["doomed".to_string()]).unwrap();
+        assert_eq!(removed, 1);
+        // The sender is gone; the receiver should now be ready with Err.
+        assert!(rx.blocking_recv().is_err());
+    }
+
+    #[test]
+    fn sanitize_is_idempotent() {
+        // Re-running over already-sanitized JSON (no permission_request_id
+        // anymore) is a no-op. Defends against a future code path that
+        // calls the helper twice in the same load cycle.
+        let mut state = json!({
+            "sessions": [
+                {
+                    "uid": "s1",
+                    "messages": [{
+                        "id": "m1",
+                        "role": "tool",
+                        "tool": {
+                            "name": "AskUserQuestion",
+                            "input": {},
+                            "status": "error",
+                            "staleRequest": true,
+                        }
+                    }]
+                }
+            ]
+        });
+        let snapshot = state.clone();
+        sanitize_stale_permission_requests(&mut state, &HashSet::new());
+        assert_eq!(state, snapshot);
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Phase 1 startup-perf (_plans/2026-05-22-startup-performance.md):
@@ -9033,6 +9544,11 @@ pub fn run() {
             cancel_session,
             send_tool_result,
             glyph_respond_permission,
+            // _plans/2026-06-22-stale-permission-requests.md follow-up.
+            // Called by the React sdk:cancelled handler to drop pending
+            // MCP senders that belonged to the cancelled session — see
+            // collectStalePermissionsOnCancel in src/App.tsx.
+            glyph_drain_permissions,
             // _plans/2026-05-27-todos-mcp-only.md PR-C. React pushes
             // its todoList here whenever it changes so the Rust
             // mirror stays fresh for start_session and glyph_todo_list.
@@ -9139,6 +9655,7 @@ pub fn run() {
             get_cwd,
             list_directory,
             read_file,
+            stat_file,
             write_file,
             create_file,
             create_folder,
